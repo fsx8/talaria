@@ -262,6 +262,33 @@ describe("composer attachments (WP 5.1)", () => {
     expect(keeping.keepAttachments).toBeUndefined();
   });
 
+  it("the send wire builder passes skipReview:true (direct send, WP 3.6 live schema)", async () => {
+    const { sendCallArgs } = await import("../src/api/real-backend");
+    const args = sendCallArgs({
+      from: "self@example.test",
+      to: [{ name: "", email: "a@example.test" }, { name: "", email: "b@example.test" }],
+      cc: [{ name: "", email: "c@example.test" }],
+      subject: "S",
+      body: "<p>B</p>",
+      attachments: [{ name: "a.pdf", contentType: "application/pdf", content: "QUJD" }],
+    });
+    // Confirmed live schema (Tier 3 flip, 2026-11-25): skipReview defaults
+    // FALSE — which opens Thunderbird's compose window on the host — so
+    // direct send passes it explicitly, alongside isHtml (addon default
+    // false, composer body HTML).
+    expect(args.skipReview).toBe(true);
+    expect(args.isHtml).toBe(true);
+    expect(args.to).toBe("a@example.test, b@example.test");
+    expect(args.cc).toBe("c@example.test");
+    expect(args.bcc).toBeUndefined();
+    expect(args.subject).toBe("S");
+    expect(args.from).toBe("self@example.test");
+    expect(args.attachments).toEqual([{ name: "a.pdf", contentType: "application/pdf", base64: "QUJD" }]);
+    // Minimal fields: only the required pair plus the two flags.
+    const minimal = sendCallArgs({ subject: "S", body: "B" });
+    expect(Object.keys(minimal).sort()).toEqual(["body", "isHtml", "skipReview", "subject"]);
+  });
+
   it("the mock stores attachments on the draft and lists them on reopen", async () => {
     const compose = await openComposer();
     compose.subject = "Attachment round-trip";

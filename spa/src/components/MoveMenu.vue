@@ -232,7 +232,7 @@ function close() {
       </div>
 
       <p class="agate border-t border-base-300 px-2 pb-0.5 pt-1 text-base-content/55">
-        Trash, junk and drafts are not offered — deletion stays in Thunderbird.
+        Trash, junk and drafts are never move targets — deleting is its own control, not a move.
       </p>
     </div>
   </details>

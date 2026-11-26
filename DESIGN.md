@@ -23,14 +23,16 @@ together.
   the composer says so). A state that can't be verified is labeled as not
   verified.
 - **Send & delete are probe-gated affordances (Tier 1, owner decision
-  2026-11-24).** The old "no send, no delete" invariant is rewritten:
-  the seam carries the methods, but every affordance renders only where
-  the `tools/list` probe lists the tool — pre-flip that means no Send
-  button and delete riding the always-enabled `updateMessage { trash }`.
-  Send is marginalia-honest ("Sending… / Sent · HH:MM / failed —
-  reason"), deletes are Trash-semantics with an Undo slip, and
-  permanence (empty Trash/Junk) stays behind the app's one dialog.
-  Assertions live in `backend-seam.spec.ts` + the harnesses.
+  2026-11-24; gates flipped live 2026-11-25, Tier 3 WP 3.6/3.7).** The old
+  "no send, no delete" invariant is rewritten: the seam carries the
+  methods, but every affordance renders only where the `tools/list` probe
+  lists the tool — a rolled-back gate means no Send button again, while
+  delete keeps riding the always-enabled `updateMessage { trash }` (its
+  rollback switch is the SPA-side flag). Send is marginalia-honest
+  ("Sending… / Sent · HH:MM / failed — reason"), deletes are
+  Trash-semantics with an Undo slip, and permanence (empty Trash/Junk)
+  stays behind the app's one dialog. Assertions live in
+  `backend-seam.spec.ts` + the harnesses.
 - **Composer sanitizer policy (WP 5.2).** Draft bodies may carry
   `data:image/*` sources — inline images are message content and do not
   phone home. Remote `http(s)` image sources stay forbidden in the

@@ -225,6 +225,13 @@ function fireArrival(p) {
 
   // WP 2.4: the quick filter narrows the LOADED page, honestly labelled
   await p.keyboard.press("Escape"); // close the reader
+  // The register can render one transient extra row right after the
+  // reader closes (observed 2026-11-25: a mid-reflow snapshot counted 18
+  // where the settled page has 17 — the app was verified correct with a
+  // standalone probe; any filter cycle also normalizes the count). A
+  // transient-high reference is harmless for `narrows` (strictly less),
+  // but the "clear restores" reference is captured immediately before
+  // the clip click (post-text-clear, settled), not from this moment.
   const beforeRows = await p.$$eval('[data-row-id]', (els) => els.length);
   await p.fill('[data-testid="quick-filter"]', "mareike");
   await p.waitForTimeout(500);
@@ -236,16 +243,26 @@ function fireArrival(p) {
   );
   // paperclip: only known-true attachment rows survive
   await p.fill('[data-testid="quick-filter"]', "");
-  await p.waitForTimeout(300);
+  let preClipRows = 0;
+  for (let i = 0; i < 8; i++) {
+    preClipRows = await p.$$eval('[data-row-id]', (els) => els.length);
+    await p.waitForTimeout(500);
+    if (await p.$$eval('[data-row-id]', (els) => els.length) === preClipRows && preClipRows > 0) break;
+  }
   await p.click('[data-testid="quick-filter-clip"]');
   await p.waitForTimeout(400);
   result.steps["2.4.paperclipFilters"] = await p.$$eval('[data-row-id]', (els) =>
     els.length > 0 && els.every((el) => (el.textContent ?? "").includes("Matched:") || el.querySelector('[aria-label="Has attachments"]') !== null),
   );
-  // clear restores
+  // clear restores the pre-clip register (poll to the stable count)
   await p.click('[data-testid="quick-filter-clip"]');
-  await p.waitForTimeout(300);
-  result.steps["2.4.clearRestores"] = (await p.$$eval('[data-row-id]', (els) => els.length)) === beforeRows;
+  let clearedRows = 0;
+  for (let i = 0; i < 8; i++) {
+    clearedRows = await p.$$eval('[data-row-id]', (els) => els.length);
+    if (clearedRows === preClipRows) break;
+    await p.waitForTimeout(500);
+  }
+  result.steps["2.4.clearRestores"] = clearedRows === preClipRows;
   await ctx.close();
 }
 

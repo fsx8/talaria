@@ -79,14 +79,55 @@ async function openPicker() {
   return false;
 }
 
+/* Fresh victim per run. The historical seed mail's IMAP copy+expunge
+ * ghosts eventually left ONLY a dead row visible: the register's dedup
+ * surfaced the stale-key copy alone ("×2 copies — also under Sent") and
+ * the addon could not open it (observed 2026-11-25 — no sheet, no error
+ * surface, the "try rows" fallback had nothing live to try). So each run
+ * seeds its own copy of a recent row into the test folder and drives the
+ * UI against THAT; the move step below files it back to INBOX, ending
+ * the run where it started (same reversible discipline as the blocks
+ * below). */
+const recent = await api("searchMessages", {
+  query: "",
+  startDate: new Date(Math.floor((Date.now() - 14 * 86400000) / 3600000) * 3600000).toISOString(),
+  maxResults: 3,
+  fields: ["date", "subject", "read"],
+});
+// Prefer an UNREAD recent row so the mark-as-read-on-open step has signal.
+const victimSource = recent.messages.find((m) => m.read === false) ?? recent.messages[0];
+if (!victimSource) throw new Error("no recent row to seed the UI round-trip");
+if (victimSource.folderPath !== TEST_PATH) {
+  await api("updateMessage", { messageIds: [victimSource.id], folderPath: victimSource.folderPath, moveTo: TEST_PATH });
+  // IMAP moves settle async under new ids — and this provider's moves can
+  // take minutes (the same lag family as draft appends). Poll up to ~5 min.
+  let seeded = null;
+  for (let attempt = 0; attempt < 60 && !seeded; attempt++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    const rows = await api("searchMessages", { query: "", folderPath: TEST_PATH, maxResults: 10, fields: ["subject"] });
+    seeded = rows.messages.find((m) => m.subject === victimSource.subject) ?? null;
+  }
+  if (!seeded) throw new Error("seed move never settled into the test folder");
+}
+result.steps.freshVictimSeeded = true;
+// A needle distinct from the dead ghost rows: this run's victim subject.
+const VICTIM_NEEDLE = (victimSource.subject || "").slice(0, 40);
+
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector("[role=option]", { timeout: 40_000 });
 result.folioUnread.start = await folioText();
 
-// Isolate the labeled round-trip test mail in the register.
-await page.fill("#talaria-search", "Talaria round-3 W1 check");
-await page.waitForFunction(() => document.querySelectorAll("[role=option]").length > 0, { timeout: 20_000 });
-await page.waitForTimeout(1200); // let the virtualizer settle before hitting the row
+// Isolate THIS run's seeded victim in the register.
+await page.fill("#talaria-search", VICTIM_NEEDLE);
+// Typed queries walk the live corpus (~2.5 s, debounced) — waiting for
+// "some row" races the pre-search list. Wait for the needle row itself,
+// then let the virtualizer settle before hitting it.
+await page.waitForFunction(
+  (needle) => [...document.querySelectorAll("[role=option]")].some((el) => (el.textContent ?? "").includes(needle)),
+  VICTIM_NEEDLE,
+  { timeout: 30_000 },
+);
+await page.waitForTimeout(1500); // let the virtualizer settle before hitting the row
 
 result.steps.unreadBefore = await rowHasDot();
 await shot("w1-mark-as-read-before");

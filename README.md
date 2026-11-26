@@ -7,12 +7,10 @@ addon: your mail, natively rendered in any browser, on desktop and phone.
 Talaria is for people who run Thunderbird as their mail hub and want to
 triage it from anywhere — the same folders, threads and contacts, but as a
 fast web app instead of a remote-desktop session. You can read, search,
-organize (read/flag/move/tag, delete-to-Trash with undo) and compose
-**drafts** — plus a probe-gated Send button that stays hidden until the
-server-side gate deliberately flips (Tier 3). Today that means you can
-read, search, organize and draft from here; sending happens in
-Thunderbird or on your phone unless you have enabled and verified the
-send gate.
+organize (read/flag/move/tag, delete-to-Trash with undo), compose drafts,
+send directly, and empty Trash/Junk — every affordance probe-gated against
+the addon's live tool list, and every server gate flippable back to
+hidden-affordance mode (Tier 3).
 
 | Desktop (1440×900) | Phone — list | Phone — reader |
 | --- | --- | --- |
@@ -113,13 +111,14 @@ Environment contract (all sidecar env vars documented in
   editing (inline images and links, plain-text mode, attachments),
   recipient chips with address-book autocomplete, autosave, and
   discard-to-Trash. The composer carries a probe-gated **Send** button
-  (WP 7.1): it exists only where the addon lists `sendMail` — until that
-  server-side gate flips, sending happens in Thunderbird or on your
-  phone, and the footer says exactly that. Reply/forward drafts are
-  composed client-side (the addon's own reply/forward draft tools hang on
-  IMAP — an upstream bug this project refuses to trigger), so their quotes
-  live in the draft body; draft threading headers are not set until the
-  addon fixes those tools.
+  (WP 7.1): it exists only where the addon lists `sendMail` — the gate is
+  flipped live since 2026-11-25 (Tier 3 WP 3.6), so Send sends directly
+  (the redundant draft is filed to Trash; the Sent copy is the durable
+  one). Roll the gate back and the button hides itself via the probe.
+  Reply/forward drafts are composed client-side (the addon's own
+  reply/forward draft tools hang on IMAP — an upstream bug this project
+  refuses to trigger), so their quotes live in the draft body; draft
+  threading headers are not set until the addon fixes those tools.
 - **Search operators** — `from:`, `to:`, `cc:`, `subject:`,
   `participant:@domain`, plus free text; unread/flagged filters, per-account
   or per-folder scope, and client-side saved searches.
@@ -152,14 +151,19 @@ Environment contract (all sidecar env vars documented in
   application-level auth; the design assumes the proxy is the gate.
 - **The commonpost token never reaches the browser.** It lives in the
   sidecar process and is attached to upstream calls server-side.
-- **No send, no delete — until two gates agree.** `sendMail` and every
-  deletion tool stay disabled in the addon config; Talaria's UI adds a
-  second gate: send/delete affordances render only where the live
-  `tools/list` probe lists the tool, so nothing changes until you flip
-  the server-side gate deliberately (Tier 3). Delete-to-Trash rides the
-  already-enabled `updateMessage { trash }` flag and is undoable;
-  permanence stays behind an explicit confirm dialog. The probes and
-  their honesty are asserted in the regression harnesses.
+- **Send and delete are double-gated.** The addon's server gate
+  (`user.js` disabledTools + the skipReview block) comes first; Talaria's
+  UI adds the second: send/delete affordances render only where the live
+  `tools/list` probe lists the tool. Both gates were opened deliberately
+  for send + delete (owner decision, flipped 2026-11-25 after a rollback
+  rehearsal); rolling either gate back re-hides the affordances with no
+  error surfaces — except that Trash-moves ride the never-disabled
+  `updateMessage { trash }` flag (their rollback switch is the SPA-side
+  `canDelete` flag), and a rolled-back Send degrades to host-review mode
+  (the probe lists the tool even while the skipReview block is on).
+  Delete-to-Trash is undoable; permanence (empty Trash/Junk) stays behind
+  an explicit confirm dialog, always scoped to one account. The probes
+  and their honesty are asserted in the regression harnesses.
 - **Remote images in bodies are stripped by default** (DOMPurify) — no
   tracking pixels on your readers. A per-message "Load images" consent
   exists; 2×2 tracking pixels are stripped even when you consent.

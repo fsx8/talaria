@@ -754,6 +754,71 @@ async function saveDraftCall(fields: DraftFields, draftId: string | undefined, k
   return mapDraftResult(data);
 }
 
+/** Pure wire-shape builder for sendMail (exported for the composer tests,
+ *  WP 7.1 — mirrors draftCallArgs). Wire facts from the LIVE inputSchema
+ *  (v0.26.1, confirmed at the Tier 3 gate flip, 2026-11-25):
+ *  - to, subject and body are REQUIRED; `to` is one comma-joined string
+ *    (saveDraft's header convention);
+ *  - isHtml defaults FALSE on the addon — the composer body is HTML, so it
+ *    is always sent;
+ *  - skipReview defaults FALSE, which opens Thunderbird's compose window
+ *    for review on the host. Direct send — the decided feature (WP 3.6) —
+ *    passes the flag explicitly; the addon honors it only while its
+ *    Send-Safety block ("Block skipReview") is off, which the flip set.
+ *  - attachments: inline objects { name, contentType?, base64 } (≤ 20);
+ *    the schema's file-path string form is never sent;
+ *  - dryRun exists for a validation-only pass (unused for now);
+ *  - the schema also accepts `content` as an older alias of `base64`.
+ * @param fields the composer fields
+ */
+export function sendCallArgs(fields: SendFields): Record<string, unknown> {
+  const to = recipientsHeader(fields.to);
+  const cc = recipientsHeader(fields.cc);
+  const bcc = recipientsHeader(fields.bcc);
+  return {
+    ...(to ? { to } : {}),
+    ...(cc ? { cc } : {}),
+    ...(bcc ? { bcc } : {}),
+    subject: fields.subject,
+    body: fields.body,
+    isHtml: true,
+    skipReview: true,
+    ...(fields.attachments?.length
+      ? {
+          attachments: fields.attachments.map((a) => ({
+            name: a.name,
+            ...(a.contentType ? { contentType: a.contentType } : {}),
+            base64: a.content,
+          })),
+        }
+      : {}),
+    ...(fields.from ? { from: fields.from } : {}),
+  };
+}
+
+/** Pure tool mapping for the Discarded empties (exported for the seam
+ *  tests, WP 7.3). Live schema (v0.26.1, confirmed at the Tier 3 gate
+ *  flip): emptyTrash/emptyJunk take an OPTIONAL accountId — and an
+ *  OMITTED accountId empties every accessible account's folder. The UI
+ *  scope is always one folder, so the folder's account must resolve;
+ *  this builder refuses rather than ever produce the blanket default.
+ * @param kind the folder kind ("trash" | "junk" — anything else refuses)
+ * @param accountId the folder's account, resolved by the caller
+ */
+export function emptyCallArgs(
+  kind: string,
+  accountId: string | undefined,
+): { tool: "emptyTrash" | "emptyJunk"; args: Record<string, unknown> } {
+  const tool = kind === "trash" ? "emptyTrash" : kind === "junk" ? "emptyJunk" : null;
+  if (!tool) {
+    throw new BackendError("Only Trash or Junk can be emptied.");
+  }
+  if (!accountId) {
+    throw new BackendError("The folder's account could not be resolved — refusing to empty.");
+  }
+  return { tool, args: { accountId } };
+}
+
 async function replyDraftCall(target: ComposeTarget, fields: DraftFields, replyAll: boolean): Promise<DraftResult> {
   const data = await call<Record<string, unknown>>("replyToMessage", {
     messageId: target.id,
@@ -1411,32 +1476,15 @@ export function createRealBackend(): MailBackend {
     /**
      * WP 7.1: direct send. The wire mapping mirrors saveDraft's
      * conventions (recipients joined comma-separated, body + isHtml,
-     * attachments as {name, contentType, base64}); the exact sendMail
-     * inputSchema is confirmed from tools/list only after the Tier 3 gate
-     * flip — until then the UI's probe hides the affordance and this call
-     * is never reached. Threading headers are lost (no In-Reply-To/
-     * References parameter) — the composer says so in reply/forward modes
-     * until WP 7.4 restores proper threading.
+     * attachments as {name, contentType, base64}). The inputSchema was
+     * confirmed from the live tools/list at the Tier 3 flip (2026-11-25,
+     * v0.26.1) — see sendCallArgs for the resolved facts. Threading
+     * headers are lost (no In-Reply-To/References parameter) — the
+     * composer says so in reply/forward modes until WP 7.4 restores
+     * proper threading.
      */
     async sendMail(fields: SendFields): Promise<SendResult> {
-      const data = await call<Record<string, unknown>>("sendMail", {
-        ...(fields.from ? { from: fields.from } : {}),
-        ...(recipientsHeader(fields.to) ? { to: recipientsHeader(fields.to) } : {}),
-        ...(recipientsHeader(fields.cc) ? { cc: recipientsHeader(fields.cc) } : {}),
-        ...(recipientsHeader(fields.bcc) ? { bcc: recipientsHeader(fields.bcc) } : {}),
-        subject: fields.subject,
-        body: fields.body,
-        isHtml: true,
-        ...(fields.attachments?.length
-          ? {
-              attachments: fields.attachments.map((a) => ({
-                name: a.name,
-                ...(a.contentType ? { contentType: a.contentType } : {}),
-                base64: a.content,
-              })),
-            }
-          : {}),
-      });
+      const data = await call<Record<string, unknown>>("sendMail", sendCallArgs(fields));
       const result: SendResult = { success: data.success === true };
       if (!result.success) {
         result.error = str(data.error) || "The send failed.";
@@ -1448,22 +1496,20 @@ export function createRealBackend(): MailBackend {
 
     /**
      * WP 7.3: empty a Discarded folder. The tool is chosen by the folder's
-     * kind (emptyTrash / emptyJunk — both disabled until the Tier 3 flip;
-     * the UI probe-gates the affordance and confirms in a dialog with a
-     * fresh count). The kind resolves from the cached folder list, exactly
-     * like runFilters resolves the accountId.
+     * kind and the call is scoped to that folder's ACCOUNT — the live
+     * schema (confirmed at the Tier 3 flip) takes accountId, and an
+     * omitted accountId would empty EVERY accessible account's folder.
+     * See emptyCallArgs; the UI probe-gates the affordance and confirms
+     * in a dialog with a fresh count.
      */
     async emptyFolder(folderPath): Promise<{ ok: boolean }> {
       const folders = await call<unknown>("listFolders", {});
       const list = Array.isArray(folders)
         ? folders.filter((f): f is Record<string, unknown> => typeof f === "object" && f !== null)
         : [];
-      const kind = str(list.find((f) => f.path === folderPath)?.type);
-      const tool = kind === "trash" ? "emptyTrash" : kind === "junk" ? "emptyJunk" : null;
-      if (!tool) {
-        throw new BackendError("Only Trash or Junk can be emptied.");
-      }
-      const data = await call<Record<string, unknown>>(tool, { folderPath });
+      const found = list.find((f) => f.path === folderPath);
+      const { tool, args } = emptyCallArgs(str(found?.type), str(found?.accountId) || undefined);
+      const data = await call<Record<string, unknown>>(tool, args);
       return { ok: data.success === true || data.ok === true };
     },
 

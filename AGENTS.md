@@ -68,26 +68,39 @@ package), vite 8, pinia 4, web-push 4 (ESM — named imports only),
 playwright-core 1.65.1 (CI image pinned to the matching
 v1.65.1-noble).
 
-## Security posture — Tier 1 (owner decision 2026-11-24) supersedes the older "no send" lines
+## Security posture — Tier 3 flip live (owner decisions 2026-11-24 + 2026-11-25) supersedes the older "no send" lines
 
 - The addon's write-tool gate lives in the TB profile's `user.js`
   (`extensions.commonpost-mcp.disabledTools`, JSON array with `\"` escaping;
   applies at TB start). **Enabled today: `updateMessage` (incl. `trash` and
   tag fields), `createFolder`, `applyFilters`, `saveDraft`,
-  `replyToMessage`, `forwardMessage`. Disabled until the Tier 3 flip:
-  `sendMail`, `deleteMessages`, `emptyTrash`, `emptyJunk`, `deleteFolder`,
-  folder rename/move, filter/contact/calendar/task writes,
-  `displayMessage`.**
+  `replyToMessage`, `forwardMessage` — and, flipped 2026-11-25 (Tier 3
+  WP 3.6/3.7, after a full rollback rehearsal): `sendMail`,
+  `deleteMessages`, `emptyTrash`, `emptyJunk`. Still disabled:
+  `deleteFolder`, folder rename/move, filter/contact/calendar/task writes,
+  `displayMessage`.** The Send-Safety "Block `skipReview`" pref
+  (`extensions.commonpost-mcp.blockSkipReview`) is set `false` in the same
+  flip — without it the addon refuses `skipReview: true` sends and "Send"
+  would merely open a compose window on the TB host.
 - **Send and delete are product features now, gated TWICE.** The server
   gate comes first (the `user.js` disabledTools list + the addon's
-  skipReview block — the Tier 3 flip); the UI gate is the `tools/list`
-  probe: every send/delete affordance renders only where the probe lists
-  the tool, and the seam's safety tests assert the DEFAULT mock probe
-  never lists them. Because `updateMessage { trash: true }` is enabled
-  TODAY, delete-to-Trash ships without any flip; direct send (WP 7.1)
-  ships probe-hidden and only works after the Tier 3 flip is verified
-  live. The sidecar refuses `replyToMessage`/`forwardMessage` outright
-  (upstream hang) — listed ≠ callable.
+  skipReview block); the UI gate is the `tools/list` probe: every
+  send/delete affordance renders only where the probe lists the tool, and
+  the seam's safety tests assert the DEFAULT mock probe never lists them.
+  Both gates are open today; the framing stands — a rollback of either
+  gate re-hides the affordances without error surfaces. The sidecar
+  refuses `replyToMessage`/`forwardMessage` outright (upstream hang) —
+  listed ≠ callable.
+- **Rollback notes (from the 2026-11-25 rehearsal — read before rolling
+  back):** (1) re-disabling the three delete tools cannot re-close the
+  `updateMessage { trash: true }` path — that tool was never disabled; the
+  SPA-side `canDelete` flag is the gate for Trash-moves. (2) After a
+  rollback Send degrades to host-review mode rather than vanishing: the
+  probe reflects the `sendMail` TOOL, not the skipReview block, so the
+  button stays while sends open TB's compose window until the block is
+  re-set. (3) Removing the `blockSkipReview` line from `user.js` does NOT
+  restore the block — the pref persists in `prefs.js` across restarts; a
+  real rollback must write `user_pref("extensions.commonpost-mcp.blockSkipReview", true);`.
 - `COMMONPOST_MCP_TOKEN` (stable token, 64-hex) lives in your compose
   `.env` + the TB profile pref — **never print, never commit, never embed in
   the SPA**. Real account URIs/addresses never get committed either — the
@@ -137,6 +150,11 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
   scoped/date-bounded queries (the 14-day `startDate` boot query is
   ~145 ms). The sidecar cache key depends on **hour-floored** `startDate` —
   keep `real-backend.ts` and sidecar `recentQueryArgs()` in sync.
+- **Emptying a large IMAP Trash can exceed the sidecar's 60 s RPC window**
+  (verified 2026-11-25: the first Empty of a 203-entry Trash expunged ~142
+  and the proxy aborted; a second Empty finished the remainder to 0). The
+  affordance is re-runnable — after an Empty, check the folder count and
+  run it again if rows remain.
 - The first register row may be a draft entry: clicking it opens the
   composer, not the reader (by design — harnesses must not assume row 1 is
   a mail).

@@ -4,7 +4,10 @@
  * storage was already proven at API level, and IMAP appends on
  * rate-limiting providers can lag ~10 minutes, so the two server read-backs
  * here poll up to 12 minutes. NOTE: this check WRITES — it saves ~4 test
- * drafts to the real mailbox's Drafts folder (clean them up afterwards). */
+ * drafts to the real mailbox's Drafts folder and, when the tools/list probe
+ * lists sendMail (Tier 3 flip live), sends ONE self-addressed mail whose
+ * Sent copy is read back and filed to Trash (clean up the drafts
+ * afterwards; the trash filed by this check is throwaway material). */
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -68,13 +71,33 @@ async function discoverMailbox() {
   const kindOf = (f) => f.type ?? f.kind;
   const drafts = folders.find((f) => kindOf(f) === "drafts");
   const trash = folders.find((f) => kindOf(f) === "trash");
-  if (!drafts?.path || !trash?.path) throw new Error("Drafts/Trash folder not found");
-  return { email: identity.email, draftsPath: drafts.path, trashPath: trash.path };
+  const sent = folders.find((f) => kindOf(f) === "sent");
+  if (!drafts?.path || !trash?.path || !sent?.path) throw new Error("Drafts/Trash/Sent folder not found");
+  return { email: identity.email, draftsPath: drafts.path, trashPath: trash.path, sentPath: sent.path, accountId: account.id };
 }
 const mailbox = await discoverMailbox();
 const DRAFTS = mailbox.draftsPath;
 const TRASH = mailbox.trashPath;
+const SENT = mailbox.sentPath;
 const SELF = mailbox.email;
+
+/* WP 7.1 + Tier 3: read the LIVE capability probe once — the Send
+ * assertions below follow it (probe-honest, never assumed). */
+const toolsPayload = await page.request.post(`${BASE}/api/tools/list`, { data: {}, timeout: 30_000 }).then((r) => r.json());
+const SEND_PROBED = Array.isArray(toolsPayload?.data?.tools) &&
+  toolsPayload.data.tools.some((t) => t.name === "sendMail");
+
+/** The explicit save. Probe-ON deployments have no "Save draft" button —
+ *  the footer's primary becomes Send (WP 7.1) and the draft persists via
+ *  autosave / Ctrl+Enter; the head indicator ("Draft saved · HH:MM")
+ *  reports either path, which is what the waits below assert on. */
+async function saveExplicit(target = page) {
+  if (SEND_PROBED) {
+    await target.keyboard.press("Control+Enter");
+  } else {
+    await target.click('.compose-sheet button:has-text("Save draft")');
+  }
+}
 
 /* Author the two "settled" drafts up front via the API: they settle in the
  * folder while the UI steps below run (the IMAP append is async — the
@@ -151,19 +174,24 @@ await page.waitForSelector("[role=option]", { timeout: 40_000 });
 
 /* ---- 1. entry points + posture chip ---- */
 result.steps.composeButton = await page.isVisible('header button:has-text("Compose")');
-result.steps.postureChip = await page.isVisible('header .badge:has-text("drafts enabled")');
+result.steps.postureChip = SEND_PROBED
+  ? await page.isVisible('header .badge:has-text("send enabled")')
+  : await page.isVisible('header .badge:has-text("drafts enabled")');
 
 /* ---- 2. keyboard c opens the composer; draft-only contract on show ---- */
 await page.keyboard.press("c");
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
 result.steps.composerOpens = true;
 result.steps.fromOptions = await page.$$eval("#compose-from option", (els) => els.length);
-result.steps.draftOnlyNotice = await page.isVisible('text=Drafts save to your mailbox — sending happens in Thunderbird or on your phone.');
-// WP 7.1: the Send button exists ONLY where the tools/list probe passed.
-// The deployed SPA runs against the live sidecar: until the Tier 3 gate
-// flip lists sendMail, no Send button may exist (probe-honest absence).
-result.steps.sendButtonProbeGated = (await page.$$eval(".compose-sheet button", (els) =>
-  els.filter((b) => /^send\b/i.test(b.textContent?.trim() ?? "")).length)) === 0;
+result.steps.draftOnlyNotice = SEND_PROBED
+  ? await page.isVisible('.compose-sheet >> text=the Sent copy is the durable one')
+  : await page.isVisible('text=Drafts save to your mailbox — sending happens in Thunderbird or on your phone.');
+// WP 7.1: the Send button exists ONLY where the tools/list probe lists
+// sendMail — asserted AGAINST the live probe (Tier 3 flipped it on
+// 2026-11-25; a rollback flips this assertion back automatically).
+result.steps.sendProbedIn = SEND_PROBED;
+result.steps.sendButtonMatchesProbe = (await page.$$eval(".compose-sheet button", (els) =>
+  els.some((b) => /^send\b/i.test(b.textContent?.trim() ?? "")))) === SEND_PROBED;
 result.steps.editorPresent = await page.isVisible(".compose-prose");
 
 /* ---- 3. fill + save; the indicator is the honest UI signal ---- */
@@ -173,7 +201,7 @@ result.steps.chipAdded = await page.isVisible(".recipient-chip");
 await page.fill("#compose-subject", composeSubject);
 await page.click(".compose-prose");
 await page.keyboard.type("This body was written in the Talaria composer — the draft round-trips to the Drafts folder.");
-await page.click('.compose-sheet button:has-text("Save draft")');
+await saveExplicit();
 await page.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 });
 result.steps.saveIndicator = true;
 await shot("stage3-composer-desktop");
@@ -208,11 +236,67 @@ result.steps.draftReopensWithBody =
 await page.click(".compose-prose");
 await page.keyboard.press("Control+End");
 await page.keyboard.type(" Appended in the composer during the edit check.");
-await page.click('.compose-sheet button:has-text("Save draft")');
+await saveExplicit();
 await page.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 });
 result.steps.editSaveAccepted = true;
 await page.keyboard.press("Escape");
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 });
+
+/* ---- 5.5 WP 3.6 L3: ONE real send, self-addressed (skipped honestly when
+ * the probe does not list sendMail — a rolled-back gate skips this whole
+ * block). The Sent-folder read-back is the only proof: the addon is
+ * stateless and the tool's success is not durability. The delivered copy
+ * is cleaned up via trash:true (which doubles as WP 3.7 probe material).
+ * Provider patience: the draft is saved EXPLICITLY first (fresh IMAP
+ * appends on rate-limiting providers can exceed the send pipeline's RPC
+ * window — observed 2026-11-25: the send's internal save timed out, the
+ * pipeline answered "The draft could not be saved — nothing was sent"),
+ * then Send gets two attempts before the honest failure stands. */
+const SENT_SUBJECT = `Talaria stage-3 sent check ${STAMP}`;
+result.steps.sendAttempted = SEND_PROBED;
+if (SEND_PROBED) {
+  await page.keyboard.press("c");
+  await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+  await page.fill('[aria-label="To recipients"]', SELF);
+  await page.keyboard.press("Enter");
+  await page.fill("#compose-subject", SENT_SUBJECT);
+  await page.click(".compose-prose");
+  await page.keyboard.type("Sent by the Talaria stage-3 check — self-addressed, read back in Sent, then trashed.");
+  await saveExplicit();
+  result.steps.sendDraftSaved = await page
+    .waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 120_000 })
+    .then(() => true)
+    .catch(() => false);
+  let outcome = "draft-never-saved";
+  if (result.steps.sendDraftSaved) {
+    for (let attempt = 1; attempt <= 2 && outcome !== "sent"; attempt++) {
+      await page.click('.compose-sheet button:has-text("Send")');
+      // The sheet detaches when the send pipeline settles; "Send failed"
+      // is the honest failure state. Race the two instead of assuming.
+      outcome = await Promise.race([
+        page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 120_000 }).then(() => "sent"),
+        page.waitForSelector('.compose-sheet >> text=Send failed', { timeout: 120_000 }).then(() => "failed"),
+      ]).catch(() => "timeout");
+      result.steps[`sendAttempt${attempt}`] = outcome;
+      if (outcome === "failed") await page.waitForTimeout(20_000); // provider throttle beat, then retry
+    }
+  }
+  result.steps.sendOutcome = outcome;
+  if (outcome === "sent") {
+    const sentRow = await waitDraft(SENT_SUBJECT, SENT, 6);
+    result.steps.sentReadBack = sentRow !== null;
+    if (sentRow) {
+      await api("updateMessage", { messageIds: [sentRow.id], folderPath: SENT, trash: true });
+      result.steps.sentCopyTrashed = true;
+    }
+  } else {
+    // Leave the later steps a clean stage: the sheet stays open on a
+    // failed/timeout send — escape it (the draft itself is kept).
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(() => {});
+  }
+  await shot("stage3-send-outcome");
+}
 
 /* ---- 6. reply flow on the first INBOX mail (prefill + save) ---- */
 await page.keyboard.press("g");
@@ -244,7 +328,7 @@ result.steps.replyPrefilled = (await page.$eval("#compose-subject", (el) => el.v
 await page.click(".compose-prose");
 await page.keyboard.type("Reply drafted in the Talaria Stage-3 browser check.");
 await shot("stage3-reply-prefilled");
-await page.click('.compose-sheet button:has-text("Save draft")');
+await saveExplicit();
 // The add-on's compose service can wedge (the documented forwardMessage
 // IMAP hang family) — saves then answer 502 after ~60 s and the
 // indicator lands on "Not saved". Record that honestly instead of
@@ -273,7 +357,7 @@ result.steps.forwardAttachmentsNote = await page.isVisible("text=Forwarded attac
 await page.click(".compose-prose");
 await page.keyboard.press("Control+Home");
 await page.keyboard.type("Forwarded from the Talaria composer (Stage-3 check). ");
-await page.click('.compose-sheet button:has-text("Save draft")');
+await saveExplicit();
 await page.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 });
 result.steps.forwardSaveAccepted = true;
 await page.keyboard.press("Escape");
@@ -388,7 +472,7 @@ result.steps.phoneFullScreen = sheetBox.w >= 385 && sheetBox.y <= 2;
 await phone.screenshot({ path: `${SHOTS}/stage3-composer-mobile.png` });
 await phone.click(".compose-prose");
 await phone.keyboard.type("phone check");
-await phone.click('.compose-sheet button:has-text("Save draft")');
+await saveExplicit(phone);
 // 90 s: compose latency grows through a session on rate-limiting IMAP.
 await phone.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 90_000 });
 result.steps.phoneSave = true;

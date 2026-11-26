@@ -381,7 +381,19 @@ if (MODE === "mock") {
   await m2.page.waitForSelector("header", { timeout: 60_000 });
   await m2.page.getByRole("button", { name: "Open folders" }).click();
   await m2.page.getByRole("tab", { name: "Contacts" }).first().click();
-  await m2.page.waitForFunction(() => document.querySelectorAll('[aria-label="Messages"] [role=option]').length > 3, { timeout: 60_000 });
+  // The drawer's contacts list is its own bespoke list (buttons in the
+  // drawer scroller), NOT the register listbox the original assertion
+  // targeted — that selector never matched and the step was never run
+  // until the Tier 3 real pass (observed 2026-11-25: 50 contacts render,
+  // zero [aria-label="Messages"] [role=option] nodes).
+  await m2.page.waitForFunction(
+    () => {
+      const scroller = document.querySelector("div.min-h-0.flex-1.overflow-y-auto");
+      return Boolean(scroller) &&
+        [...scroller.querySelectorAll("button")].filter((b) => /.+@.+/.test(b.textContent ?? "")).length > 3;
+    },
+    { timeout: 60_000 },
+  );
   await shot(m2.page, "real-contacts-mobile");
   await m2.page.getByRole("button", { name: "Open folders" }).click();
   await m2.page.getByRole("tab", { name: "Agenda" }).first().click();

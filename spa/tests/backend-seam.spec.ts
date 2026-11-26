@@ -300,6 +300,18 @@ describe("emptyFolder (WP 7.3)", () => {
     expect(after.totalMatches).toBe(0);
   });
 
+  it("the empties are account-scoped, never blanket (WP 3.7 live schema)", async () => {
+    const { emptyCallArgs } = await import("../src/api/real-backend");
+    expect(emptyCallArgs("trash", "acct-1")).toEqual({ tool: "emptyTrash", args: { accountId: "acct-1" } });
+    expect(emptyCallArgs("junk", "acct-1")).toEqual({ tool: "emptyJunk", args: { accountId: "acct-1" } });
+    // Live schema (Tier 3 flip, 2026-11-25): emptyTrash/emptyJunk take an
+    // optional accountId, and an OMITTED one empties every accessible
+    // account's folder — the builder refuses instead of ever producing it.
+    expect(() => emptyCallArgs("trash", undefined)).toThrow(/refusing/i);
+    expect(() => emptyCallArgs("inbox", "acct-1")).toThrow(/Only Trash or Junk/i);
+    expect(() => emptyCallArgs("inbox", undefined)).toThrow(/Only Trash or Junk/i);
+  });
+
   it("the affordance probe-gates per kind (the DEFAULT probe stays dark)", async () => {
     const { createPinia, setActivePinia } = await import("pinia");
     setActivePinia(createPinia());

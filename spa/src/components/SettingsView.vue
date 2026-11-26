@@ -409,7 +409,13 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               >
                 <span class="min-w-0">
                   <span class="block text-[12.5px] font-medium">Drafts composer</span>
-                  <span class="agate block">Compose, reply, reply-all and forward — every path saves into the Drafts folder. There is no send in Talaria: sending stays in Thunderbird or on your phone, and the add-on keeps sendMail disabled regardless of this switch.</span>
+                  <span class="agate block" data-testid="composer-toggle-copy">
+                    {{
+                      capabilities.hasTool("sendMail")
+                        ? "Compose, reply, reply-all and forward — every path saves into the Drafts folder, and Send hands the message to Thunderbird directly (the Sent copy is the durable one). Off hides the compose entry points, Send included."
+                        : "Compose, reply, reply-all and forward — every path saves into the Drafts folder. Sending follows the add-on's capability probe: where sendMail is not listed, the footer says where sending happens instead."
+                    }}
+                  </span>
                 </span>
                 <input
                   class="toggle toggle-primary toggle-sm flex-none"
@@ -433,9 +439,12 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               <span class="text-[12.5px]">
                 <template v-if="compose.available && settings.showComposer">
                   <strong class="font-semibold">W1 organize + W2 drafts enabled</strong> — moves, folders,
-                  flags, and draft-only composition from the register and the reader. Sending and
-                  deletion remain Thunderbird-only: trash, junk and drafts are never offered as move
-                  targets, and no send path exists.
+                  flags, delete-to-Trash and draft composition from the register and the reader.
+                  {{
+                    capabilities.hasTool("sendMail")
+                      ? "Send is live (probe): the composer hands mail to Thunderbird directly."
+                      : "Sending follows the capability probe — where sendMail is not listed, the composer stays drafts-only."
+                  }}
                 </template>
                 <template v-else>
                   <strong class="font-semibold">W1 organize enabled</strong> — moves, folders and
