@@ -25,6 +25,7 @@ interface Line {
   title: string;
   colorIndex: number;
   allDay: boolean;
+  cancelled: boolean;
 }
 
 const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -52,6 +53,7 @@ const lines = computed<Line[]>(() => {
         title: event.title,
         colorIndex: agenda.calendarColorIndex(event.calendarId),
         allDay: event.allDay,
+        cancelled: event.status === "cancelled",
       });
     }
   }
@@ -95,7 +97,11 @@ const lines = computed<Line[]>(() => {
         <span class="agate w-[7.2em] flex-none tabular">
           {{ line.dayLabel }} <span class="text-base-content/55">{{ line.timeLabel }}</span>
         </span>
-        <span class="min-w-0 flex-1 line-clamp-1 text-[12px] leading-[1.4] text-base-content/70" :title="line.title">
+        <span
+          class="min-w-0 flex-1 line-clamp-1 text-[12px] leading-[1.4] text-base-content/70"
+          :class="line.cancelled ? 'line-through opacity-50' : ''"
+          :title="line.cancelled ? `${line.title} (cancelled)` : line.title"
+        >
           {{ line.title }}
         </span>
       </li>

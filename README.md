@@ -7,10 +7,12 @@ addon: your mail, natively rendered in any browser, on desktop and phone.
 Talaria is for people who run Thunderbird as their mail hub and want to
 triage it from anywhere — the same folders, threads and contacts, but as a
 fast web app instead of a remote-desktop session. You can read, search,
-organize (read/flag/move) and compose **drafts** — but you can never send
-or delete from here: those tools are disabled server-side in the addon, and
-the UI has no affordances for them at all. Sending stays in Thunderbird or
-on your phone.
+organize (read/flag/move/tag, delete-to-Trash with undo) and compose
+**drafts** — plus a probe-gated Send button that stays hidden until the
+server-side gate deliberately flips (Tier 3). Today that means you can
+read, search, organize and draft from here; sending happens in
+Thunderbird or on your phone unless you have enabled and verified the
+send gate.
 
 | Desktop (1440×900) | Phone — list | Phone — reader |
 | --- | --- | --- |
@@ -108,9 +110,12 @@ Environment contract (all sidecar env vars documented in
 - **Organize** — mark read/unread and flag (single or batch), move entries
   to any folder (with inline folder creation), mark-as-read-on-open.
 - **Drafts composer** — reply / reply-all / forward / new, rich-text
-  editing, recipient chips with address-book autocomplete, autosave, and
-  discard-to-Trash. Drafts only: **there is no Send button** — sending
-  happens in Thunderbird or on your phone. Reply/forward drafts are
+  editing (inline images and links, plain-text mode, attachments),
+  recipient chips with address-book autocomplete, autosave, and
+  discard-to-Trash. The composer carries a probe-gated **Send** button
+  (WP 7.1): it exists only where the addon lists `sendMail` — until that
+  server-side gate flips, sending happens in Thunderbird or on your
+  phone, and the footer says exactly that. Reply/forward drafts are
   composed client-side (the addon's own reply/forward draft tools hang on
   IMAP — an upstream bug this project refuses to trigger), so their quotes
   live in the draft body; draft threading headers are not set until the
@@ -147,10 +152,14 @@ Environment contract (all sidecar env vars documented in
   application-level auth; the design assumes the proxy is the gate.
 - **The commonpost token never reaches the browser.** It lives in the
   sidecar process and is attached to upstream calls server-side.
-- **No send, no delete.** `sendMail` and every deletion tool are disabled
-  in the addon config — Talaria composes drafts only, and organize actions
-  (read/flag/move/folder-create) are the full write surface. The composer
-  has no Send button, asserted in the regression harnesses.
+- **No send, no delete — until two gates agree.** `sendMail` and every
+  deletion tool stay disabled in the addon config; Talaria's UI adds a
+  second gate: send/delete affordances render only where the live
+  `tools/list` probe lists the tool, so nothing changes until you flip
+  the server-side gate deliberately (Tier 3). Delete-to-Trash rides the
+  already-enabled `updateMessage { trash }` flag and is undoable;
+  permanence stays behind an explicit confirm dialog. The probes and
+  their honesty are asserted in the regression harnesses.
 - **Remote images in bodies are stripped by default** (DOMPurify) — no
   tracking pixels on your readers. A per-message "Load images" consent
   exists; 2×2 tracking pixels are stripped even when you consent.

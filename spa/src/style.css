@@ -481,6 +481,18 @@ input[type="search"]::-webkit-search-cancel-button {
   border-radius: 3px;
 }
 
+/* WP 2.1: an inline (cid:) part the raw source didn't carry renders as a
+ * quiet broken indicator — never a broken byte stream, never a fetch. */
+.register-prose img[data-cid-missing] {
+  display: inline-block;
+  width: 180px;
+  height: 64px;
+  border: 1px dashed var(--color-base-300);
+  border-radius: 3px;
+  background:
+    repeating-linear-gradient(45deg, transparent 0 7px, color-mix(in oklab, var(--color-base-content) 6%, transparent) 7px 14px);
+}
+
 /* tabular figures everywhere data is counted or dated */
 .tabular {
   font-variant-numeric: tabular-nums;

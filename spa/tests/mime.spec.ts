@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { countRemoteImages, extractAttachment, isTrackingPixel, parseMimeParts } from "../src/api/mime";
+import { base64ToBytes, countRemoteImages, extractAttachment, extractPartByContentId, isTrackingPixel, parseMimeParts } from "../src/api/mime";
 
 /** A minimal RFC 822 message with one base64 attachment whose filename is
  *  RFC 2047 encoded — the client-side export/download path. */
@@ -59,5 +59,48 @@ describe("remote-image consent gate", () => {
     img.setAttribute("width", "640");
     img.setAttribute("height", "480");
     expect(isTrackingPixel(img)).toBe(false);
+  });
+});
+
+/** WP 2.1: inline (cid:) part extraction — both id forms, honest null. */
+describe("extractPartByContentId (WP 2.1)", () => {
+  const CID_RAW = [
+    "Message-ID: <m-cid@studio.example>",
+    'Content-Type: multipart/related; boundary="REL"; type="text/html"',
+    "",
+    "--REL",
+    "Content-Type: text/html; charset=utf-8",
+    "",
+    '<p>Banner:</p><img src="cid:banner@demo.example">',
+    "--REL",
+    "Content-Type: image/png",
+    "Content-Transfer-Encoding: base64",
+    "Content-ID: <banner@demo.example>",
+    "",
+    "iVBORw0KGgo=",
+    "--REL",
+    "Content-Type: image/png",
+    "Content-Transfer-Encoding: base64",
+    "Content-ID: bare@demo.example",
+    "",
+    "aGVsbG8=",
+    "--REL--",
+  ].join("\r\n");
+
+  it("extracts by angle-bracket Content-ID from a cid: reference", () => {
+    const bytes = extractPartByContentId(CID_RAW, "banner@demo.example");
+    expect(bytes).not.toBeNull();
+    expect(Array.from(bytes!)).toEqual(Array.from(base64ToBytes("iVBORw0KGgo=")));
+  });
+
+  it("matches bare (unbracketed) Content-IDs too", () => {
+    const bytes = extractPartByContentId(CID_RAW, "<bare@demo.example>");
+    expect(bytes).not.toBeNull();
+    expect(new TextDecoder().decode(bytes!)).toBe("hello");
+  });
+
+  it("returns null honestly for a missing part", () => {
+    expect(extractPartByContentId(CID_RAW, "missing@demo.example")).toBeNull();
+    expect(extractPartByContentId(CID_RAW, "")).toBeNull();
   });
 });

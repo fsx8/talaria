@@ -4,8 +4,8 @@
 
 import { defineStore } from "pinia";
 import { BackendError, getBackend } from "../api";
-import type { BodyChunk, MessageRef } from "../api/backend-interface";
-import type { BootstrapData, Folder, MailEvent, MessageDetail, MessageSummary, SearchResult } from "../api/types";
+import type { BodyChunk, MessageHeaders, MessageRef } from "../api/backend-interface";
+import type { BootstrapData, DateRange, Folder, GroupRow, MailEvent, MessageDetail, MessageSummary, SearchResult } from "../api/types";
 import { useAccountsStore } from "./accounts";
 import { scheduleBootSnapshotPersist } from "./boot";
 import { useSettingsStore } from "./settings";
@@ -27,6 +27,9 @@ const DETAIL_CACHE_MAX = 24;
 const MARK_READ_DELAY_MS = 900;
 /** How long a moved row stays locally suppressed (IMAP echoes can linger). */
 const MOVE_ECHO_MS = 20_000;
+/** Talaria's own per-call chunk (the addon has no schema cap; 50 keeps
+ *  each round-trip snappy on slow links). */
+const UPDATE_CHUNK_SIZE = 50;
 
 export const useMailStore = defineStore("mail", {
   state: () => ({
@@ -41,6 +44,30 @@ export const useMailStore = defineStore("mail", {
     searchText: "",
     unreadOnly: false,
     flaggedOnly: false,
+    /** WP 1.1: full-text body search (Gloda; slower; needs a non-empty term). */
+    bodySearch: false,
+    /** WP 1.2: attachment type chip ("pdf" | "image"); null = off. Wins
+     *  over body search — the addon refuses the combination. */
+    attachmentType: null as "pdf" | "image" | null,
+    /** WP 1.4: tag chip filter (label or key); null = off. */
+    tagFilter: null as string | null,
+    /** WP 1.3: the register's date scope; "default" = the recent 14-day view. */
+    dateRange: "default" as DateRange,
+    /** WP 1.3: honest "this answer may be partial" state for the footer. */
+    listIncomplete: false,
+    /** WP 1.5: entries (register rows) / senders / conversations modes. */
+    listMode: "entries" as "entries" | "senders" | "conversations",
+    /** Grouped rows for the senders/conversations modes (WP 1.5). */
+    groupRows: [] as GroupRow[],
+    /** Known tags for the chips + the tag picker (WP 1.4); grown at runtime
+     *  from updateMessage warnings (the addon lists known tags there). */
+    knownTags: ["Important", "Work", "Personal", "To Do", "Later"] as string[],
+    /** WP 4.5: the honest count of the CURRENT query (countOnly), or null
+     *  when the seam can't count. Never mixed with totalMatches. */
+    matchCount: null as number | null,
+    /** WP 4.5: batch apply in flight + its head-bar progress. */
+    matchAllBusy: false,
+    matchAllProgress: "" as string,
 
     selectedId: null as string | null,
     detailById: new Map<string, MessageDetail>(),
@@ -90,6 +117,9 @@ export const useMailStore = defineStore("mail", {
     /** Remote-image consent: message ids the user explicitly allowed this
      *  session (never persisted — consent is per message, per session). */
     remoteImagesAllowed: new Set<string>(),
+
+    /* ---- WP 2.2/2.3: raw headers, one lazy entry per opened record ---- */
+    headersById: new Map<string, MessageHeaders>(),
   }),
 
   getters: {
@@ -127,7 +157,9 @@ export const useMailStore = defineStore("mail", {
         const folder = folders.find((f) => f.path === accounts.scopeFolder);
         if (folder) return folder.name;
       }
-      return "Folder";
+      // WP 3.2: a virtual folder is scoped by its saved-search path.
+      const saved = accounts.savedSearches.find((f) => f.path === accounts.scopeFolder);
+      return saved?.name ?? "Folder";
     },
     /** Paperclip hint for a row: true/false when known, undefined when not. */
     derivedAttachments(state) {
@@ -136,6 +168,11 @@ export const useMailStore = defineStore("mail", {
     /** The backend carries a write tier (real sidecar post-W1, mock demo). */
     canOrganize(): boolean {
       return getBackend().updateMessages !== undefined;
+    },
+    /** WP 7.2: delete rides the always-enabled updateMessage trash flag —
+     *  no probe needed; this SPA-side flag is the only gate for it. */
+    canDelete(): boolean {
+      return this.actionsVisible && getBackend().updateMessages !== undefined;
     },
     /** The combined switch: affordances show only when both gates are open. */
     actionsVisible(): boolean {
@@ -199,6 +236,9 @@ export const useMailStore = defineStore("mail", {
 
   actions: {
     buildArgs(extra: { maxResults?: number; offset?: number }) {
+      // Attachment filters win over body search (the addon refuses the
+      // combination); group modes drop body search too.
+      const attachmentActive = this.attachmentType !== null;
       return {
         text: this.searchText,
         unreadOnly: this.unreadOnly || undefined,
@@ -206,8 +246,35 @@ export const useMailStore = defineStore("mail", {
         // Typed queries carry the implicit Search-scope setting; untyped
         // browsing keeps the rail's explicit folder scope.
         scopeFolder: this.typedScopeFolder,
+        searchBody: (!attachmentActive && this.listMode === "entries" && this.bodySearch) || undefined,
+        attachmentType: this.attachmentType ?? undefined,
+        tag: this.tagFilter ?? undefined,
+        dateRange: this.dateRange !== "default" ? this.dateRange : undefined,
+        groupBy:
+          this.listMode === "senders"
+            ? ("sender" as const)
+            : this.listMode === "conversations"
+              ? ("thread" as const)
+              : undefined,
         ...extra,
       };
+    },
+
+    /** The one query branch point: entries page the register, group modes
+     *  fill `groupRows` instead (messages stays empty so batch selection
+     *  never sees group rows). */
+    applyListResult(result: SearchResult, append: boolean) {
+      if (result.groups) {
+        this.groupRows = append ? [...this.groupRows, ...result.groups] : result.groups;
+        if (!append) this.messages = [];
+      } else {
+        this.messages = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages));
+        this.groupRows = [];
+      }
+      this.totalMatches = result.totalMatches;
+      this.hasMore = result.hasMore;
+      this.listIncomplete = result.incomplete === true;
+      if (result.warning) useToastStore().err(`Note: ${result.warning}`);
     },
 
     async refresh() {
@@ -222,11 +289,9 @@ export const useMailStore = defineStore("mail", {
         // A newer query superseded this one (search typing, SSE refresh) —
         // drop the stale page instead of clobbering the newer result.
         if (seq !== this.refreshSeq) return;
-        this.messages = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages));
-        this.totalMatches = result.totalMatches;
-        this.hasMore = result.hasMore;
+        this.applyListResult(result, false);
         // Keep the selection when the message survives the refresh; else drop it.
-        if (this.selectedId && !result.messages.some((m) => m.id === this.selectedId)) {
+        if (this.selectedId && !this.messages.some((m) => m.id === this.selectedId) && !result.groups) {
           this.clearSelection();
         }
         scheduleBootSnapshotPersist(); // keep the repeat-visit snapshot fresh
@@ -248,14 +313,26 @@ export const useMailStore = defineStore("mail", {
       this.listAppending = true;
       try {
         const result = await getBackend().searchMessages(
-          this.buildArgs({ maxResults: this.pageSize, offset: this.messages.length }),
+          this.buildArgs({
+            maxResults: this.pageSize,
+            offset: this.listMode === "entries" ? this.messages.length : this.groupRows.length,
+          }),
         );
         if (seq !== this.refreshSeq) return; // superseded mid-flight
-        const seen = new Set(this.messages.map((m) => m.id));
-        const fresh = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages)).filter((m) => !seen.has(m.id));
-        this.messages.push(...fresh);
-        this.totalMatches = result.totalMatches;
-        this.hasMore = result.hasMore;
+        if (result.groups) {
+          const seen = new Set(this.groupRows.map((g) => `${g.kind}:${g.label}`));
+          const fresh = result.groups.filter((g) => !seen.has(`${g.kind}:${g.label}`));
+          this.groupRows.push(...fresh);
+          this.totalMatches = result.totalMatches;
+          this.hasMore = result.hasMore;
+        } else {
+          const seen = new Set(this.messages.map((m) => m.id));
+          const fresh = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages)).filter((m) => !seen.has(m.id));
+          this.messages.push(...fresh);
+          this.totalMatches = result.totalMatches;
+          this.hasMore = result.hasMore;
+        }
+        if (result.warning) useToastStore().err(`Note: ${result.warning}`);
       } catch (cause) {
         if (seq !== this.refreshSeq) return;
         this.listError =
@@ -268,6 +345,9 @@ export const useMailStore = defineStore("mail", {
 
     setSearchText(text: string) {
       this.searchText = text;
+      // The body-search chip requires a non-empty term — reset it with the
+      // search (the addon refuses searchBody without a query).
+      if (!text) this.bodySearch = false;
       this.scheduleRefresh();
     },
 
@@ -278,6 +358,64 @@ export const useMailStore = defineStore("mail", {
 
     toggleFlaggedFilter() {
       this.flaggedOnly = !this.flaggedOnly;
+      void this.refresh();
+    },
+
+    /** WP 1.1: the "Full text" chip (needs a non-empty search term — the
+     *  addon refuses searchBody without a query). */
+    toggleBodySearch() {
+      this.bodySearch = !this.bodySearch;
+      this.scheduleRefresh();
+    },
+
+    /** WP 1.2: the attachment chips (PDF / images). Attachment filters win
+     *  over body search — the addon refuses the combination; a one-time
+     *  note says so. */
+    toggleAttachmentType(type: "pdf" | "image") {
+      this.attachmentType = this.attachmentType === type ? null : type;
+      if (this.attachmentType && this.bodySearch) {
+        this.bodySearch = false;
+        useToastStore().err("Note: body search dropped — attachment filter replaces it.");
+      }
+      this.scheduleRefresh();
+    },
+
+    /** WP 1.4: the tag chip filter; an unknown tag is answered with the
+     *  addon's warning (toasted by refresh) and matched as a raw keyword. */
+    toggleTagFilter(tag: string) {
+      this.tagFilter = this.tagFilter === tag ? null : tag;
+      void this.refresh();
+    },
+
+    /** WP 1.5: the list-mode switch (entries / senders / conversations).
+     *  Group rows are not messages, so selection state never survives. */
+    setListMode(mode: "entries" | "senders" | "conversations") {
+      if (this.listMode === mode) return;
+      this.listMode = mode;
+      this.exitSelectMode();
+      this.clearSelection();
+      void this.refresh();
+    },
+
+    /** Senders mode activation: re-run as a from:-scoped entries query. */
+    openSender(label: string) {
+      const address = label.match(/<([^>]+)>/)?.[1] ?? label.split(/\s+/).pop() ?? label;
+      this.setListMode("entries");
+      this.setSearchText(`from:${address}`);
+    },
+
+    /** Conversations mode activation: open the newest member's record. */
+    openGroupLatest(row: GroupRow) {
+      if (row.kind === "sender") {
+        this.openSender(row.label);
+        return;
+      }
+      void this.select(row.latestId);
+    },
+
+    /** WP 1.3: switch the register's date scope and refile the page. */
+    setDateRange(range: DateRange) {
+      this.dateRange = range;
       void this.refresh();
     },
 
@@ -296,7 +434,7 @@ export const useMailStore = defineStore("mail", {
       }, delay);
     },
 
-    async select(id: string) {
+    async select(id: string, via?: MessageSummary) {
       if (this.selectedId === id) return;
       const previous = this.selectedId;
       this.cancelMarkRead(); // a new selection abandons the previous open's timer
@@ -305,7 +443,12 @@ export const useMailStore = defineStore("mail", {
       this.bodyError = null;
       this.resetThread();
       if (!this.detailById.has(id)) {
-        const summary = this.messages.find((m) => m.id === id);
+        // The register (entries), a group row (conversations mode) or an
+        // explicit ref (digest popover) may be the referrer.
+        const summary = this.messages.find((m) => m.id === id)
+          ?? this.fromGroupRow(id)
+          ?? via
+          ?? null;
         if (!summary) return;
         this.detailLoading = true;
         try {
@@ -335,6 +478,28 @@ export const useMailStore = defineStore("mail", {
       }
       this.scheduleMarkRead(id);
       void this.loadThread();
+      // WP 2.2: the raw headers trail the open (one lazy call per record);
+      // failures stay silent — the headers viewer simply doesn't appear.
+      void this.loadHeaders(id, via ?? this.fromGroupRow(id) ?? undefined);
+    },
+
+    /** Fire-and-forget headers fetch (List-Unsubscribe + raw viewer). */
+    async loadHeaders(id: string, via?: MessageSummary) {
+      const backend = getBackend();
+      if (typeof backend.getMessageHeaders !== "function" || this.headersById.has(id)) return;
+      const summary = this.messages.find((m) => m.id === id)
+        ?? this.fromGroupRow(id)
+        ?? via;
+      if (!summary) return;
+      try {
+        this.headersById.set(id, await backend.getMessageHeaders(id, summary.folderPath));
+      } catch {
+        /* an errored headers read renders nothing — never a lie */
+      }
+    },
+
+    headersFor(id: string | null): MessageHeaders | undefined {
+      return id ? this.headersById.get(id) : undefined;
     },
 
     /* ---- W1 organize (Round 3): mark-as-read on open ---- */
@@ -374,6 +539,26 @@ export const useMailStore = defineStore("mail", {
      *  the folder path of the summary it was opened from. */
     withFolderPath(detail: MessageDetail, fallback: string): MessageDetail {
       return detail.folderPath ? detail : { ...detail, folderPath: fallback };
+    },
+
+    /** A minimal ref for a group row's newest member (conversations mode:
+     *  the register carries no message rows to find it in). */
+    fromGroupRow(id: string): MessageSummary | null {
+      const group = this.groupRows.find((g) => g.latestId === id);
+      if (!group) return null;
+      return {
+        id,
+        folderPath: group.latestFolderPath,
+        subject: group.kind === "thread" ? group.label : group.detail,
+        author: group.kind === "thread" ? group.detail : group.label,
+        recipients: "",
+        ccList: "",
+        date: group.latestDate,
+        read: group.unread === 0,
+        flagged: false,
+        tags: [],
+        preview: "",
+      };
     },
 
     /** Load the conversation the selected message belongs to. */
@@ -519,25 +704,50 @@ export const useMailStore = defineStore("mail", {
       await this.applyPatch(items, { flagged }, {}, flagged ? "Flagged" : "Flag cleared");
     },
 
+    /** WP 4.1: optimistic tag add/remove with rollback; the addon's
+     *  known-tags warning surfaces via the same path. */
+    async setTags(items: MessageRef[], change: { add?: string[]; remove?: string[] }, okLabel = "Tags updated") {
+      await this.applyPatch(items, { addTags: change.add, removeTags: change.remove }, {}, okLabel);
+    },
+
     /** Shared optimistic patch: flip rows (and the open record's summaries)
      *  immediately, then settle with the backend; any failure restores the
      *  previous values and reports via toast. */
     async applyPatch(
       items: MessageRef[],
-      patch: { read?: boolean; flagged?: boolean },
+      patch: { read?: boolean; flagged?: boolean; addTags?: string[]; removeTags?: string[] },
       opts: { silent?: boolean },
       okLabel: string,
     ) {
       const backend = getBackend();
       if (!backend.updateMessages || items.length === 0 || this.writeBusy) return;
       const toast = useToastStore();
-      // Capture + optimistic flip on every visible copy of each row.
-      const before: Array<{ row: MessageSummary; read: boolean; flagged: boolean }> = [];
+      // Capture + optimistic flip on every visible copy of each row — the
+      // register/thread summaries AND the cached record sheets (the reader's
+      // tag chips render from the detail).
+      const before: Array<{ row: MessageSummary; read: boolean; flagged: boolean; tags: string[] }> = [];
+      const beforeDetails: Array<{ detail: MessageDetail; tags: string[] }> = [];
       for (const item of items) {
+        const detail = this.detailById.get(item.id) ?? this.threadDetails.get(item.id);
+        if (detail) beforeDetails.push({ detail, tags: [...detail.tags] });
         for (const row of this.rowsById(item.id)) {
-          before.push({ row, read: row.read, flagged: row.flagged });
+          before.push({ row, read: row.read, flagged: row.flagged, tags: [...row.tags] });
           if (patch.read !== undefined) row.read = patch.read;
           if (patch.flagged !== undefined) row.flagged = patch.flagged;
+          if (patch.addTags?.length || patch.removeTags?.length) {
+            const tags = new Set(row.tags);
+            for (const tag of patch.addTags ?? []) tags.add(tag);
+            for (const tag of patch.removeTags ?? []) tags.delete(tag);
+            row.tags = [...tags];
+          }
+        }
+      }
+      for (const entry of beforeDetails) {
+        if (patch.addTags?.length || patch.removeTags?.length) {
+          const tags = new Set(entry.detail.tags);
+          for (const tag of patch.addTags ?? []) tags.add(tag);
+          for (const tag of patch.removeTags ?? []) tags.delete(tag);
+          entry.detail.tags = [...tags];
         }
       }
       this.writeBusy = true;
@@ -548,12 +758,29 @@ export const useMailStore = defineStore("mail", {
         } else if (!opts.silent) {
           toast.ok(items.length > 1 ? `${okLabel} · ${result.updated}` : okLabel);
         }
-        if (result.warning) toast.err(`Note: ${result.warning}`);
+        if (result.warning) {
+          toast.err(`Note: ${result.warning}`);
+          // Session-cache growth: anything the seam just applied is by
+          // definition a known tag on this account — the picker offers it.
+          const known = new Set(this.knownTags);
+          let grew = false;
+          for (const tag of [...(patch.addTags ?? [])]) {
+            if (!known.has(tag)) {
+              known.add(tag);
+              grew = true;
+            }
+          }
+          if (grew) this.knownTags = [...known];
+        }
         void useAccountsStore().refreshUnread();
       } catch (cause) {
         for (const entry of before) {
           entry.row.read = entry.read;
           entry.row.flagged = entry.flagged;
+          entry.row.tags = entry.tags;
+        }
+        for (const entry of beforeDetails) {
+          entry.detail.tags = entry.tags;
         }
         if (!opts.silent) {
           toast.err(cause instanceof Error ? cause.message : "The change was rolled back.");
@@ -607,9 +834,11 @@ export const useMailStore = defineStore("mail", {
      * Move entries to a folder: optimistic removal from the register (with
      * a local echo-suppression window), refresh + tally on success,
      * re-insert + refresh on failure. No confirmation dialog — the picker
-     * click IS the confirmation, and moves are reversible.
+     * click IS the confirmation, and moves are reversible. WP 4.4: the
+     * settled slip carries an Undo action (7 s) unless the caller declines
+     * (the composer's discard is final by design).
      */
-    async moveTo(items: MessageRef[], target: Folder) {
+    async moveTo(items: MessageRef[], target: Folder, opts: { undoable?: boolean } = {}) {
       const backend = getBackend();
       if (!backend.updateMessages || items.length === 0 || this.writeBusy) return;
       const toast = useToastStore();
@@ -632,12 +861,24 @@ export const useMailStore = defineStore("mail", {
       }
       this.totalMatches = Math.max(0, this.totalMatches - originals.length);
 
+      // WP 4.4: the origin folder per moved id — the undo map.
+      const origins = new Map<string, string>();
+      for (const item of items) {
+        const origin = items.find((i) => i.id === item.id)?.folderPath;
+        if (origin) origins.set(item.id, origin);
+      }
+
       this.writeBusy = true;
       try {
         const result = await backend.updateMessages(items, { moveTo: target.path });
         const moved = result.updated - result.notFound.length;
         if (moved > 0) {
-          toast.ok(`Filed ${moved > 1 ? `${moved} entries` : "entry"} under ${target.name}`);
+          const label = `Filed ${moved > 1 ? `${moved} entries` : "entry"} under ${target.name}`;
+          if (opts.undoable === false) {
+            toast.ok(label);
+          } else {
+            toast.okWithAction(label, { label: "Undo", run: () => this.undoMove(origins, target.path) });
+          }
         }
         if (result.notFound.length > 0) {
           toast.err(`${result.notFound.length} not found — already moved?`);
@@ -665,6 +906,164 @@ export const useMailStore = defineStore("mail", {
       void useAccountsStore().refreshUnread();
     },
 
+    /**
+     * WP 4.4: undo the last move — re-file the touched ids from the
+     * destination back to their origin folders. The moved ids are the
+     * CAPTURED ids (IMAP copies settle under new ids; the captured ones
+     * still point at the rows we moved). pendingMoves entries for the
+     * destination are deleted, else the 20 s echo suppression would hide
+     * the restored rows. Failure toasts honestly and leaves rows moved.
+     */
+    async undoMove(origins: Map<string, string>, movedTo: string) {
+      const backend = getBackend();
+      if (!backend.updateMessages) return;
+      const toast = useToastStore();
+      // Group by origin folder (updateMessage takes one folderPath per call).
+      const byOrigin = new Map<string, string[]>();
+      for (const [id, origin] of origins) {
+        if (!origin) continue;
+        const ids = byOrigin.get(origin) ?? [];
+        if (!ids.includes(id)) ids.push(id);
+        byOrigin.set(origin, ids);
+      }
+      this.writeBusy = true;
+      try {
+        for (const [origin, ids] of byOrigin) {
+          await backend.updateMessages(
+            ids.map((id) => ({ id, folderPath: movedTo })),
+            { moveTo: origin },
+          );
+          for (const id of ids) {
+            this.pendingMoves.delete(id);
+          }
+        }
+        toast.ok("Move undone");
+      } catch (cause) {
+        toast.err(cause instanceof Error ? cause.message : "The undo failed — the entries stay where they are.");
+      } finally {
+        this.writeBusy = false;
+      }
+      void this.refresh();
+      this.scheduleRefresh(5_000);
+      this.scheduleSettleRefresh(20_000);
+      void useAccountsStore().refreshUnread();
+    },
+
+    /* ---- WP 7.2: delete to Trash (rides the always-enabled trash flag) ---- */
+
+    /**
+     * Delete entries: Trash semantics via updateMessage { trash: true } —
+     * moved to Trash, recoverable via the Discarded section and the undo
+     * slip. Optimistic removal mirroring moveTo, with the same echo
+     * suppression and settle passes. Refused inside the Discarded scopes
+     * (WP 1.7): permanence there belongs to WP 7.3's explicit dialog.
+     */
+    async deleteItems(items: MessageRef[], opts: { undoable?: boolean } = {}) {
+      const backend = getBackend();
+      const accounts = useAccountsStore();
+      if (!backend.updateMessages || items.length === 0 || this.writeBusy) return;
+      if (accounts.scopeIsDiscarded) return;
+      const toast = useToastStore();
+      const accountsOf = items.map((item) => ({ item, trash: accounts.trashOfFolderPath(item.folderPath) }));
+      const unknownTrash = accountsOf.filter((entry) => !entry.trash);
+      if (unknownTrash.length === items.length) {
+        toast.err("This account's Trash folder is unknown — delete it in Thunderbird.");
+        return;
+      }
+      const deleting = new Set(items.map((i) => i.id));
+      if (this.selectedId && deleting.has(this.selectedId)) this.clearSelection();
+      if (this.selectMode) this.exitSelectMode();
+
+      // Optimistic removal (descending so the captured indexes stay valid).
+      const originals: Array<{ index: number; row: MessageSummary }> = [];
+      for (let i = this.messages.length - 1; i >= 0; i--) {
+        const row = this.messages[i]!;
+        if (deleting.has(row.id) && row.folderPath !== accountsOf.find((e) => e.item.id === row.id)?.trash?.path) {
+          originals.push({ index: i, row });
+          this.messages.splice(i, 1);
+        }
+      }
+      const sentToTrash: MessageRef[] = [];
+      const origins = new Map<string, string>();
+      for (const entry of accountsOf) {
+        if (!entry.trash) continue;
+        sentToTrash.push(entry.item);
+        origins.set(entry.item.id, entry.item.folderPath);
+        this.pendingMoves.set(entry.item.id, { until: Date.now() + MOVE_ECHO_MS, to: entry.trash.path });
+      }
+      this.totalMatches = Math.max(0, this.totalMatches - originals.length);
+
+      this.writeBusy = true;
+      try {
+        const result = await backend.updateMessages(sentToTrash, { trash: true });
+        const deleted = result.updated - result.notFound.length;
+        if (deleted > 0) {
+          const label = `Deleted ${deleted > 1 ? `${deleted} entries` : "entry"}`;
+          if (opts.undoable === false) {
+            toast.ok(label);
+          } else {
+            toast.okWithAction(label, { label: "Undo", run: () => this.undoDelete(origins) });
+          }
+        }
+        if (result.notFound.length > 0) {
+          toast.err(`${result.notFound.length} not found — already moved?`);
+        }
+        if (result.warning) toast.err(`Note: ${result.warning}`);
+      } catch (cause) {
+        for (const { index, row } of originals.reverse()) {
+          this.messages.splice(index, 0, row);
+        }
+        this.totalMatches += originals.length;
+        for (const item of items) this.pendingMoves.delete(item.id);
+        toast.err(cause instanceof Error ? cause.message : "The delete was rolled back.");
+      } finally {
+        this.writeBusy = false;
+      }
+      // Same settle discipline as a move: IMAP deletes settle asynchronously.
+      void this.refresh();
+      this.scheduleRefresh(5_000);
+      this.scheduleSettleRefresh(20_000);
+      void accounts.refreshUnread();
+    },
+
+    /** WP 7.2 undo: re-file the deleted ids from Trash back to their origin
+     *  folders (plain moveTo — the Trash copy is the source of truth). */
+    async undoDelete(origins: Map<string, string>) {
+      const backend = getBackend();
+      const accounts = useAccountsStore();
+      if (!backend.updateMessages) return;
+      const toast = useToastStore();
+      const byOrigin = new Map<string, string[]>();
+      for (const [id, origin] of origins) {
+        if (!origin) continue;
+        const trash = accounts.trashOfFolderPath(origin);
+        if (!trash) continue;
+        const ids = byOrigin.get(`${trash.path}\n${origin}`) ?? [];
+        if (!ids.includes(id)) ids.push(id);
+        byOrigin.set(`${trash.path}\n${origin}`, ids);
+      }
+      this.writeBusy = true;
+      try {
+        for (const [key, ids] of byOrigin) {
+          const [trashPath, origin] = key.split("\n");
+          await backend.updateMessages(
+            ids.map((id) => ({ id, folderPath: trashPath! })),
+            { moveTo: origin! },
+          );
+          for (const id of ids) this.pendingMoves.delete(id);
+        }
+        toast.ok("Delete undone");
+      } catch (cause) {
+        toast.err(cause instanceof Error ? cause.message : "The undo failed — the entries stay in Trash.");
+      } finally {
+        this.writeBusy = false;
+      }
+      void this.refresh();
+      this.scheduleRefresh(5_000);
+      this.scheduleSettleRefresh(20_000);
+      void accounts.refreshUnread();
+    },
+
     /** Create a folder inline from the move picker; the tree refetches and
      *  the folder appears once the server confirms (null path = pending). */
     async createFolderUnder(parentPath: string, name: string): Promise<boolean> {
@@ -688,6 +1087,121 @@ export const useMailStore = defineStore("mail", {
         return false;
       } finally {
         this.writeBusy = false;
+      }
+    },
+
+    /* ---- WP 4.2: run the account's manually-run filters on the scope ---- */
+
+    /** Batch consequence = reversible moves → marginalia with an explicit
+     *  verb (DESIGN.md posture), never a dialog. */
+    async runFilters() {
+      const backend = getBackend();
+      const accounts = useAccountsStore();
+      const toast = useToastStore();
+      const folderPath = accounts.scopeFolder;
+      if (typeof backend.runFilters !== "function" || !folderPath || this.writeBusy) return;
+      this.writeBusy = true;
+      try {
+        const result = await backend.runFilters(folderPath);
+        const name = accounts.folderByPath(folderPath)?.name ?? "the folder";
+        if (result.warning) {
+          toast.err(`Note: ${result.warning}`);
+        } else {
+          const skipped = result.skipped?.length ?? 0;
+          toast.ok(
+            skipped > 0
+              ? `Filters ran on ${name} · ${skipped} rule${skipped === 1 ? "" : "s"} skipped — ${result.skipped!.slice(0, 2).join("; ")}`
+              : `Filters ran on ${name}`,
+          );
+        }
+        void this.refresh();
+        void accounts.refreshUnread();
+      } catch (cause) {
+        toast.err(cause instanceof Error ? cause.message : "The filter run failed.");
+      } finally {
+        this.writeBusy = false;
+      }
+    },
+
+    /* ---- WP 4.5: apply read/flag to EVERY match of the current query ---- */
+
+    /** The honest count beside the "Match all" button (countOnly totals,
+     *  debounced, never during a load — a different shape than the register
+     *  page's own number, and never mixed with it). */
+    async refreshMatchCount() {
+      const backend = getBackend();
+      if (typeof backend.countMessages !== "function") {
+        this.matchCount = null;
+        return;
+      }
+      if (this.listLoading || this.listAppending) return;
+      try {
+        const { count } = await backend.countMessages(
+          this.buildArgs({ maxResults: 1, offset: 0 }),
+        );
+        // Only a count from the CURRENT query generation may land.
+        this.matchCount = count;
+      } catch {
+        this.matchCount = null;
+      }
+    },
+
+    /**
+     * Page through every match of the current query (cap 2 000 with an
+     * honest stop), applying one patch in UPDATE_CHUNK-sized batches with
+     * progress in the head bar. Reversible — the undo of record is a
+     * second click (mark unread), so no dialog.
+     */
+    async collectAllMatching(cap = 2_000): Promise<MessageRef[]> {
+      const collected: MessageRef[] = [];
+      let offset = 0;
+      while (offset < cap) {
+        const result = await getBackend().searchMessages(
+          this.buildArgs({ maxResults: 200, offset }),
+        );
+        for (const row of result.messages) collected.push({ id: row.id, folderPath: row.folderPath });
+        if (!result.hasMore || result.messages.length === 0) break;
+        offset += result.messages.length;
+      }
+      if (collected.length >= cap) {
+        useToastStore().err(`Stopped at ${cap.toLocaleString()} — narrow the query.`);
+      }
+      return collected.slice(0, cap);
+    },
+
+    /** Mark every match read/flagged (or reverse it), chunked + progress. */
+    async applyToAllMatching(patch: { read?: boolean; flagged?: boolean }) {
+      const backend = getBackend();
+      if (!backend.updateMessages || this.writeBusy || this.matchAllBusy) return;
+      const accounts = useAccountsStore();
+      // WP 1.7 discipline: bulk writes stay out of the Discarded scopes.
+      if (accounts.scopeIsDiscarded) return;
+      const toast = useToastStore();
+      this.matchAllBusy = true;
+      try {
+        const all = await this.collectAllMatching();
+        if (all.length === 0) {
+          toast.ok("Nothing matched — nothing to file.");
+          return;
+        }
+        let done = 0;
+        for (let i = 0; i < all.length; i += UPDATE_CHUNK_SIZE) {
+          const chunk = all.slice(i, i + UPDATE_CHUNK_SIZE);
+          await backend.updateMessages(chunk, patch);
+          done += chunk.length;
+          this.matchAllProgress = `${done.toLocaleString()} of ${all.length.toLocaleString()}`;
+        }
+        const okLabel = patch.read === false ? "Marked unread" : patch.read ? "Marked read" : "Flagged";
+        toast.ok(`${okLabel} · ${all.length.toLocaleString()} entries`);
+        void this.refresh();
+        this.scheduleSettleRefresh(5_000);
+        void accounts.refreshUnread();
+      } catch (cause) {
+        toast.err(cause instanceof Error ? cause.message : "The batch change failed part-way — refresh to see what stuck.");
+        void this.refresh();
+      } finally {
+        this.matchAllBusy = false;
+        this.matchAllProgress = "";
       }
     },
 
@@ -725,8 +1239,10 @@ export const useMailStore = defineStore("mail", {
 
     applyRecentPage(result: SearchResult) {
       this.messages = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages));
+      this.groupRows = [];
       this.totalMatches = result.totalMatches;
       this.hasMore = result.hasMore;
+      this.listIncomplete = result.incomplete === true;
       this.listError = null;
       this.listLoading = false;
       this.listAppending = false;
@@ -760,10 +1276,14 @@ export const useMailStore = defineStore("mail", {
 
     reset() {
       this.messages = [];
+      this.groupRows = [];
       this.totalMatches = 0;
       this.hasMore = false;
       this.selectedId = null;
       this.listError = null;
+      this.listIncomplete = false;
+      this.attachmentType = null;
+      this.tagFilter = null;
       this.resetThread();
       this.cancelMarkRead();
       this.exitSelectMode();

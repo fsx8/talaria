@@ -215,5 +215,217 @@ for (let i = 0; i < totalInputs; i++) {
 }
 result.steps.restored = await page.$$eval('.card:has(h3:text("Accounts")) label input:checked', (els) => els.length);
 
+/* ---- Tier 1 search group (WP 1.1–1.6): body search, attachment chips,
+ * date ranges, tag chips, dedup badge, list modes ---- */
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForTimeout(800);
+
+// WP 1.1: the Full text chip is disabled while the search field is empty…
+const bodyChip = 'button[title*="Full text"]';
+result.steps.bodyChipDisabledWhenEmpty = await page.$eval(bodyChip, (el) => el.disabled);
+// …and surfaces the body-only match when pressed (the term lives only in
+// a body: no header/preview row matches without the chip, one matches with).
+await page.fill("#talaria-search", "umgewandelten");
+await page.waitForTimeout(900);
+const beforeBody = await page.$$eval("[role=option]", (els) => els.length);
+await page.click(bodyChip);
+await page.waitForTimeout(900);
+result.steps.bodyChipPressed = await page.$eval(bodyChip, (el) => el.getAttribute("aria-pressed") === "true");
+result.steps.bodyChipHint = await page.$eval(bodyChip, (el) => (el.getAttribute("title") ?? "").includes("slower"));
+const afterBody = await page.$$eval("[role=option]", (els) => els.length);
+result.steps.bodySearchChanges = beforeBody === 0 && afterBody >= 1;
+result.steps.bodySearchRow = await page.$$eval("[role=option]", (els) =>
+  els.some((r) => (r.textContent ?? "").includes("Logo refresh")),
+).catch(() => false);
+await page.click(bodyChip); // off again
+await page.fill("#talaria-search", "");
+await page.waitForTimeout(700);
+
+// WP 1.2: the PDF chip matches attachments and the rows name the files.
+await page.click('button[aria-pressed]:has-text("PDF")');
+await page.waitForTimeout(900);
+result.steps.pdfChipPressed = await page.$$eval('[aria-pressed="true"]', (els) =>
+  els.some((b) => (b.textContent ?? "").trim() === "PDF"),
+);
+result.steps.pdfRowsNameFiles = await page.$$eval("[role=option]", (els) =>
+  els.some((r) => (r.textContent ?? "").includes("Matched:")),
+);
+result.steps.pdfFooterNote = await page.isVisible("text=Matched among the last 500 messages with attachments");
+await page.click('button[aria-pressed="true"]:has-text("PDF")');
+await page.waitForTimeout(600);
+
+// WP 1.3: the range presets change the page and their label.
+const rangeSummary = 'summary[aria-label^="Date range"]';
+result.steps.rangeLabelDefault = await page.$eval(rangeSummary, (el) => el.textContent?.trim());
+await page.click(rangeSummary);
+await page.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="Date range"] button:has-text("All time")');
+await page.waitForTimeout(900);
+result.steps.rangeLabelAllTime = await page.$eval(rangeSummary, (el) => el.textContent?.trim());
+result.steps.rangeAllTimeRows = await page.$$eval("[role=option]", (els) => els.length);
+await page.click(rangeSummary);
+await page.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="Date range"] button:has-text("Today")');
+await page.waitForTimeout(900);
+result.steps.rangeTodayLabel = await page.$eval(rangeSummary, (el) => el.textContent?.trim());
+result.steps.rangeTodayChanged = result.steps.rangeTodayLabel === "Today";
+await page.click(rangeSummary);
+await page.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="Date range"] button:has-text("Recent")');
+await page.waitForTimeout(900);
+
+// WP 1.4: the Important tag chip narrows the register.
+const rowsBeforeTag = await page.$$eval("[role=option]", (els) => els.length);
+await page.click('button[aria-pressed]:has-text("Important")');
+await page.waitForTimeout(900);
+const rowsAfterTag = await page.$$eval("[role=option]", (els) => els.length);
+result.steps.tagChipNarrows = rowsAfterTag < rowsBeforeTag;
+await page.click('button[aria-pressed="true"]:has-text("Important")');
+await page.waitForTimeout(600);
+
+// WP 1.6: the seeded duplicate pair shows the ×N copies affordance.
+await page.fill("#talaria-search", "Rechnung 24816");
+await page.waitForTimeout(900);
+result.steps.dupBadge = await page.$$eval("[role=option]", (els) =>
+  els.some((r) => (r.textContent ?? "").includes("copies")),
+);
+result.steps.dupBadgeTitle = await page.$$eval('[role=option] [title*="Also filed under"]', (els) => els.length > 0);
+await page.fill("#talaria-search", "");
+await page.waitForTimeout(700);
+
+// WP 1.5: the list modes — group rows carry count badges, Select hides,
+// a sender row re-files the search as from:, a conversation row opens.
+result.steps.selectVisibleEntries = await page.isVisible('button[aria-label="Select entries for batch actions"]');
+await page.click('summary[aria-label="List mode"]');
+await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Senders")');
+await page.waitForTimeout(900);
+// the menu closes itself; make sure no panel overlays the rows
+await page.keyboard.press("Escape").catch(() => {});
+await page.waitForTimeout(300);
+result.steps.groupRowsShown = await page.$$eval('[role=option] .badge', (els) => els.length > 0);
+result.steps.selectHiddenInGroups = (await page.$$eval('button[aria-label="Select entries for batch actions"]', (els) => els.length)) === 0;
+// click the first sender group → the search field carries from:
+await page.click("[role=option]");
+await page.waitForTimeout(900);
+result.steps.senderClickFillsSearch = (await page.$eval("#talaria-search", (el) => el.value)).startsWith("from:");
+await page.fill("#talaria-search", "");
+await page.waitForTimeout(700);
+await page.click('summary[aria-label="List mode"]');
+await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Conversations")');
+await page.waitForTimeout(900);
+await page.click("[role=option]");
+await page.waitForTimeout(900);
+result.steps.conversationOpensReader = await page.isVisible("article.record-sheet");
+await page.keyboard.press("Escape");
+await page.waitForTimeout(400);
+await page.click('summary[aria-label="List mode"]');
+await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Entries")');
+await page.waitForTimeout(900);
+result.steps.selectBackInEntries = await page.isVisible('button[aria-label="Select entries for batch actions"]');
+
+/* ---- Tier 1 reader group (WP 2.1/2.4/2.5/2.7) ---- */
+
+// WP 2.1: the cid: fixture renders its inline image while remote images
+// stay blocked (no consent given — the consent card is NOT shown either,
+// because the demo newsletter carries no remote images). The record stays
+// open: the source/preview steps below reuse it.
+await page.fill("#talaria-search", "Counterfeit");
+await page.waitForTimeout(900);
+await page.locator('[role=option]', { hasText: "Counterfeit Coffee" }).first().click();
+await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
+await page.waitForTimeout(1_200);
+result.steps.cidImageSpliced = await page.$$eval('article.record-sheet img[src^="blob:"]', (els) => els.length > 0);
+result.steps.noConsentCard = !(await page.isVisible("text=remote images blocked"));
+
+// WP 2.4: the raw-source overlay — open, exact-byte caption, Esc closes.
+result.steps.sourceButton = await page.isVisible('button[aria-label="View message source"]');
+await page.click('button[aria-label="View message source"]');
+await page.waitForSelector('[aria-label="Message source"]', { timeout: 10_000 });
+await page.waitForTimeout(600);
+result.steps.sourceCaption = await page.$eval('[aria-label="Message source"] .agate', (el) => /bytes/.test(el.textContent ?? ""));
+result.steps.sourceBody = await page.$$eval('[aria-label="Message source"] pre', (els) => els[0]?.textContent?.length > 0);
+await page.keyboard.press("Escape");
+await page.waitForTimeout(400);
+result.steps.sourceEscCloses = (await page.$$eval('[aria-label="Message source"]', (els) => els.length)) === 0;
+
+// WP 2.5: previews (PDF + PNG) open and close cleanly; Save all downloads
+// every file with the aggregate toast.
+await page.fill("#talaria-search", "");
+await page.waitForTimeout(900);
+const logoRow = page.locator('[role=option]', { hasText: "second round of variants" }).first();
+await logoRow.click();
+await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
+await page.waitForTimeout(600);
+result.steps.previewButtons = await page.$$eval('article.record-sheet button[aria-label^="Preview"]', (els) => els.length);
+await page.click('button[aria-label^="Preview"]');
+await page.waitForSelector('[aria-label^="Preview of"]', { timeout: 10_000 });
+result.steps.previewOpened = true;
+result.steps.previewFallback = await page.isVisible("text=Open in new tab");
+await page.keyboard.press("Escape");
+await page.waitForTimeout(400);
+result.steps.previewCloses = (await page.$$eval('[aria-label^="Preview of"]', (els) => els.length)) === 0;
+const downloads = [];
+page.on("download", (d) => downloads.push(d.suggestedFilename()));
+await page.click('button:has-text("Save all")');
+await page.waitForTimeout(2_500);
+result.steps.saveAllDownloads = downloads.length;
+result.steps.saveAllToast = await page.$$eval(".toast", (els) =>
+  els.some((t) => /Saved 2 attachments/.test(t.textContent ?? "")),
+);
+await page.keyboard.press("Escape");
+await page.waitForTimeout(300);
+
+// WP 2.7: the .ics invite card renders from the seeded VEVENT.
+await page.fill("#talaria-search", "Atelier-Termine");
+await page.waitForTimeout(900);
+await page.locator('[role=option]', { hasText: "Atelier-Termine" }).first().click();
+await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
+await page.waitForTimeout(1_500);
+result.steps.icsCard = await page.isVisible("text=Import into Thunderbird to respond.");
+result.steps.icsSummary = await page.$$eval("article.record-sheet h3 + .rounded-field, article.record-sheet .font-semibold", (els) =>
+  els.some((e) => (e.textContent ?? "").includes("Atelier-Termine KW 48")),
+);
+await page.keyboard.press("Escape");
+
+/* ---- Tier 1 WP 3.2: the Thunderbird virtual folders ---- */
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForTimeout(900);
+result.steps.virtualSection = await page.isVisible("aside >> text=Virtual folders");
+result.steps.virtualSeeds = await page.$$eval("aside button", (els) =>
+  ["Invoices", "Print jobs"].filter((name) => els.some((b) => (b.textContent ?? "").trim().includes(name))),
+);
+// click a virtual folder → the register re-runs its conditions
+await page.locator("aside button", { hasText: "Invoices" }).first().click();
+await page.waitForTimeout(1_200);
+result.steps.virtualScopeHead = await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
+result.steps.virtualRowsMatch = await page.$$eval("[role=option]", (els) =>
+  els.length > 0 && els.every((r) => (r.textContent ?? "").toLowerCase().includes("rechnung") || (r.textContent ?? "").includes("Rechnung")),
+);
+result.steps.virtualNote = await page.isVisible("aside >> text=Created in Thunderbird");
+// create a minimal virtual folder over the current scope (Invoices' path
+// is a virtual scope — create over a REAL folder: scope to Inbox first)
+await page.locator("aside button", { hasText: "All mail" }).first().click();
+await page.waitForTimeout(800);
+await page.locator("aside button", { hasText: "Inbox" }).first().click();
+await page.waitForTimeout(1_000);
+await page.click('aside button[aria-label="New virtual folder over the scoped register"]').catch(() => {});
+await page.waitForTimeout(400);
+if (await page.isVisible('aside input[aria-label="Virtual folder name"]')) {
+  await page.fill('aside input[aria-label="Virtual folder name"]', "Logo drafts");
+  await page.fill('aside input[aria-label="Subject contains"]', "Logo");
+  await page.click('aside button:has-text("Create")');
+  await page.waitForTimeout(1_200);
+  result.steps.virtualCreated = await page.$$eval("aside button", (els) =>
+    els.some((b) => (b.textContent ?? "").includes("Logo drafts")),
+  );
+} else {
+  result.steps.virtualCreated = "form did not open";
+}
+
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

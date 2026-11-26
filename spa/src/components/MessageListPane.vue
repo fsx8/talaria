@@ -8,26 +8,46 @@ import { computed, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import MessageRow from "./MessageRow.vue";
 import MoveMenu from "./MoveMenu.vue";
+import TagPicker from "./TagPicker.vue";
 import { groupCount } from "../composables/format";
+import type { DateRange, GroupRow, MessageSummary } from "../api/types";
+import { getBackend } from "../api";
+import { useAccountsStore } from "../stores/accounts";
+import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useSettingsStore } from "../stores/settings";
+import { useToastStore } from "../stores/toast";
 import { useUiStore } from "../stores/ui";
 
 const mail = useMailStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
+const accounts = useAccountsStore();
 const compose = useComposeStore();
 
 const scrollRef = ref<HTMLElement | null>(null);
 
+/** WP 1.5: the flat array behind the virtualizer — group rows in the
+ *  senders/conversations modes, message rows in the default entries mode.
+ *  A single virtualizer serves both (every row is one line). */
+const rows = computed<Array<{ kind: "entry"; summary: MessageSummary } | { kind: "group"; group: GroupRow }>>(() =>
+  mail.listMode === "entries"
+    ? mail.messages.map((summary) => ({ kind: "entry" as const, summary }))
+    : mail.groupRows.map((group) => ({ kind: "group" as const, group })),
+);
+
 const virtualizer = useVirtualizer(
   computed(() => ({
-    count: mail.messages.length,
+    count: rows.value.length,
     getScrollElement: () => scrollRef.value,
     estimateSize: () => (settings.density === "compact" ? 46 : 66),
     overscan: 10,
-    getItemKey: (index: number) => mail.messages[index]?.id ?? `idx-${index}`,
+    getItemKey: (index: number) => {
+      const row = rows.value[index];
+      if (!row) return `idx-${index}`;
+      return row.kind === "entry" ? row.summary.id : `group:${row.group.kind}:${row.group.label}`;
+    },
   })),
 );
 
@@ -72,6 +92,178 @@ function retry() {
   void mail.refresh();
 }
 
+/** WP 1.5: typed row accessors — the template's two MessageRow branches
+ *  each bind their own row kind without cross-branch narrowing. */
+function entryAt(index: number): MessageSummary | undefined {
+  const row = rows.value[index];
+  return row?.kind === "entry" ? row.summary : undefined;
+}
+function groupAt(index: number): GroupRow | undefined {
+  const row = rows.value[index];
+  return row?.kind === "group" ? row.group : undefined;
+}
+
+/* ---- WP 1.2 / 1.4 / 1.5 head-bar controls ---- */
+
+const listModes = [
+  { value: "entries", label: "Entries", hint: "One row per message" },
+  { value: "senders", label: "Senders", hint: "One row per sender" },
+  { value: "conversations", label: "Conversations", hint: "One row per conversation" },
+] as const;
+
+const modeMenu = ref<HTMLDetailsElement | null>(null);
+
+function chooseMode(mode: (typeof listModes)[number]["value"]) {
+  mail.setListMode(mode);
+  modeMenu.value?.removeAttribute("open");
+}
+
+/** WP 1.7: batch controls stay out of the Discarded scopes, and group rows
+ *  are not messages — Select only exists in entries mode on normal scopes. */
+const selectAllowed = computed(
+  () => mail.actionsVisible && mail.listMode === "entries" && !accounts.scopeIsDiscarded,
+);
+
+/** WP 3.1: Sync-now rides the refreshFolder seam. */
+const canSync = computed(() => typeof getBackend().refreshFolder === "function");
+/** WP 4.2: Run-filters rides the runFilters seam. */
+const canRunFilters = computed(() => typeof getBackend().runFilters === "function");
+
+/* ---- WP 7.3: Empty Trash/Junk — the one confirm dialog ---- */
+
+const canEmptySeam = computed(() => typeof getBackend().emptyFolder === "function");
+const capabilities = useCapabilitiesStore();
+void capabilities.ensureProbed();
+
+const emptyTarget = computed<"trash" | "junk" | null>(() => {
+  if (!accounts.scopeIsDiscarded || !accounts.scopeFolder) return null;
+  const folder = accounts.folderByPath(accounts.scopeFolder);
+  if (!folder || (folder.kind !== "trash" && folder.kind !== "junk")) return null;
+  // Probe-gated per kind: emptyTrash / emptyJunk are gate tools — the
+  // affordance exists only where the tools/list probe lists the tool.
+  const tool = folder.kind === "trash" ? "emptyTrash" : "emptyJunk";
+  return capabilities.hasTool(tool) ? folder.kind : null;
+});
+
+const emptyDialogOpen = ref(false);
+const emptyCount = ref<number | null>(null);
+const emptyBusy = ref(false);
+
+/** The dialog's count comes from a FRESH countOnly call — never a stale
+ *  tally (an irreversible action deserves a current number). */
+async function openEmptyDialog() {
+  if (!accounts.scopeFolder || !emptyTarget.value) return;
+  emptyDialogOpen.value = true;
+  emptyCount.value = null;
+  try {
+    const counted = await getBackend().countMessages?.(
+      mail.buildArgs({ maxResults: 1, offset: 0 }),
+    );
+    emptyCount.value = counted?.count ?? null;
+  } catch {
+    emptyCount.value = null;
+  }
+}
+
+async function confirmEmpty() {
+  const backend = getBackend();
+  const path = accounts.scopeFolder;
+  if (!path || !canEmptySeam.value || emptyBusy.value) return;
+  emptyBusy.value = true;
+  try {
+    await backend.emptyFolder!(path);
+    useToastStore().ok(`Emptied ${mail.scopeLabel}`);
+    emptyDialogOpen.value = false;
+    void mail.refresh();
+    void accounts.refreshUnread();
+  } catch (cause) {
+    useToastStore().err(cause instanceof Error ? cause.message : "The folder could not be emptied.");
+  } finally {
+    emptyBusy.value = false;
+  }
+}
+
+function cancelEmpty() {
+  emptyDialogOpen.value = false;
+  emptyCount.value = null;
+}
+
+/* ---- WP 4.5: apply to every match of the current query ---- */
+
+const matchAllAllowed = computed(
+  () => mail.canOrganize && mail.listMode === "entries" && !accounts.scopeIsDiscarded,
+);
+
+const matchAllLabel = computed(() => {
+  if (mail.matchAllBusy) return mail.matchAllProgress || "Filing…";
+  const count = mail.matchCount;
+  return count !== null ? `Match all (${groupCount(count)})` : "Match all";
+});
+
+function matchAllRead() {
+  void mail.applyToAllMatching({ read: true });
+}
+
+/** The count trails the query, debounced — the register's own number stays
+ *  the authoritative page figure. */
+let countTimer: ReturnType<typeof setTimeout> | null = null;
+watch(
+  () => [mail.searchText, mail.unreadOnly, mail.flaggedOnly, mail.tagFilter, mail.attachmentType, mail.dateRange, accounts.scopeFolder],
+  () => {
+    if (countTimer) clearTimeout(countTimer);
+    countTimer = setTimeout(() => void mail.refreshMatchCount(), 300);
+  },
+  { immediate: true },
+);
+
+// A scope switch into Trash/Junk (or a group mode) must not leave a stale
+// selection bar behind.
+watch(selectAllowed, (allowed) => {
+  if (!allowed && mail.selectMode) mail.exitSelectMode();
+});
+
+/* ---- WP 1.3: the date-range presets ---- */
+
+interface RangePreset {
+  value: Exclude<DateRange, { start: string; end: string }> | "custom";
+  label: string;
+  hint: string;
+}
+
+const rangePresets: RangePreset[] = [
+  { value: "default", label: "Recent", hint: "The last 14 days — the default page" },
+  { value: "today", label: "Today", hint: "Filed today" },
+  { value: "7d", label: "7 days", hint: "The last seven days" },
+  { value: "30d", label: "30 days", hint: "The last thirty days" },
+  { value: "month", label: "This month", hint: "Since the 1st of the month" },
+  { value: "all", label: "All time", hint: "Whole register — slower, may be partial" },
+];
+
+const customStart = ref("");
+const customEnd = ref("");
+const rangeMenu = ref<HTMLDetailsElement | null>(null);
+
+const activeRangeLabel = computed(() => {
+  if (mail.dateRange === "default") return "Recent";
+  if (mail.dateRange === "all") return "All time";
+  if (typeof mail.dateRange === "string") {
+    return rangePresets.find((p) => p.value === mail.dateRange)?.label ?? "Range";
+  }
+  return "Custom";
+});
+
+function applyCustomRange() {
+  if (!customStart.value && !customEnd.value) return;
+  mail.setDateRange({ start: customStart.value, end: customEnd.value });
+  rangeMenu.value?.removeAttribute("open");
+}
+
+function setRange(preset: RangePreset) {
+  if (preset.value === "custom") return; // the custom inputs live below
+  mail.setDateRange(preset.value);
+  rangeMenu.value?.removeAttribute("open");
+}
+
 /* ---- W1 organize: batch selection ---- */
 
 const checkedRows = computed(() => mail.messages.filter((m) => mail.checkedIds.includes(m.id)));
@@ -109,11 +301,13 @@ function batchFlag() {
       </span>
       <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
         <!-- batch bar (selection mode) -->
-        <template v-if="mail.selectMode">
+        <template v-if="mail.selectMode && selectAllowed">
           <span class="agate flex-none px-1" aria-live="polite">
             {{ mail.checkedCount }} selected
           </span>
           <MoveMenu :items="mail.checkedItems" :disabled="mail.checkedCount === 0" label="Move to" />
+          <!-- WP 4.1: batch tag editing, mirroring Move -->
+          <TagPicker :items="mail.checkedItems" :disabled="mail.checkedCount === 0 || mail.writeBusy" />
           <button
             class="btn btn-sm h-7 gap-1 px-2.5"
             :class="allCheckedRead ? 'btn-ghost text-base-content/70' : 'btn-primary'"
@@ -134,6 +328,16 @@ function batchFlag() {
             <IconGlyph name="flag" :size="12" />
             {{ allCheckedFlagged ? "Unflag" : "Flag" }}
           </button>
+          <!-- WP 7.2: batch delete to Trash (undo from the slip) -->
+          <button
+            class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-base-content/70 hover:text-error"
+            :disabled="mail.checkedCount === 0 || mail.writeBusy"
+            aria-label="Delete selected — moves to Trash"
+            @click="mail.deleteItems(mail.checkedItems)"
+          >
+            <IconGlyph name="trash" :size="12" />
+            Delete
+          </button>
           <button
             class="btn btn-ghost btn-sm h-7 px-2.5 text-base-content/70"
             aria-label="Leave selection mode"
@@ -146,6 +350,60 @@ function batchFlag() {
 
         <!-- filters + selection entry -->
         <template v-else>
+          <details
+            ref="rangeMenu"
+            class="dropdown dropdown-end"
+          >
+            <summary
+              class="btn btn-sm h-7 gap-1 px-2 agate"
+              :class="mail.dateRange !== 'default' ? 'btn-primary !text-current' : 'btn-ghost text-base-content/70'"
+              :aria-label="`Date range: ${activeRangeLabel}`"
+              title="Date range of the register page"
+            >
+              <IconGlyph name="calendar" :size="12" />
+              {{ activeRangeLabel }}
+            </summary>
+            <div class="dropdown-content z-30 mt-1 w-60 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Date range">
+              <button
+                v-for="preset in rangePresets"
+                :key="preset.value"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="mail.dateRange === preset.value ? 'font-semibold text-primary' : 'text-base-content/70'"
+                role="menuitem"
+                @click.prevent="setRange(preset)"
+              >
+                <span class="flex-1">{{ preset.label }}</span>
+                <span class="agate max-w-[18ch] text-right">{{ preset.hint }}</span>
+              </button>
+              <div class="mt-1 border-t border-base-300 px-2 pb-1 pt-1.5">
+                <p class="agate mb-1 font-semibold">Custom</p>
+                <div class="flex items-center gap-1">
+                  <input
+                    v-model="customStart"
+                    type="date"
+                    class="input input-ghost input-xs h-7 min-h-7 w-full border border-base-300 px-1 text-[12px]"
+                    aria-label="Custom range start"
+                  />
+                  <span class="agate flex-none">–</span>
+                  <input
+                    v-model="customEnd"
+                    type="date"
+                    class="input input-ghost input-xs h-7 min-h-7 w-full border border-base-300 px-1 text-[12px]"
+                    aria-label="Custom range end"
+                  />
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-xs mt-1.5 w-full"
+                  :disabled="!customStart && !customEnd"
+                  @click.prevent="applyCustomRange"
+                >
+                  Apply range
+                </button>
+              </div>
+            </div>
+          </details>
           <button
             class="btn btn-sm h-7 px-2.5"
             :class="mail.unreadOnly ? 'btn-primary' : 'btn-ghost text-base-content/70'"
@@ -163,8 +421,69 @@ function batchFlag() {
             <IconGlyph name="flag" :size="12" />
             Flagged
           </button>
+          <!-- WP 1.2: attachment chips (mutually exclusive with each other
+               and with body search — the addon refuses the pair) -->
           <button
-            v-if="mail.actionsVisible"
+            class="btn btn-sm h-7 gap-1 px-2.5"
+            :class="mail.attachmentType === 'pdf' ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+            :aria-pressed="mail.attachmentType === 'pdf'"
+            title="Messages with a PDF attachment — scans the last 500 attachments"
+            @click="mail.toggleAttachmentType('pdf')"
+          >
+            PDF
+          </button>
+          <button
+            class="btn btn-sm h-7 gap-1 px-2.5"
+            :class="mail.attachmentType === 'image' ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+            :aria-pressed="mail.attachmentType === 'image'"
+            title="Messages with an image attachment — scans the last 500 attachments"
+            @click="mail.toggleAttachmentType('image')"
+          >
+            Images
+          </button>
+          <!-- WP 1.4: known tags as badge-dash chips (reader's tag look) -->
+          <button
+            v-for="tag in mail.knownTags"
+            :key="tag"
+            class="badge badge-dash badge-sm h-7 cursor-pointer px-2 agate"
+            :class="mail.tagFilter === tag ? 'badge-primary !text-current' : 'text-base-content/60'"
+            :aria-pressed="mail.tagFilter === tag"
+            :title="`Only entries tagged ${tag}`"
+            @click="mail.toggleTagFilter(tag)"
+          >
+            {{ tag }}
+          </button>
+          <!-- WP 1.5: list mode -->
+          <details ref="modeMenu" class="dropdown dropdown-end">
+            <summary
+              class="btn btn-sm h-7 gap-1 px-2 agate"
+              :class="mail.listMode === 'entries' ? 'btn-ghost text-base-content/70' : 'btn-primary !text-current'"
+              aria-label="List mode"
+              title="List mode"
+            >
+              <IconGlyph name="menu" :size="12" />
+              <span class="hidden lg:inline">{{ listModes.find((m) => m.value === mail.listMode)?.label }}</span>
+            </summary>
+            <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="List mode">
+              <button
+                v-for="mode in listModes"
+                :key="mode.value"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="mail.listMode === mode.value ? 'font-semibold text-primary' : 'text-base-content/70'"
+                role="menuitem"
+                @click.prevent="chooseMode(mode.value)"
+              >
+                {{ mode.label }}
+                <span class="agate ml-auto text-right">{{ mode.hint }}</span>
+              </button>
+              <p v-if="mail.listMode !== 'entries'" class="agate px-2 pb-0.5 pt-1 text-base-content/55">
+                Group rows are not messages — selection is off.
+              </p>
+            </div>
+          </details>
+          <button
+            v-if="selectAllowed"
             class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-base-content/70"
             aria-label="Select entries for batch actions"
             title="Select"
@@ -172,6 +491,58 @@ function batchFlag() {
           >
             <IconGlyph name="check" :size="12" />
             Select
+          </button>
+          <!-- WP 4.5: apply the page's query to every match (one explicit
+               click naming scope and count — reversible, no dialog) -->
+          <button
+            v-if="matchAllAllowed"
+            type="button"
+            class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-base-content/70"
+            :disabled="mail.writeBusy || mail.matchAllBusy"
+            :title="mail.matchAllBusy ? 'Applying to every match…' : 'Mark every match of this query as read — the button names the scope and count'"
+            @click="matchAllRead"
+          >
+            <IconGlyph :name="mail.matchAllBusy ? 'refresh' : 'check'" :size="12" :class="mail.matchAllBusy ? 'animate-spin' : ''" />
+            <span class="hidden md:inline">{{ matchAllLabel }}</span>
+          </button>
+          <!-- WP 3.1: the scoped register's Sync-now (per-folder pull) -->
+          <button
+            v-if="canSync && accounts.scopeFolder"
+            type="button"
+            class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-base-content/70"
+            :disabled="accounts.isSyncing(accounts.scopeFolder)"
+            :title="accounts.isSyncing(accounts.scopeFolder) ? 'Checking the folder…' : `Sync now — check ${mail.scopeLabel} for new mail`"
+            aria-label="Sync now: check the scoped folder for new mail"
+            @click="accounts.syncFolder(accounts.scopeFolder)"
+          >
+            <IconGlyph name="refresh" :size="12" :class="accounts.isSyncing(accounts.scopeFolder) ? 'animate-spin' : ''" />
+            <span class="hidden lg:inline">Sync now</span>
+          </button>
+          <!-- WP 7.3: Empty Trash/Junk — the app's one confirm dialog,
+               probe-gated per kind, offered only when scoped to the folder
+               itself; the count comes from a fresh countOnly call -->
+          <button
+            v-if="canEmptySeam && accounts.scopeIsDiscarded && emptyTarget"
+            type="button"
+            class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-error/80 hover:text-error"
+            :disabled="emptyBusy"
+            :title="`Empty ${mail.scopeLabel} — permanent`"
+            @click="openEmptyDialog"
+          >
+            <IconGlyph name="trash" :size="12" />
+            <span class="hidden lg:inline">Empty {{ mail.scopeLabel }}</span>
+          </button>
+          <!-- WP 4.2: run the account's manually-run filters on the scope -->
+          <button
+            v-if="canRunFilters && accounts.scopeFolder && mail.actionsVisible"
+            type="button"
+            class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-base-content/70"
+            :disabled="mail.writeBusy"
+            title="Run this account's manually-run filters on the scoped folder — a batch of reversible moves"
+            @click="mail.runFilters()"
+          >
+            <IconGlyph name="folder-in" :size="12" />
+            <span class="hidden lg:inline">Run filters</span>
           </button>
         </template>
       </div>
@@ -184,7 +555,7 @@ function batchFlag() {
       @scroll.passive="onScroll"
     >
       <!-- loading skeleton -->
-      <div v-if="mail.listLoading && mail.messages.length === 0" class="space-y-3 px-3 py-3" aria-hidden="true">
+      <div v-if="mail.listLoading && rows.length === 0" class="space-y-3 px-3 py-3" aria-hidden="true">
         <div v-for="i in 9" :key="i" class="space-y-1.5 py-1">
           <div class="skeleton h-3 w-1/3" />
           <div class="skeleton h-3" :style="{ width: `${55 + ((i * 13) % 30)}%` }" />
@@ -193,7 +564,7 @@ function batchFlag() {
       </div>
 
       <!-- error -->
-      <div v-else-if="mail.listError && mail.messages.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+      <div v-else-if="mail.listError && rows.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
         <IconGlyph name="alert" :size="26" class="text-base-content/55" />
         <p class="max-w-[36ch] text-[13px] text-base-content/70">{{ mail.listError }}</p>
         <button class="btn btn-neutral btn-sm" @click="retry">
@@ -202,7 +573,7 @@ function batchFlag() {
       </div>
 
       <!-- empty -->
-      <div v-else-if="!mail.listLoading && mail.messages.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+      <div v-else-if="!mail.listLoading && rows.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
         <IconGlyph name="inbox" :size="26" class="text-base-content/55" />
         <p class="text-[13px] font-semibold">
           {{ mail.searchText ? "Nothing filed matches your search" : `Nothing filed under ${mail.scopeLabel}` }}
@@ -211,7 +582,7 @@ function batchFlag() {
           {{
             mail.searchText
               ? "Check the spelling, or try fewer words — operators like from: or participant:@domain work here."
-              : mail.unreadOnly || mail.flaggedOnly
+              : mail.unreadOnly || mail.flaggedOnly || mail.tagFilter || mail.attachmentType
                 ? "A filter is active — turn it off to see the full page."
                 : "New entries appear here as they arrive."
           }}
@@ -225,7 +596,7 @@ function batchFlag() {
         </button>
       </div>
 
-      <!-- rows (virtualized) -->
+      <!-- rows (virtualized; entries or group rows per list mode) -->
       <div
         v-else
         class="relative w-full"
@@ -243,10 +614,16 @@ function batchFlag() {
           :style="{ transform: `translateY(${item.start}px)` }"
         >
           <MessageRow
-            :summary="mail.messages[item.index]!"
-            :selected="mail.messages[item.index]!.id === mail.selectedId"
-            :derived-attachments="mail.derivedAttachments(mail.messages[item.index]!.id)"
-            @open="openRow(mail.messages[item.index]!.id)"
+            v-if="entryAt(item.index)"
+            :summary="entryAt(item.index)"
+            :selected="entryAt(item.index)!.id === mail.selectedId"
+            :derived-attachments="mail.derivedAttachments(entryAt(item.index)!.id)"
+            @open="openRow(entryAt(item.index)!.id)"
+          />
+          <MessageRow
+            v-else-if="groupAt(item.index)"
+            :group="groupAt(item.index)"
+            :selected="false"
           />
         </div>
       </div>
@@ -263,7 +640,57 @@ function batchFlag() {
           <span class="agate ml-1">of {{ groupCount(mail.totalMatches) }}</span>
         </button>
         <p v-else class="agate" role="status">End of the page · {{ groupCount(mail.totalMatches) }} entries</p>
+        <p v-if="mail.listIncomplete && !mail.listAppending" class="agate mt-1 text-warning" role="status">
+          Incomplete — the register walk stopped early. Narrow the range or the query.
+        </p>
+        <!-- WP 1.2: the honest scan note while an attachment filter runs -->
+        <p v-if="mail.attachmentType || mail.listMode !== 'entries'" class="agate mt-1 text-base-content/55" role="note">
+          {{
+            mail.attachmentType
+              ? "Matched among the last 500 messages with attachments — encrypted, oversize and not-offline copies skipped."
+              : "Group rows are counts, not entries — open one to file under it."
+          }}
+        </p>
       </div>
+
+      <!-- WP 7.3: the one confirm dialog in the app — its count comes from
+           a fresh countOnly call, never a stale tally. The Teleport sits
+           INSIDE the section so the component keeps a single root and
+           App's layout class keeps inheriting. -->
+      <Teleport to="body">
+        <div
+          v-if="emptyDialogOpen"
+          class="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(8,14,22,0.45)] p-4 print:hidden"
+          role="alertdialog"
+          aria-modal="true"
+          :aria-label="`Empty ${mail.scopeLabel}`"
+          @click.self="cancelEmpty"
+          @keydown.esc.prevent.stop="cancelEmpty"
+        >
+          <div class="w-full max-w-[380px] rounded-field border border-base-300 bg-base-100 p-4 shadow-[0_16px_48px_var(--sheet-shadow)]">
+            <h3 class="text-[13px] font-semibold">Empty {{ mail.scopeLabel }}?</h3>
+            <p class="mt-1 text-[12.5px] leading-snug text-base-content/70">
+              {{
+                emptyCount !== null
+                  ? `${groupCount(emptyCount)} ${emptyCount === 1 ? "entry" : "entries"} — permanently deleted. Nothing in this register recovers them.`
+                  : "The entries are permanently deleted. Nothing in this register recovers them."
+              }}
+            </p>
+            <div class="mt-3 flex justify-end gap-2">
+              <button type="button" class="btn btn-ghost btn-sm" @click="cancelEmpty">Keep them</button>
+              <button
+                type="button"
+                class="btn btn-error btn-sm"
+                :disabled="emptyBusy"
+                @click="confirmEmpty"
+              >
+                <IconGlyph :name="emptyBusy ? 'refresh' : 'trash'" :size="13" :class="emptyBusy ? 'animate-spin' : ''" />
+                {{ emptyBusy ? "Emptying…" : emptyCount !== null ? `Empty ${emptyCount === 1 ? "entry" : `${groupCount(emptyCount)} entries`}` : "Empty folder" }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Teleport>
     </div>
   </section>
 </template>

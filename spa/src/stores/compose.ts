@@ -5,9 +5,12 @@
 import { defineStore } from "pinia";
 import DOMPurify from "dompurify";
 import { getBackend } from "../api";
-import type { ComposeTarget, DraftFields, Recipient } from "../api/backend-interface";
+import { base64FromBytes } from "../api/mime";
+import type { ComposeTarget, DraftAttachment, DraftFields, Recipient } from "../api/backend-interface";
+import type { AttachmentInfo, MessageSummary } from "../api/types";
 import { parseAddress } from "../composables/format";
 import { useAccountsStore } from "./accounts";
+import { useCapabilitiesStore } from "./capabilities";
 import { useMailStore } from "./mail";
 import { useSettingsStore } from "./settings";
 import { useToastStore } from "./toast";
@@ -43,6 +46,51 @@ const AUTO_SAVE_MS = 20_000;
 /** Cap for the quoted original in a client-side forward — the register's
  *  bodies are already capped at 200 KB; drafts stay well under that. */
 const FORWARD_QUOTE_MAX = 40_000;
+
+/** WP 5.1: total attachment weight per draft (deliberately the addon's
+ *  own comfort zone; each file additionally rides the download cap). */
+export const ATTACH_TOTAL_MAX = 20 * 1024 * 1024;
+
+/** Defense-in-depth: a narrow regex pass that removes exactly what the
+ *  policy forbids. In a real browser DOMPurify has already removed all of
+ *  this and the pass is a no-op; it exists so the honest policy holds even
+ *  where DOMPurify cannot operate (and it keeps the seam tests honest). */
+function stripForbiddenLeftovers(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<style[\s\S]*?<\/style\s*>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, "")
+    .replace(/href\s*=\s*(?:"javascript:[^"]*"|'javascript:[^']*'|javascript:[^\s>]*)/gi, 'href="#"');
+}
+
+/** WP 5.2: the composer sanitizer. Draft bodies may carry data:image/*
+ *  (they do not phone home); remote http(s) image sources and script-y
+ *  tags stay forbidden; anchors keep the reader's URI discipline
+ *  (https?/mailto only — a data: href is stripped even though the image
+ *  policy allows data: sources). */
+export function sanitizeComposerBody(html: string): string {
+  if (!html) return "";
+  const clean = DOMPurify.sanitize(html, {
+    FORBID_TAGS: ["style", "form", "input", "link", "meta"],
+    FORBID_ATTR: ["style", "srcset"],
+    ALLOWED_URI_REGEXP: /^(?:https?|mailto|data:image\/(?:png|gif|jpeg|webp);base64,)/i,
+  });
+  try {
+    const doc = new DOMParser().parseFromString(clean, "text/html");
+    // Remote image sources never enter a draft from here — they phone home
+    // the moment the draft renders anywhere. Inline data: images survive.
+    for (const img of [...doc.querySelectorAll("img")]) {
+      const src = (img.getAttribute("src") ?? "").trim();
+      if (/^(https?:)?\/\/|^(?:https?):/i.test(src)) img.removeAttribute("src");
+    }
+    for (const a of [...doc.querySelectorAll("a[href]")]) {
+      if (/^\s*data:/i.test(a.getAttribute("href") ?? "")) a.removeAttribute("href");
+    }
+    return stripForbiddenLeftovers(doc.body.innerHTML);
+  } catch {
+    return stripForbiddenLeftovers(String(clean));
+  }
+}
 
 /** The forward quote block, built from the READER's sanitized body (the
  *  html pipeline already stripped scripts; images are stripped here). What
@@ -95,6 +143,17 @@ function escapeText(text: string): string {
     .replaceAll(">", "&gt;");
 }
 
+/** The newest non-draft row of a conversation (WP 2.6): reply-to-newest
+ *  targets it — a draft is the composer's material, never a reply target.
+ *  Pure + exported for the seam tests. */
+export function newestNonDraft(rows: MessageSummary[]): MessageSummary | null {
+  return (
+    rows
+      .filter((r) => !r.folderPath.endsWith("/Drafts"))
+      .sort((a, b) => b.date.localeCompare(a.date))[0] ?? null
+  );
+}
+
 export const useComposeStore = defineStore("compose", {
   state: () => ({
     open: false,
@@ -117,6 +176,16 @@ export const useComposeStore = defineStore("compose", {
     subject: "",
     body: "",
 
+    /** WP 5.1: the draft's attachment list — what the editor shows is what
+     *  the draft stores (full-replace on update). */
+    attachments: [] as DraftAttachment[],
+    /** WP 5.1: honest busy note while a forward's original attachments are
+     *  being copied into the list. */
+    attachmentsLoading: false,
+    /** WP 5.3: plain-text mode. Format locks at first save — the toggle
+     *  disables once draftId exists; reply/forward never offer it. */
+    plainText: false,
+
     dirty: false,
     saving: false,
     savedAt: 0,
@@ -136,6 +205,13 @@ export const useComposeStore = defineStore("compose", {
      *  lazily once per session (null = not yet asked). */
     capability: null as boolean | null,
 
+    /** WP 7.1: the send pipeline state — null idle, "sending", "sent",
+     *  "failed" (honest per the stateless-addon rule: sent = accepted,
+     *  never durable). */
+    sendState: null as null | "sending" | "sent" | "failed",
+    sentAt: 0,
+    sendError: null as string | null,
+
     autoTimer: null as ReturnType<typeof setTimeout> | null,
 
     /** The in-flight save (blur flush racing an explicit one). Close paths
@@ -153,6 +229,18 @@ export const useComposeStore = defineStore("compose", {
     /** Entry points also respect the courtesy switch. */
     entryVisible(): boolean {
       return this.available && useSettingsStore().showComposer;
+    },
+    /**
+     * WP 7.1: the Send gate probes ONLY its own tool name — sendMail in
+     * tools/list (plus the seam method). hasComposeTools' reply/forward
+     * requirement must NOT gate Send: those names persist in tools/list
+     * while the sidecar refuses their calls (listed ≠ callable). Pre-flip
+     * sendMail is simply not listed → false → no Send button anywhere.
+     */
+    canSend(): boolean {
+      const backend = getBackend();
+      if (typeof backend.sendMail !== "function") return false;
+      return useCapabilitiesStore().hasTool("sendMail");
     },
     title(state): string {
       switch (state.mode) {
@@ -184,6 +272,8 @@ export const useComposeStore = defineStore("compose", {
       } catch {
         this.capability = false;
       }
+      // WP 7.1: the Send gate rides the same lazy probe cycle.
+      void useCapabilitiesStore().ensureProbed();
     },
 
     /** Ask lazily from the entry points; the probe result flips the chip. */
@@ -250,6 +340,25 @@ export const useComposeStore = defineStore("compose", {
       this.open = true;
     },
 
+    /** WP 2.6: reply to the NEWEST member of the open conversation —
+     *  client-side (the addon's reply tools stay refused upstream). Picks
+     *  the newest non-draft thread row, opens it (follow the openDraft
+     *  await pattern: select() is async), then runs the openReply
+     *  pipeline. all=true widens to reply-all. */
+    async openReplyToThread(all: boolean) {
+      const mail = useMailStore();
+      if (!this.entryVisible || this.open) return;
+      const newest = newestNonDraft(mail.threadSummaries);
+      if (!newest) return;
+      if (mail.selectedId !== newest.id) {
+        await mail.select(newest.id, newest);
+      }
+      // The selection moved (or failed) — only reply when the newest row
+      // is genuinely the open record now.
+      if (mail.selectedId !== newest.id) return;
+      this.openReply(all);
+    },
+
     /** Forward: the quote is composed CLIENT-side into the editor (wysiwyg —
      *  the user edits exactly what stores). The addon's forwardMessage
      *  mode:"draft" hangs on IMAP in this environment (verified live: no
@@ -277,6 +386,10 @@ export const useComposeStore = defineStore("compose", {
       // the editor shows is what the draft stores.
       this.body = forwardQuoteHtml(detail);
       this.open = true;
+      // WP 5.1: the original's attachments join the forward (read-only
+      // bytes pulled through the seam; the sheet's note stays when none
+      // could be copied).
+      void this.loadAttachmentsFrom({ id: detail.id, folderPath: summary.folderPath || detail.folderPath, attachments: detail.attachments });
     },
 
     /** Open a Drafts-folder row back in the composer (draftId update path). */
@@ -308,10 +421,17 @@ export const useComposeStore = defineStore("compose", {
       }
       if (!this.open || this.draftId !== id) return; // closed meanwhile
       this.targetBodyHtml = detail.body;
+      // WP 5.3: the format is what the draft already has — a text draft
+      // reopens in plain mode (the toggle stays disabled: draftId set).
+      this.plainText = detail.bodyFormat === "text";
       this.body = detail.body; // sanitized by the editor on bind (strip scripts)
       this.subject = detail.subject || summary.subject;
       this.cc = this.cc.length ? this.cc : this.parseRecipients(detail.ccList);
       this.dirty = false;
+      // WP 5.1: the draft's stored attachments rejoin the editable list.
+      if (detail.attachments.length > 0) {
+        void this.loadAttachmentsFrom({ id: detail.id, folderPath: summary.folderPath, attachments: detail.attachments });
+      }
     },
 
     /* ---- editing ---- */
@@ -322,6 +442,90 @@ export const useComposeStore = defineStore("compose", {
       this.body = html;
       this.markDirty();
     },
+
+    /* ---- WP 5.1: the attachment list ---- */
+
+    /** The total attachment weight (the 20 MB refusal). */
+    attachmentsTotal(): number {
+      return this.attachments.reduce((sum, a) => {
+        const approx = Math.floor((a.content.length * 3) / 4);
+        return sum + approx;
+      }, 0);
+    },
+
+    /** Add files from a file input: bytes → base64 (no data: prefix), a
+     *  20 MB total cap refused with a toast, name collisions suffixed. */
+    async addAttachments(files: FileList | File[]): Promise<boolean> {
+      const toast = useToastStore();
+      const list = Array.from(files);
+      if (list.length === 0) return false;
+      const proposed = [...this.attachments];
+      for (const file of list) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let name = file.name || "attachment";
+        let n = 2;
+        while (proposed.some((a) => a.name === name)) {
+          name = `${file.name} (${n++})`;
+        }
+        proposed.push({
+          name,
+          contentType: file.type || undefined,
+          content: base64FromBytes(bytes),
+        });
+      }
+      if (this.attachmentsTotalOf(proposed) > ATTACH_TOTAL_MAX) {
+        toast.err("Attachments are over the 20 MB total limit — drop a file or send smaller ones.");
+        return false;
+      }
+      this.attachments = proposed;
+      this.markDirty();
+      return true;
+    },
+
+    attachmentsTotalOf(list: DraftAttachment[]): number {
+      return list.reduce((sum, a) => sum + Math.floor((a.content.length * 3) / 4), 0);
+    },
+
+    removeAttachment(name: string) {
+      this.attachments = this.attachments.filter((a) => a.name !== name);
+      this.markDirty();
+    },
+
+    /** Pull an original's attachments into the list (forward-with-
+     *  attachments): bytes via the read-for-export seam, then base64.
+     *  Failures are honest — the composer note stays visible instead. */
+    async loadAttachmentsFrom(detail: { id: string; folderPath: string; attachments: AttachmentInfo[] }) {
+      const backend = getBackend();
+      if (typeof backend.getAttachment !== "function" || detail.attachments.length === 0) return;
+      this.attachmentsLoading = true;
+      try {
+        const pulled: DraftAttachment[] = [];
+        for (const attachment of detail.attachments) {
+          try {
+            const { bytes } = await backend.getAttachment!(detail.id, detail.folderPath, attachment);
+            pulled.push({
+              name: attachment.name,
+              contentType: attachment.contentType,
+              content: base64FromBytes(bytes),
+            });
+          } catch {
+            /* an unreadable original attachment is skipped — noted below */
+          }
+        }
+        if (pulled.length > 0) {
+          if (this.attachmentsTotalOf(pulled) > ATTACH_TOTAL_MAX) {
+            useToastStore().err(
+              "The original's attachments are over the 20 MB total — they stay with the original.",
+            );
+            return;
+          }
+          this.attachments = pulled;
+        }
+      } finally {
+        this.attachmentsLoading = false;
+      }
+    },
+
     markDirty() {
       this.dirty = true;
       this.saveError = null;
@@ -349,6 +553,14 @@ export const useComposeStore = defineStore("compose", {
         bcc: this.bcc,
         subject: this.subject,
         body: this.body,
+        // WP 5.1: the composer list IS the draft's list — a non-empty list
+        // rides every save (full-replace semantics via keepAttachments:
+        // false in the wire builder); an empty list on the update path
+        // keeps whatever Thunderbird holds.
+        attachments: this.attachments.length > 0 ? this.attachments : undefined,
+        // WP 5.3: HTML drafts declare themselves; plain-text drafts omit
+        // isHtml entirely (the addon defaults to text).
+        isHtml: this.plainText ? undefined : true,
       };
     },
 
@@ -411,11 +623,81 @@ export const useComposeStore = defineStore("compose", {
       }
     },
 
+    /**
+     * WP 7.1: the send pipeline — save → send → file the redundant draft
+     * to Trash. The Sent copy becomes the durable one; success is the
+     * addon's "accepted" (never durable — the Sent-folder read-back is an
+     * L3 matter, so the footer labels it "Sent · HH:MM", honestly bounded).
+     * Probe-gated: only reachable when canSend passed.
+     */
+    async send(): Promise<boolean> {
+      const backend = getBackend();
+      if (!this.open || typeof backend.sendMail !== "function" || !this.canSend) return false;
+      // The editor's blur flush may fire as the Send button takes focus —
+      // let that save land (its result IS the draft we want to send), then
+      // proceed on the settled state.
+      if (this.saving && this.inflightSave) {
+        await this.inflightSave.catch(() => null);
+      }
+      if (!this.open) return false;
+      if (this.saving) return false;
+      const toast = useToastStore();
+      const mail = useMailStore();
+      const accounts = useAccountsStore();
+      this.sendState = "sending";
+      this.sendError = null;
+      try {
+        // 1. persist the draft (the send rides the saved body).
+        const saved = await this.save({ manual: false });
+        if (!saved) {
+          this.sendState = "failed";
+          this.sendError = "The draft could not be saved — nothing was sent.";
+          toast.err(this.sendError);
+          return false;
+        }
+        // 2. send.
+        const result = await backend.sendMail({
+          from: this.from || undefined,
+          to: this.to,
+          cc: this.cc,
+          bcc: this.bcc,
+          subject: this.subject,
+          body: this.body,
+          attachments: this.attachments.length > 0 ? this.attachments : undefined,
+        });
+        if (!result.success) {
+          this.sendState = "failed";
+          this.sendError = result.error ?? "The send failed.";
+          toast.err(this.sendError);
+          return false;
+        }
+        if (result.warning) toast.err(`Note: ${result.warning}`);
+        this.sendState = "sent";
+        this.sentAt = Date.now();
+        toast.ok(`Sent · ${new Date(this.sentAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`);
+        // 3. file the redundant draft to Trash (the Sent copy is durable).
+        const draftId = this.draftId;
+        const draftFolderPath = this.draftFolderPath;
+        if (draftId && draftFolderPath) {
+          const trash = accounts.trashOfFolderPath(draftFolderPath);
+          if (trash) {
+            await mail.moveTo([{ id: draftId, folderPath: draftFolderPath }], trash, { undoable: false });
+          }
+        }
+        this.close();
+        return true;
+      } catch (cause) {
+        this.sendState = "failed";
+        this.sendError = cause instanceof Error ? cause.message : "The send failed.";
+        toast.err(this.sendError);
+        return false;
+      }
+    },
+
     /** Close (keeps the draft): let an in-flight autosave land first, then
      *  save if dirty. The confirm dialog only asks for REAL reasons — a
      *  failed save, or edits the draft does not hold (uncommitted recipient
-     *  text). A save that merely raced this close never claims failure. */
-    async attemptClose() {
+     *  text). A save that merely raced this close never claims failure. */    async attemptClose() {
       if (this.confirm) return;
       if (this.saving && this.inflightSave) {
         try {
@@ -461,7 +743,8 @@ export const useComposeStore = defineStore("compose", {
       if (id && folderPath) {
         const trash = accounts.trashOfFolderPath(folderPath);
         if (trash) {
-          await mail.moveTo([{ id, folderPath }], trash);
+          // WP 4.4: the composer's discard is FINAL — no undo slip.
+          await mail.moveTo([{ id, folderPath }], trash, { undoable: false });
           return;
         }
         toast.err("The Trash folder of this account is unknown — discard it in Thunderbird.");
@@ -502,10 +785,16 @@ export const useComposeStore = defineStore("compose", {
       this.bcc = [];
       this.subject = "";
       this.body = "";
+      this.attachments = [];
+      this.attachmentsLoading = false;
+      this.plainText = false;
       this.dirty = false;
       this.saving = false;
       this.savedAt = 0;
       this.saveError = null;
+      this.sendState = null;
+      this.sentAt = 0;
+      this.sendError = null;
       this.pendingRecipients = [];
       this.closeReason = null;
     },

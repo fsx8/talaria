@@ -7,18 +7,26 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { computed, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import MoveMenu from "./MoveMenu.vue";
 import { byteSize, clockTime, dayMonthFormat, initials, parseAddress } from "../composables/format";
 import type { MessageDetail } from "../api/types";
+import type { MessageRef } from "../api/backend-interface";
+import { useAccountsStore } from "../stores/accounts";
+import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 
 /**
  * The conversation panel of the record sheet: every message of the thread,
  * chronological, collapsed to an entry line except the opened ones. The
  * currently open record is marked in place (its body already fills the
- * sheet above); "Expand all" unfolds the whole transcript.
+ * sheet above); "Expand all" unfolds the whole transcript. WP 2.6 (Tier 1)
+ * adds the per-row organize actions (read/flag/move via each row's own
+ * folderPath), the jump-to-folder link, and reply-to-newest.
  */
 
 const mail = useMailStore();
+const accounts = useAccountsStore();
+const compose = useComposeStore();
 
 const openIds = ref<Set<string>>(new Set());
 
@@ -57,6 +65,33 @@ function isOpen(id: string): boolean {
 
 function retryThread() {
   void mail.loadThread();
+}
+
+/* ---- WP 2.6: per-row actions + reply-to-newest ---- */
+
+const rowActionsVisible = computed(() => mail.actionsVisible);
+
+/** Reply-to-newest offers itself when the composer exists and some row
+ *  other than the open one is a valid target (the store re-checks). */
+const replyNewestVisible = computed(
+  () => compose.entryVisible && mail.threadSummaries.length > 1 && !mail.selectedIsDraft,
+);
+
+function toggleRowRead(summary: { id: string; folderPath: string; read: boolean }) {
+  void mail.setRead([{ id: summary.id, folderPath: summary.folderPath }], !summary.read);
+}
+
+function toggleRowFlag(summary: { id: string; folderPath: string; flagged: boolean }) {
+  void mail.setFlagged([{ id: summary.id, folderPath: summary.folderPath }], !summary.flagged);
+}
+
+function jumpToFolder(folderPath: string) {
+  void accounts.selectScope(folderPath);
+}
+
+function rowRef(summary: MessageDetail | null, fallback: { id: string; folderPath: string }): MessageRef[] {
+  if (summary) return [{ id: summary.id, folderPath: summary.folderPath }];
+  return [fallback];
 }
 
 function escapeHtml(text: string): string {
@@ -101,6 +136,18 @@ function listStamp(iso: string): string {
       <h3 class="text-[12px] font-semibold">
         Thread · {{ mail.threadSummaries.length }} messages
       </h3>
+      <!-- WP 2.6: reply to the newest member of this conversation -->
+      <button
+        v-if="replyNewestVisible"
+        type="button"
+        class="btn btn-ghost btn-xs gap-1"
+        title="Reply to the newest message of this thread — saves a draft"
+        aria-label="Reply to the newest message in this thread"
+        @click="compose.openReplyToThread(false)"
+      >
+        <IconGlyph name="reply" :size="12" />
+        Reply to newest
+      </button>
       <button
         class="btn btn-ghost btn-xs ml-auto"
         :aria-expanded="allOpen"
@@ -125,7 +172,7 @@ function listStamp(iso: string): string {
       <li
         v-for="entry in mail.thread"
         :key="entry.summary.id"
-        class="rounded-field"
+        class="group/entry relative rounded-field"
         :class="entry.isCurrent ? 'border border-primary/40 bg-base-200' : 'border border-transparent'"
       >
         <!-- entry line -->
@@ -162,11 +209,52 @@ function listStamp(iso: string): string {
           <span v-if="entry.isCurrent" class="agate flex-none text-primary">this record</span>
         </button>
 
+        <!-- WP 2.6: the per-row quiet actions (hover/focus overlay, over the
+             stamp slot) — read, flag, move; the entry click itself folds -->
+        <div
+          v-if="!entry.isCurrent && rowActionsVisible"
+          class="row-actions absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/entry:opacity-100 group-hover/entry:opacity-100"
+        >
+          <button
+            type="button"
+            class="btn btn-ghost btn-circle h-7 w-7 touch-target border-base-300 bg-base-100/90 [--hit-inset:-5px]"
+            :class="entry.summary.read ? 'text-base-content/60' : 'text-primary'"
+            :title="entry.summary.read ? 'Mark unread' : 'Mark read'"
+            :aria-label="`${entry.summary.read ? 'Mark unread' : 'Mark read'}: ${entry.summary.subject}`"
+            @click.stop="toggleRowRead({ id: entry.summary.id, folderPath: entry.summary.folderPath, read: entry.summary.read })"
+          >
+            <IconGlyph :name="entry.summary.read ? 'mail' : 'mail-open'" :size="13" />
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost btn-circle h-7 w-7 touch-target border-base-300 bg-base-100/90 [--hit-inset:-5px]"
+            :class="entry.summary.flagged ? 'text-warning' : 'text-base-content/60'"
+            :title="entry.summary.flagged ? 'Remove flag' : 'Flag'"
+            :aria-label="`${entry.summary.flagged ? 'Remove flag' : 'Flag'}: ${entry.summary.subject}`"
+            @click.stop="toggleRowFlag({ id: entry.summary.id, folderPath: entry.summary.folderPath, flagged: entry.summary.flagged })"
+          >
+            <IconGlyph name="flag" :size="13" />
+          </button>
+          <MoveMenu
+            :items="rowRef(entry.detail, { id: entry.summary.id, folderPath: entry.summary.folderPath })"
+            label=""
+          />
+        </div>
+
         <!-- expanded body -->
         <div v-if="entry.isCurrent ? false : isOpen(entry.summary.id) && entry.detail" class="px-2 pb-2">
           <p class="agate mb-1">
             To {{ entry.summary.recipients || "(unrecorded)" }}
             <template v-if="entry.summary.ccList"> · Cc {{ entry.summary.ccList }}</template>
+            <!-- WP 2.6: jump-to-folder -->
+            <button
+              type="button"
+              class="ml-1 underline hover:text-base-content"
+              title="File the register under this folder"
+              @click.stop="jumpToFolder(entry.summary.folderPath)"
+            >
+              filed under {{ accounts.folderByPath(entry.summary.folderPath)?.name ?? "its folder" }}
+            </button>
           </p>
           <div class="thread-prose" v-html="renderBody(entry.detail!)" />
           <p v-if="entry.detail && entry.detail.attachments.length > 0" class="agate mt-1.5">

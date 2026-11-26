@@ -122,8 +122,9 @@ function partFilename(part: RawPart): string | null {
   return raw ? decodeEncodedWords(raw) : null;
 }
 
-/** Decode a leaf part body per its Content-Transfer-Encoding. */
-function decodePart(part: RawPart): Uint8Array {
+/** Decode a leaf part body per its Content-Transfer-Encoding. Exported
+ *  for the backend's inline-image extraction (WP 2.1). */
+export function decodePart(part: RawPart): Uint8Array {
   const encoding = (part.headers.get("content-transfer-encoding") ?? "").toLowerCase().trim();
   if (encoding === "base64") {
     return base64ToBytes(part.body.replace(/[^A-Za-z0-9+/=]/g, ""));
@@ -171,6 +172,24 @@ export function extractAttachment(raw: string, filename: string): Uint8Array | n
   for (const part of parts) {
     const name = partFilename(part);
     if (name && name.split(/[\\/]/).pop()?.trim().toLowerCase() === wanted) return decodePart(part);
+  }
+  return null;
+}
+
+/**
+ * Extract one inline part by its Content-ID (WP 2.1): tolerates both the
+ * `<part@id>` angle-bracket form and the bare id (the reader's `cid:`
+ * references are matched against both). Returns null for a missing part —
+ * the reader renders a broken indicator, never a broken byte stream.
+ */
+export function extractPartByContentId(raw: string, cid: string): Uint8Array | null {
+  const wanted = cid.trim().replace(/^<|>$/g, "").toLowerCase();
+  if (!wanted) return null;
+  for (const part of parseMimeParts(raw)) {
+    const contentId = part.headers.get("content-id");
+    if (!contentId) continue;
+    const id = contentId.trim().replace(/^<|>$/g, "").toLowerCase();
+    if (id === wanted) return decodePart(part);
   }
   return null;
 }

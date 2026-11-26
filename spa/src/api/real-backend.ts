@@ -12,6 +12,7 @@
  */
 
 import type {
+  CapabilityReport,
   MailBackend,
   AttachmentPayload,
   BodyChunk,
@@ -19,11 +20,18 @@ import type {
   CreateFolderResult,
   DraftFields,
   DraftResult,
+  FilterRule,
+  FilterRunResult,
+  MessageHeaders,
   MessagePatch,
   MessageRef,
   MessageSource,
   PushBackend,
+  RecentQuery,
   Recipient,
+  SendFields,
+  SendResult,
+  UnsubscribeInfo,
   UpdateResult,
 } from "./backend-interface";
 import type {
@@ -36,9 +44,11 @@ import type {
   ContactLine,
   ContactSearchResult,
   ContactSummary,
+  DateRange,
   EventInfo,
   Folder,
   FolderKind,
+  GroupRow,
   HealthInfo,
   MailEvent,
   MailEventCallback,
@@ -49,7 +59,7 @@ import type {
   SearchResult,
   TaskInfo,
 } from "./types";
-import { base64ToBytes, bytesToText, extractAttachment } from "./mime";
+import { base64ToBytes, bytesToText, decodePart, extractAttachment, parseMimeParts } from "./mime";
 
 /** Every column the register page needs; the sidecar lets us ask for them. */
 const ROW_FIELDS = [
@@ -184,6 +194,17 @@ function mapFolder(raw: Record<string, unknown>): Folder {
 }
 
 function mapSummary(raw: Record<string, unknown>): MessageSummary {
+  const matched = Array.isArray(raw.matchedAttachments)
+    ? raw.matchedAttachments
+        .filter((a): a is Record<string, unknown> => typeof a === "object" && a !== null)
+        .map((a) => ({
+          name: str(a.name ?? a.fileName ?? a.filename, "attachment"),
+          size: typeof a.size === "number" && a.size > 0 ? a.size : undefined,
+          contentType: str(a.contentType ?? a.mimeType) || undefined,
+          part: str(a.part) || undefined,
+        }))
+    : undefined;
+  const dupLocations = strArray(raw.dupLocations);
   return {
     id: str(raw.id),
     folderPath: str(raw.folderPath),
@@ -197,6 +218,8 @@ function mapSummary(raw: Record<string, unknown>): MessageSummary {
     tags: strArray(raw.tags),
     preview: stripContentMarkers(str(raw.preview)),
     hasAttachments: typeof raw.hasAttachments === "boolean" ? raw.hasAttachments : undefined,
+    ...(matched && matched.length > 0 ? { matchedAttachments: matched } : {}),
+    ...(dupLocations.length > 0 ? { dupLocations } : {}),
   };
 }
 
@@ -358,6 +381,17 @@ function mapCalendar(raw: Record<string, unknown>, index: number): CalendarInfo 
 function mapEvent(raw: Record<string, unknown>): EventInfo {
   const start = str(raw.startDate ?? raw.start);
   const end = str(raw.endDate ?? raw.end);
+  const statusRaw = str(raw.status).toLowerCase();
+  const status: EventInfo["status"] | undefined =
+    statusRaw === "tentative" || statusRaw === "confirmed" || statusRaw === "cancelled"
+      ? (statusRaw as EventInfo["status"])
+      : undefined;
+  const showAsRaw = str(raw.showAs ?? raw.freeBusy).toLowerCase();
+  const showAs: EventInfo["showAs"] | undefined =
+    showAsRaw === "busy" || showAsRaw === "free" ? (showAsRaw as EventInfo["showAs"]) : undefined;
+  const reminders = Array.isArray(raw.reminders)
+    ? raw.reminders.filter((r): r is number => typeof r === "number" && Number.isFinite(r))
+    : undefined;
   return {
     id: str(raw.id),
     calendarId: str(raw.calendarId),
@@ -369,6 +403,9 @@ function mapEvent(raw: Record<string, unknown>): EventInfo {
     allDay: raw.allDay === undefined ? /T00:00:00/.test(start) && start === end : bool(raw.allDay),
     location: stripContentMarkers(str(raw.location)),
     isRecurring: bool(raw.isRecurring),
+    ...(status ? { status } : {}),
+    ...(showAs ? { showAs } : {}),
+    ...(reminders && reminders.length > 0 ? { reminders } : {}),
   };
 }
 
@@ -396,8 +433,163 @@ function mapTask(raw: Record<string, unknown>): TaskInfo {
  * prewarm coverage — stay stable within the hour. KEEP THIS FORMULA IN SYNC
  * with `recentQueryArguments` in sidecar/src/index.js.
  */
-function recentQueryArguments(): string {
-  return new Date(Math.floor((Date.now() - 14 * 86_400_000) / 3_600_000) * 3_600_000).toISOString();
+function recentQueryArguments(now = Date.now()): string {
+  return new Date(Math.floor((now - 14 * 86_400_000) / 3_600_000) * 3_600_000).toISOString();
+}
+
+/** Floor an ISO instant to the hour — user ranges stay cache-stable within
+ *  the hour (the same rule the default view's formula applies). */
+export function floorToHour(iso: string): string {
+  const time = Date.parse(iso);
+  if (Number.isNaN(time)) return recentQueryArguments();
+  return new Date(Math.floor(time / 3_600_000) * 3_600_000).toISOString();
+}
+
+/** Map a DateRange onto the wire's startDate/endDate pair. "default" keeps
+ *  the frozen 14-day formula; "all" omits both args (full-corpus walk);
+ *  presets are computed from now and hour-floored. */
+export function dateRangeToArgs(range: DateRange, now = Date.now()): { startDate?: string; endDate?: string } {
+  if (range === "default" || range === undefined) return { startDate: recentQueryArguments(now) };
+  if (range === "all") return {};
+  const DAY = 86_400_000;
+  if (range === "today") {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(now);
+    end.setHours(23, 59, 59, 999);
+    return { startDate: floorToHour(start.toISOString()), endDate: floorToHour(end.toISOString()) };
+  }
+  if (range === "7d" || range === "30d") {
+    const days = range === "7d" ? 7 : 30;
+    return { startDate: floorToHour(new Date(now - days * DAY).toISOString()) };
+  }
+  if (range === "month") {
+    const start = new Date(now);
+    start.setDate(1);
+    start.setHours(0, 0, 0, 0);
+    return { startDate: floorToHour(start.toISOString()) };
+  }
+  // A custom { start, end } range — hour-floored on both ends.
+  const args: { startDate?: string; endDate?: string } = {};
+  if (range.start) args.startDate = floorToHour(range.start);
+  if (range.end) args.endDate = floorToHour(range.end);
+  return args;
+}
+
+/**
+ * Single choke-point builder for every searchMessages/countOnly call —
+ * pure, exported for the cache-key tripwire tests (WP 1.3/1.8). The
+ * default-view branch MUST stay byte-identical to the sidecar's
+ * `recentQueryArgs()` (sidecar/src/index.js) or bootstrap prewarm and the
+ * default view diverge into two cache entries.
+ */
+export function searchArgs(query: MessageQuery): Record<string, unknown> {
+  const args: Record<string, unknown> = {
+    query: query.text ?? "",
+    maxResults: query.maxResults ?? 50,
+    offset: query.offset ?? 0,
+  };
+  const isDefaultView =
+    !query.text && !query.scopeFolder && !query.unreadOnly && !query.flaggedOnly &&
+    !query.searchBody && !query.tag && !query.attachmentName && !query.attachmentType &&
+    !query.groupBy;
+  const isGrouped = query.groupBy === "sender" || query.groupBy === "thread";
+  // fields is not allowed with groupBy; explicit queries additionally ask
+  // for dupLocations (WP 1.6). The default view keeps ROW_FIELDS so its
+  // cache key stays byte-identical to the prewarmed bootstrap entry.
+  if (isGrouped) {
+    args.groupBy = query.groupBy;
+  } else if (isDefaultView) {
+    args.fields = [...ROW_FIELDS];
+  } else {
+    args.fields = [...ROW_FIELDS, "dupLocations"];
+  }
+  if (query.scopeFolder) args.folderPath = query.scopeFolder;
+  if (query.unreadOnly) args.unreadOnly = true;
+  if (query.flaggedOnly) args.flaggedOnly = true;
+  // Attachment filters win over body search — the addon refuses the pair.
+  if (query.attachmentName) {
+    args.attachmentName = query.attachmentName;
+  } else if (query.attachmentType) {
+    args.attachmentType = query.attachmentType === "pdf" ? "application/pdf" : "image/";
+  } else if (query.searchBody) {
+    args.searchBody = true;
+  }
+  if (query.tag) args.tag = query.tag;
+  const range = query.dateRange ?? "default";
+  if (range === "default") {
+    if (isDefaultView) args.startDate = recentQueryArguments();
+  } else {
+    Object.assign(args, dateRangeToArgs(range));
+  }
+  return args;
+}
+
+/** Map one grouped-search row (live capture, v0.26.1) onto a GroupRow.
+ *  Sender rows: { sender, latestSubject, … }; thread rows:
+ *  { subject, lastAuthor, … }. */
+function mapGroupRow(raw: Record<string, unknown>, kind: "sender" | "thread"): GroupRow {
+  return {
+    kind,
+    label: str(raw.sender ?? raw.subject, "(unknown)"),
+    detail: str(kind === "sender" ? raw.latestSubject : raw.lastAuthor),
+    count: num(raw.count),
+    unread: num(raw.unread),
+    latestId: str(raw.latestId),
+    latestFolderPath: str(raw.latestFolderPath),
+    latestDate: str(raw.lastDate ?? raw.latestDate),
+    firstDate: str(raw.firstDate),
+  };
+}
+
+/** Sibling of mapSearchEnvelope for groupBy answers (WP 1.5). */
+function mapGroupEnvelope(data: Record<string, unknown>, fallbackLimit: number, kind: "sender" | "thread"): SearchResult {
+  const rows = Array.isArray(data.groups)
+    ? data.groups.filter((g): g is Record<string, unknown> => typeof g === "object" && g !== null)
+    : [];
+  const warning = str(data.warning) || undefined;
+  const incomplete = data.incomplete === true ? true : undefined;
+  return {
+    messages: [],
+    groups: rows.map((row) => mapGroupRow(row, kind)),
+    totalMatches: num(data.totalGroups ?? data.totalMatches, rows.length),
+    offset: num(data.offset),
+    limit: num(data.limit, fallbackLimit),
+    hasMore: bool(data.hasMore),
+    ...(warning ? { warning } : {}),
+    ...(incomplete ? { incomplete } : {}),
+  };
+}
+
+/**
+ * The countOnly variant (WP 1.8): fields is an invalid combo with
+ * countOnly, so the builder strips them and pins a 1-row page. Pure,
+ * exported for the seam tests.
+ */
+export function countArgs(query: MessageQuery): Record<string, unknown> {
+  const base = searchArgs(query);
+  const args: Record<string, unknown> = {
+    query: base.query,
+    maxResults: 1,
+    offset: 0,
+    countOnly: true,
+  };
+  for (
+    const key of [
+      "folderPath",
+      "unreadOnly",
+      "flaggedOnly",
+      "searchBody",
+      "startDate",
+      "endDate",
+      "tag",
+      "attachmentName",
+      "attachmentType",
+    ] as const
+  ) {
+    if (base[key] !== undefined) args[key] = base[key];
+  }
+  return args;
 }
 
 /** Rows/envelope shared by searchMessages, getThread and bootstrap.recent. */
@@ -405,13 +597,50 @@ function mapSearchEnvelope(data: Record<string, unknown>, fallbackLimit: number)
   const rows = Array.isArray(data.messages)
     ? data.messages.filter((m): m is Record<string, unknown> => typeof m === "object" && m !== null)
     : [];
+  const warning = str(data.warning) || undefined;
+  const incomplete = data.incomplete === true ? true : undefined;
   return {
     messages: rows.map(mapSummary),
     totalMatches: num(data.totalMatches, rows.length),
     offset: num(data.offset),
     limit: num(data.limit, fallbackLimit),
     hasMore: bool(data.hasMore),
+    ...(warning ? { warning } : {}),
+    ...(incomplete ? { incomplete } : {}),
   };
+}
+
+/* ---- Tier 1 reader: raw headers + List-Unsubscribe (WP 2.2/2.3) ---- */
+
+/**
+ * Parse the List-Unsubscribe routes out of a raw header block. Tolerates
+ * the comma/space separated `<url>` forms and the List-Unsubscribe-Post
+ * one-click declaration. Pure, exported — the mock uses it for parity.
+ */
+export function parseUnsubscribeInfo(headers: string): UnsubscribeInfo | undefined {
+  if (!headers) return undefined;
+  const unfold = headers.replace(/\r?\n[ \t]+/g, " ");
+  const headerValue = (name: string): string | undefined => {
+    const match = unfold.match(new RegExp(`^${name}:\\s*(.*)$`, "im"));
+    return match?.[1]?.trim();
+  };
+  const list = headerValue("List-Unsubscribe");
+  const post = headerValue("List-Unsubscribe-Post");
+  if (!list && !post) return undefined;
+  const info: UnsubscribeInfo = {};
+  if (post && /List-Unsubscribe\s*=\s*One-Click/i.test(post)) info.oneClick = true;
+  for (const match of list?.matchAll(/<(mailto:[^>]+|https?:\/\/[^>]+)>/gi) ?? []) {
+    const url = match[1]!;
+    if (/^mailto:/i.test(url)) info.mailto ??= url;
+    else info.https ??= url;
+  }
+  return info.mailto || info.https || info.oneClick ? info : undefined;
+}
+
+/** Map one `getMessages headersOnly` answer onto MessageHeaders. */
+function mapHeaders(row: Record<string, unknown>): MessageHeaders {
+  const headers = str(row.headers);
+  return { headers, unsubscribe: parseUnsubscribeInfo(headers) };
 }
 
 /* ---- W1 organize (Round 3): the write tier ---- */
@@ -428,13 +657,25 @@ function groupByFolder(items: MessageRef[]): Map<string, string[]> {
   return groups;
 }
 
-/** A moved+tagged single call can drop tags on IMAP copies; our UI never
- *  mixes the two, but keep the guard honest for future callers. */
-function patchOf(patch: MessagePatch): Record<string, unknown> {
+/** A moved+tagged single call can drop tags on IMAP copies; the UI never
+ *  mixes the two — and the builder refuses it outright for callers.
+ *  trash (WP 7.2) is schema-exclusive with moveTo for the same reason.
+ *  Exported pure for the seam tests (WP 4.1/7.2). */
+export function patchOf(patch: MessagePatch): Record<string, unknown> {
+  const tagsRequested = (patch.addTags?.length ?? 0) > 0 || (patch.removeTags?.length ?? 0) > 0;
+  if (patch.moveTo !== undefined && patch.trash !== undefined) {
+    throw new BackendError("trash and moveTo are mutually exclusive — pick one destination.");
+  }
+  if ((patch.moveTo !== undefined || patch.trash !== undefined) && tagsRequested) {
+    throw new BackendError("Tags and a move must not be combined in one call — apply them separately.");
+  }
   const args: Record<string, unknown> = {};
   if (patch.read !== undefined) args.read = patch.read;
   if (patch.flagged !== undefined) args.flagged = patch.flagged;
   if (patch.moveTo !== undefined) args.moveTo = patch.moveTo;
+  if (patch.trash !== undefined) args.trash = patch.trash;
+  if (patch.addTags?.length) args.addTags = patch.addTags;
+  if (patch.removeTags?.length) args.removeTags = patch.removeTags;
   return args;
 }
 
@@ -459,22 +700,57 @@ function recipientsHeader(recipients?: Recipient[]): string | undefined {
     .join(", ");
 }
 
-async function saveDraftCall(fields: DraftFields, draftId: string | undefined, keepQuote: boolean): Promise<DraftResult> {
+/** Pure wire-shape builder for saveDraft (exported for the composer tests,
+ *  WP 5.1/5.3). Wire facts from the live inputSchema (v0.26.1):
+ *  - attachments: inline objects { name, contentType?, base64 } (≤ 20);
+ *  - keepAttachments (default true) — with draftId new attachments are
+ *    ADDED to the draft's existing set, so a full-replace save must send
+ *    keepAttachments: false alongside the complete list (WYSIWYG);
+ *  - isHtml defaults FALSE on the addon: sent only when true. A plain-text
+ *    draft's first save omits it (→ text format), and updates of a text
+ *    draft send none ("the draft keeps its format" per the schema).
+ * @param fields the composer fields
+ * @param draftId present on the update path
+ * @param keepQuote true replaces only the typed text (autosave)
+ */
+export function draftCallArgs(
+  fields: DraftFields,
+  draftId: string | undefined,
+  keepQuote: boolean,
+): Record<string, unknown> {
   const to = recipientsHeader(fields.to);
   const cc = recipientsHeader(fields.cc);
   const bcc = recipientsHeader(fields.bcc);
-  const data = await call<Record<string, unknown>>("saveDraft", {
+  const attachments = fields.attachments ?? [];
+  const replacingAttachments = Boolean(draftId) && attachments.length > 0;
+  return {
     ...(to !== undefined ? { to } : {}),
     ...(cc !== undefined ? { cc } : {}),
     ...(bcc !== undefined ? { bcc } : {}),
     ...(fields.subject !== undefined ? { subject: fields.subject } : {}),
-    ...(fields.body !== undefined ? { body: fields.body, isHtml: true } : {}),
+    ...(fields.body !== undefined
+      ? { body: fields.body, ...(fields.isHtml ? { isHtml: true } : {}) }
+      : {}),
     ...(fields.from ? { from: fields.from } : {}),
+    ...(attachments.length > 0
+      ? {
+          attachments: attachments.map((a) => ({
+            name: a.name,
+            ...(a.contentType ? { contentType: a.contentType } : {}),
+            base64: a.content,
+          })),
+        }
+      : {}),
+    ...(replacingAttachments ? { keepAttachments: false } : {}),
     // keepQuote true (default): with draftId the addon replaces only the
     // typed text and keeps cite line, quote and signature — the autosave
     // of a reply/forward draft. false: full body replace (WYSIWYG).
     ...(draftId ? { draftId, keepQuote } : {}),
-  });
+  };
+}
+
+async function saveDraftCall(fields: DraftFields, draftId: string | undefined, keepQuote: boolean): Promise<DraftResult> {
+  const data = await call<Record<string, unknown>>("saveDraft", draftCallArgs(fields, draftId, keepQuote));
   return mapDraftResult(data);
 }
 
@@ -670,18 +946,37 @@ export function createRealBackend(): MailBackend {
     },
 
     async searchMessages(query: MessageQuery): Promise<SearchResult> {
+      const data = await call<Record<string, unknown>>("searchMessages", searchArgs(query));
+      if (query.groupBy === "sender" || query.groupBy === "thread") {
+        return mapGroupEnvelope(data, query.maxResults ?? 50, query.groupBy);
+      }
+      return mapSearchEnvelope(data, query.maxResults ?? 50);
+    },
+
+    /**
+     * Cheap scoped counters (WP 1.8): `countOnly: true` answers
+     * `{ count, incomplete }` — a different shape than totalMatches, and
+     * `fields` is an invalid combo with it, so the builder is bypassed
+     * here deliberately.
+     */
+    async countMessages(query: MessageQuery): Promise<{ count: number; incomplete: boolean }> {
+      const data = await call<Record<string, unknown>>("searchMessages", countArgs(query));
+      return { count: num(data.count), incomplete: data.incomplete === true };
+    },
+
+    /**
+     * The recents digest (WP 1.9): the addon's getRecentMessages with the
+     * register's row fields. TTL-cached server-side, flushed on writes.
+     */
+    async getRecentMessages(query: RecentQuery): Promise<SearchResult> {
       const args: Record<string, unknown> = {
-        query: query.text ?? "",
         maxResults: query.maxResults ?? 50,
         offset: query.offset ?? 0,
         fields: [...ROW_FIELDS],
       };
-      if (query.scopeFolder) args.folderPath = query.scopeFolder;
+      if (query.daysBack) args.daysBack = query.daysBack;
       if (query.unreadOnly) args.unreadOnly = true;
-      if (query.flaggedOnly) args.flaggedOnly = true;
-      const isDefaultView = !query.text && !query.scopeFolder && !query.unreadOnly && !query.flaggedOnly;
-      if (isDefaultView) args.startDate = recentQueryArguments();
-      const data = await call<Record<string, unknown>>("searchMessages", args);
+      const data = await call<Record<string, unknown>>("getRecentMessages", args);
       return mapSearchEnvelope(data, query.maxResults ?? 50);
     },
 
@@ -796,6 +1091,35 @@ export function createRealBackend(): MailBackend {
       return { bytes: await pagedRawSource(id, folderPath) };
     },
 
+    /** WP 2.2: the raw headers via `getMessages headersOnly` (one row).
+     *  Never cached by the sidecar; lazy one-call-per-open keeps the cost
+     *  off the open path. */
+    async getMessageHeaders(id, folderPath): Promise<MessageHeaders> {
+      const data = await call<Record<string, unknown>>("getMessages", {
+        messages: [{ messageId: id, folderPath }],
+        headersOnly: true,
+      });
+      const rows = Array.isArray(data?.messages) ? data.messages : [];
+      const row = rows.find((r) => typeof r === "object" && r !== null) as Record<string, unknown> | undefined;
+      if (!row) throw new BackendError("The headers of this record could not be read.");
+      return mapHeaders(row);
+    },
+
+    /** WP 2.1: the inline (cid:) images from the cached raw source — the
+     *  raw is already paged and cached for attachments, so this costs no
+     *  extra fetch for a mail opened after its neighbours. */
+    async getMessageInlineImages(id, folderPath): Promise<Record<string, Uint8Array>> {
+      const raw = bytesToText(await pagedRawSource(id, folderPath));
+      const images: Record<string, Uint8Array> = {};
+      for (const part of parseMimeParts(raw)) {
+        const contentId = part.headers.get("content-id");
+        if (!contentId) continue;
+        const cid = contentId.trim().replace(/^<|>$/g, "");
+        if (cid) images[cid] = decodePart(part);
+      }
+      return images;
+    },
+
     async getAttachment(id, folderPath, attachment): Promise<AttachmentPayload> {
       const raw = bytesToText(await pagedRawSource(id, folderPath));
       const bytes = extractAttachment(raw, attachment.name);
@@ -849,6 +1173,121 @@ export function createRealBackend(): MailBackend {
       return { name, path: typeof data.path === "string" ? data.path : null };
     },
 
+    /** WP 4.2: run the account's manually-run filters on one folder.
+     *  applyFilters needs the accountId — resolved from the cached folder
+     *  list (the same list the rail shows). */
+    async runFilters(folderPath): Promise<FilterRunResult> {
+      const folders = await call<unknown>("listFolders", {});
+      const list = Array.isArray(folders)
+        ? folders.filter((f): f is Record<string, unknown> => typeof f === "object" && f !== null)
+        : [];
+      const accountId = list.find((f) => f.path === folderPath)?.accountId;
+      if (typeof accountId !== "string" || !accountId) {
+        throw new BackendError("The folder's account could not be determined.");
+      }
+      const data = await call<Record<string, unknown>>("applyFilters", { accountId, folderPath });
+      const skipped = Array.isArray(data.skipped)
+        ? data.skipped.filter((s): s is string => typeof s === "string")
+        : [];
+      const warning = str(data.warning) || undefined;
+      return {
+        ran: data.ran === undefined ? bool(data.success, true) : data.ran === true,
+        ...(skipped.length > 0 ? { skipped } : {}),
+        ...(warning ? { warning } : {}),
+      };
+    },
+
+    /** WP 4.3: the incoming rules, defensively mapped (shape documented by
+     *  example only). Read-only — nothing here writes. */
+    async listFilters(): Promise<FilterRule[]> {
+      const data = await call<unknown>("listFilters", {});
+      const rows = Array.isArray(data)
+        ? data
+        : Array.isArray((data as Record<string, unknown>)?.filters)
+          ? (data as Record<string, unknown>).filters
+          : [];
+      return (rows as unknown[])
+        .filter((r): r is Record<string, unknown> => typeof r === "object" && r !== null)
+        .map((r) => {
+          const asStrings = (value: unknown): string[] => {
+            if (!Array.isArray(value)) return [];
+            return value
+              .map((entry) =>
+                typeof entry === "string"
+                  ? entry
+                  : entry && typeof entry === "object"
+                    ? Object.values(entry as Record<string, unknown>).filter((v) => typeof v === "string").join(" ")
+                    : "",
+              )
+              .filter(Boolean);
+          };
+          return {
+            name: str(r.name, "(unnamed rule)"),
+            enabled: bool(r.enabled, true),
+            manual: /manually/i.test(str(r.manualRun ?? r.manual)) || r.manual === true || undefined,
+            conditions: asStrings(r.conditions ?? r.conditionList),
+            actions: asStrings(r.actions ?? r.actionList),
+          };
+        });
+    },
+
+    /**
+     * WP 3.1: pull one folder's new mail (listFolders refresh:true — the
+     * addon waits up to 20 s; the sidecar widens its own window to 30 s
+     * and flushes the read caches after a success). The refreshed list
+     * itself is ignored — the store re-reads listFolders() afterwards.
+     */
+    async refreshFolder(folderPath): Promise<void> {
+      const data = await call<Record<string, unknown>>("listFolders", {
+        folderPath,
+        refresh: true,
+      });
+      // The addon answers { refresh, folders } — folders stay unmapped;
+      // loadFolders() is the authoritative read right after.
+      void data;
+    },
+
+    /** WP 3.2: the account's virtual folders (savedSearches answer). */
+    async listSavedSearches(): Promise<Folder[]> {
+      const data = await call<unknown>("listFolders", { savedSearches: true });
+      const list = Array.isArray(data)
+        ? data.filter((f): f is Record<string, unknown> => typeof f === "object" && f !== null)
+        : [];
+      return list.map((raw) => ({
+        ...mapFolder(raw),
+        kind: "savedsearch",
+      }));
+    },
+
+    /**
+     * WP 3.2: create a saved search. The live schema (createFolder
+     * savedSearch) requires searchFolderPaths + conditions; the minimal
+     * Talaria template is ONE scope folder + ONE "subject contains"
+     * condition, mapped onto the addon's term shape. The parent folder is
+     * the first scope path — where Thunderbird files the virtual folder.
+     */
+    async createSavedSearch(name, scopePaths, conditions): Promise<CreateFolderResult> {
+      const parentPath = scopePaths[0];
+      if (!parentPath) throw new BackendError("A saved search needs a folder to live under.");
+      const data = await call<Record<string, unknown>>("createFolder", {
+        parentFolderPath: parentPath,
+        name,
+        savedSearch: {
+          searchFolderPaths: scopePaths,
+          conditions: conditions.map((c) => ({
+            type: c.field,
+            operation: c.op,
+            value: c.value,
+          })),
+          searchOnline: false,
+        },
+      });
+      if (!bool(data.success)) {
+        throw new BackendError(str(data.error) || "The saved search could not be created.");
+      }
+      return { name, path: typeof data.path === "string" ? data.path : null };
+    },
+
     /* ---- W2 drafts composer (Round 3, Stage 3) ---- */
 
     async saveDraft(fields: DraftFields, draftId?: string, keepQuote = true): Promise<DraftResult> {
@@ -885,6 +1324,100 @@ export function createRealBackend(): MailBackend {
       } catch {
         return false;
       }
+    },
+
+    /**
+     * WP 6.1: the capability report — one POST /api/tools/list (the same
+     * probe the posture chip reads) + one getAccountAccess call mapped to
+     * the LIVE row shape { id, name, type }.
+     */
+    async getCapabilityReport(): Promise<CapabilityReport> {
+      let response: Response;
+      try {
+        response = await fetch("/api/tools/list", { method: "POST" });
+      } catch {
+        throw new BackendError("The sidecar is unreachable from here.", true);
+      }
+      const payload = (await response.json().catch(() => null)) as
+        | { ok?: boolean; data?: { tools?: Array<{ name?: unknown }> } }
+        | null;
+      const tools = (payload?.data?.tools ?? [])
+        .map((t) => (typeof t?.name === "string" ? t.name : ""))
+        .filter(Boolean);
+      const access = await call<Record<string, unknown>>("getAccountAccess", {});
+      const accounts = Array.isArray(access.accounts)
+        ? access.accounts
+            .filter((a): a is Record<string, unknown> => typeof a === "object" && a !== null)
+            .map((a) => ({
+              id: str(a.id),
+              name: str(a.name),
+              type: str(a.type, "unknown"),
+            }))
+        : [];
+      return {
+        tools,
+        mode: str(access.mode, "unknown"),
+        accounts,
+      };
+    },
+
+    /**
+     * WP 7.1: direct send. The wire mapping mirrors saveDraft's
+     * conventions (recipients joined comma-separated, body + isHtml,
+     * attachments as {name, contentType, base64}); the exact sendMail
+     * inputSchema is confirmed from tools/list only after the Tier 3 gate
+     * flip — until then the UI's probe hides the affordance and this call
+     * is never reached. Threading headers are lost (no In-Reply-To/
+     * References parameter) — the composer says so in reply/forward modes
+     * until WP 7.4 restores proper threading.
+     */
+    async sendMail(fields: SendFields): Promise<SendResult> {
+      const data = await call<Record<string, unknown>>("sendMail", {
+        ...(fields.from ? { from: fields.from } : {}),
+        ...(recipientsHeader(fields.to) ? { to: recipientsHeader(fields.to) } : {}),
+        ...(recipientsHeader(fields.cc) ? { cc: recipientsHeader(fields.cc) } : {}),
+        ...(recipientsHeader(fields.bcc) ? { bcc: recipientsHeader(fields.bcc) } : {}),
+        subject: fields.subject,
+        body: fields.body,
+        isHtml: true,
+        ...(fields.attachments?.length
+          ? {
+              attachments: fields.attachments.map((a) => ({
+                name: a.name,
+                ...(a.contentType ? { contentType: a.contentType } : {}),
+                base64: a.content,
+              })),
+            }
+          : {}),
+      });
+      const result: SendResult = { success: data.success === true };
+      if (!result.success) {
+        result.error = str(data.error) || "The send failed.";
+        return result;
+      }
+      const warning = str(data.warning) || undefined;
+      return { success: true, ...(warning ? { warning } : {}) };
+    },
+
+    /**
+     * WP 7.3: empty a Discarded folder. The tool is chosen by the folder's
+     * kind (emptyTrash / emptyJunk — both disabled until the Tier 3 flip;
+     * the UI probe-gates the affordance and confirms in a dialog with a
+     * fresh count). The kind resolves from the cached folder list, exactly
+     * like runFilters resolves the accountId.
+     */
+    async emptyFolder(folderPath): Promise<{ ok: boolean }> {
+      const folders = await call<unknown>("listFolders", {});
+      const list = Array.isArray(folders)
+        ? folders.filter((f): f is Record<string, unknown> => typeof f === "object" && f !== null)
+        : [];
+      const kind = str(list.find((f) => f.path === folderPath)?.type);
+      const tool = kind === "trash" ? "emptyTrash" : kind === "junk" ? "emptyJunk" : null;
+      if (!tool) {
+        throw new BackendError("Only Trash or Junk can be emptied.");
+      }
+      const data = await call<Record<string, unknown>>(tool, { folderPath });
+      return { ok: data.success === true || data.ok === true };
     },
 
     async listAddressBooks() {

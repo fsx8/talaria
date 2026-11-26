@@ -99,6 +99,14 @@ function toggleSelectShortcut() {
   mail.toggleChecked(summary.id);
 }
 
+/** WP 7.2: delete the open record to Trash (the summary carries the folder). */
+function deleteShortcut() {
+  if (!mail.canDelete) return;
+  const summary = mail.selectedSummary;
+  if (!summary) return;
+  void mail.deleteItems([{ id: summary.id, folderPath: summary.folderPath }]);
+}
+
 function focusSearch() {
   const field =
     document.getElementById("talaria-search") ??
@@ -274,6 +282,10 @@ function onKeydown(event: KeyboardEvent) {
   } else if (event.key.toLowerCase() === "m") {
     event.preventDefault();
     openMoveMenu();
+  } else if (event.key === "#" || event.key === "Delete") {
+    // WP 7.2: Trash-semantics delete — reversible via the undo slip.
+    event.preventDefault();
+    deleteShortcut();
   }
 }
 

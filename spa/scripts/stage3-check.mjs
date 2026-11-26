@@ -159,8 +159,11 @@ await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 })
 result.steps.composerOpens = true;
 result.steps.fromOptions = await page.$$eval("#compose-from option", (els) => els.length);
 result.steps.draftOnlyNotice = await page.isVisible('text=Drafts save to your mailbox — sending happens in Thunderbird or on your phone.');
-result.steps.noSendButton = (await page.$$eval(".compose-sheet button", (els) =>
-  els.filter((b) => /\bsend\b/i.test(b.textContent ?? "")).length)) === 0;
+// WP 7.1: the Send button exists ONLY where the tools/list probe passed.
+// The deployed SPA runs against the live sidecar: until the Tier 3 gate
+// flip lists sendMail, no Send button may exist (probe-honest absence).
+result.steps.sendButtonProbeGated = (await page.$$eval(".compose-sheet button", (els) =>
+  els.filter((b) => /^send\b/i.test(b.textContent?.trim() ?? "")).length)) === 0;
 result.steps.editorPresent = await page.isVisible(".compose-prose");
 
 /* ---- 3. fill + save; the indicator is the honest UI signal ---- */

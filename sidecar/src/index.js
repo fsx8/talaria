@@ -254,8 +254,15 @@ async function callToolData(name, args) {
   // giving writes a wider window lets a slow append answer honestly
   // ("Draft saved") instead of surfacing a misleading 502 while the
   // append is still in flight. Aborting earlier risks leaving the
-  // addon's compose queue stuck (observed 2026-11-24).
-  const timeoutMs = name === 'saveDraft' || name === 'updateMessage' ? 90_000 : RPC_TIMEOUT_MS;
+  // addon's compose queue stuck (observed 2026-11-24). listFolders with
+  // refresh:true fetches the folder from the IMAP server (the addon
+  // waits up to 20 s) — 30 s keeps the failover walk alive.
+  const timeoutMs =
+    name === 'saveDraft' || name === 'updateMessage'
+      ? 90_000
+      : name === 'listFolders' && args?.refresh
+        ? 30_000
+        : RPC_TIMEOUT_MS;
   const r = await rpc('tools/call', { name, arguments: args }, timeoutMs);
   if (!r.ok) {
     const err = new Error(r.error?.message ?? String(r.error ?? `${name} failed`));
@@ -602,12 +609,22 @@ app.post('/api/tools/call', async (req, reply) => {
     // answer from the sidecar's TTL cache with stale-while-revalidate;
     // everything else (getMessage(s), contacts, writes, unknown tools)
     // passes straight through. The SSE poll probe never routes through here.
-    const { value } = await cachedCallMeta(body.name, args, () => callToolData(body.name, args));
+    // listFolders with refresh:true ALSO bypasses the cache: its whole job
+    // is pulling new mail — a cached answer (two Sync-now within one TTL
+    // window) would silently do nothing.
+    const { value } =
+      body.name === 'listFolders' && args?.refresh
+        ? { value: await callToolData(body.name, args) }
+        : await cachedCallMeta(body.name, args, () => callToolData(body.name, args));
     // W1 organize (Round 3): a successful write changes what the read
     // caches hold (moves change search results + folder tallies, folder
     // creation changes listFolders) — drop those entries before the answer
-    // goes out so the client's refetch sees fresh data.
-    if (WRITE_TOOLS.has(body.name)) flushAfterWrite();
+    // goes out so the client's refetch sees fresh data. WP 3.1: a folder
+    // refresh pulls NEW mail from the server — the read caches are stale
+    // by definition once it succeeds.
+    if (WRITE_TOOLS.has(body.name) || (body.name === 'listFolders' && args?.refresh)) {
+      flushAfterWrite();
+    }
     return reply.send({ ok: true, data: value });
   } catch (err) {
     const kind = /** @type {any} */ (err)?.kind;

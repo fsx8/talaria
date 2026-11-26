@@ -7,6 +7,7 @@ import { getBackend } from "../api";
 import type { Account, BootstrapData, Folder } from "../api/types";
 import { useMailStore } from "./mail";
 import { useSettingsStore } from "./settings";
+import { useToastStore } from "./toast";
 import { scheduleBootSnapshotPersist } from "./boot";
 
 /**
@@ -15,7 +16,14 @@ import { scheduleBootSnapshotPersist } from "./boot";
  * Stage 2 adds per-account visibility: hidden accounts drop out of the rail,
  * the folder tree, the tallies and the register — client-side only (the
  * backend keeps indexing them; the sidecar's global folio still counts them).
+ * WP 1.7 (Tier 1) adds the Discarded posture: Trash and Junk render grouped
+ * and muted, and their scopes hide the batch controls.
  */
+
+/** Folder kinds the register treats as "Discarded" (WP 1.7): consultable,
+ *  never offered as move targets (see MoveMenu.MOVABLE_KINDS), no batch
+ *  controls, deletion stays with Thunderbird (WP 7.3 owns permanence). */
+export const DISCARDED_KINDS: ReadonlySet<string> = new Set(["trash", "junk"]);
 
 export const useAccountsStore = defineStore("accounts", {
   state: () => ({
@@ -26,6 +34,15 @@ export const useAccountsStore = defineStore("accounts", {
     scopeFolder: null as string | null,
     loading: false,
     error: null as string | null,
+    /* ---- WP 3.1: per-folder Sync-now ---- */
+    /** Folder paths with a refresh in flight (per-folder spinner, never a
+     *  global block). */
+    syncingPaths: new Set<string>(),
+    /* ---- WP 3.2: the account's Thunderbird virtual folders ---- */
+    savedSearches: [] as Folder[],
+    savedSearchesLoaded: false,
+    /* ---- WP 3.3: rail tree collapse (session state, never persisted) ---- */
+    collapsedPaths: new Set<string>(),
   }),
 
   getters: {
@@ -85,6 +102,13 @@ export const useAccountsStore = defineStore("accounts", {
         return null;
       };
     },
+    /** The current scope sits in the Discarded section (Trash/Junk) — the
+     *  list pane hides Select and the batch controls there (WP 1.7). */
+    scopeIsDiscarded(state): boolean {
+      if (!state.scopeFolder) return false;
+      const folder = this.folderByPath(state.scopeFolder);
+      return folder ? DISCARDED_KINDS.has(folder.kind) : false;
+    },
     /** The Trash folder of the account a folder URI belongs to (or null). */
     trashOfFolderPath(): ((folderPath: string) => Folder | null) {
       return (folderPath: string): Folder | null => {
@@ -135,6 +159,31 @@ export const useAccountsStore = defineStore("accounts", {
           unread += folder.unread;
         }
         return unread;
+      };
+    },
+    /** The selected account's folders with collapsed branches cut (WP 3.3).
+     *  Children of a collapsed path drop out; the path itself stays so the
+     *  chevron can reopen it. */
+    visibleFolders(state): Folder[] {
+      const folders = state.selectedAccountId
+        ? (state.foldersByAccount[state.selectedAccountId] ?? [])
+        : [];
+      return folders.filter((folder) => {
+        for (const collapsed of state.collapsedPaths) {
+          if (folder.path.startsWith(`${collapsed}/`)) return false;
+        }
+        return true;
+      });
+    },
+    /** True when a folder has at least one direct child (the rail shows a
+     *  collapse chevron only then). */
+    folderHasChildren(state): ((path: string) => boolean) {
+      const map = state.foldersByAccount;
+      return (path: string): boolean => {
+        for (const folders of Object.values(map)) {
+          if (folders.some((f) => f.path.startsWith(`${path}/`))) return true;
+        }
+        return false;
       };
     },
   },
@@ -218,6 +267,61 @@ export const useAccountsStore = defineStore("accounts", {
       } catch {
         /* a failed tally refresh is silent; the next event retries */
       }
+    },
+
+    /* ---- WP 3.1: per-folder Sync-now ---- */
+
+    /** Pull one folder's new mail from the server, then resync the rail and
+     *  the register. Per-folder pending state — never a global block. */
+    async syncFolder(path: string): Promise<boolean> {
+      const backend = getBackend();
+      if (typeof backend.refreshFolder !== "function" || this.syncingPaths.has(path)) return false;
+      const mail = useMailStore();
+      const toast = useToastStore();
+      this.syncingPaths.add(path);
+      try {
+        await backend.refreshFolder(path);
+        await this.loadFolders();
+        void mail.refresh();
+        const name = this.folderByPath(path)?.name ?? "folder";
+        toast.ok(`Checked ${name} for new mail`);
+        return true;
+      } catch (cause) {
+        toast.err(cause instanceof Error ? cause.message : "The folder could not be refreshed.");
+        return false;
+      } finally {
+        this.syncingPaths.delete(path);
+      }
+    },
+
+    /** True while a folder's refresh is in flight (the rail's spinner). */
+    isSyncing(path: string): boolean {
+      return this.syncingPaths.has(path);
+    },
+
+    /* ---- WP 3.2: Thunderbird virtual folders ---- */
+
+    /** One cheap listFolders savedSearches call; absent on old sidecars —
+     *  the rail simply skips the section then. */
+    async loadSavedSearches() {
+      const backend = getBackend();
+      if (typeof backend.listSavedSearches !== "function") return;
+      try {
+        this.savedSearches = await backend.listSavedSearches();
+        this.savedSearchesLoaded = true;
+      } catch {
+        /* an errored read renders no section — never a lie */
+        this.savedSearchesLoaded = true;
+      }
+    },
+
+    /* ---- WP 3.3: rail tree collapse ---- */
+
+    toggleCollapsed(path: string) {
+      const next = new Set(this.collapsedPaths);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      this.collapsedPaths = next;
     },
 
     setError(message: string | null) {

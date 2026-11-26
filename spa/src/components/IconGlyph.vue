@@ -12,6 +12,10 @@ export type IconName =
   | "folder"
   | "folder-plus"
   | "folder-in"
+  | "folder-sent"
+  | "folder-drafts"
+  | "folder-archive"
+  | "folder-junk"
   | "inbox"
   | "flag"
   | "flag-off"
@@ -80,6 +84,26 @@ defineProps<{ name: IconName; size?: number }>();
       <path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" />
       <path d="M8.5 13h5" />
       <path d="m11.5 10.8 2.3 2.2-2.3 2.2" />
+    </template>
+    <template v-else-if="name === 'folder-sent'">
+      <path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" />
+      <path d="m8.5 15 7-6.5" />
+      <path d="M12 8.5h3.5V12" />
+    </template>
+    <template v-else-if="name === 'folder-drafts'">
+      <path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" />
+      <path d="M9.5 15.5h5" />
+      <path d="m14 10.5 1.6 1.6-4.6 4.6-2 .4.4-2z" />
+    </template>
+    <template v-else-if="name === 'folder-archive'">
+      <path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" />
+      <path d="M9 11.5h6" />
+      <path d="M12 11.5V16" />
+    </template>
+    <template v-else-if="name === 'folder-junk'">
+      <path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" />
+      <circle cx="12" cy="13" r="3" />
+      <path d="m9.8 15.2 4.4-4.4" />
     </template>
     <template v-else-if="name === 'flag-off'">
       <path d="M6 3.8v16.4" />

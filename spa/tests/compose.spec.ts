@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useAccountsStore } from "../src/stores/accounts";
-import { useComposeStore } from "../src/stores/compose";
+import { useCapabilitiesStore } from "../src/stores/capabilities";
+import { newestNonDraft, useComposeStore } from "../src/stores/compose";
+import { useMailStore } from "../src/stores/mail";
 import { getBackend } from "../src/api";
-import type { Account, Folder } from "../src/api/types";
+import type { Account, Folder, MessageSummary } from "../src/api/types";
 
 /** Minimal account/folder seeds: the composer needs one visible identity
  *  with a Drafts-capable account in the rail. */
@@ -36,6 +38,14 @@ function seedAccount() {
   return accounts;
 }
 
+/** Open a fresh composer (probed once per fresh pinia). */
+async function openComposer() {
+  const compose = useComposeStore();
+  await useComposeStore().probeCapability();
+  compose.openNew();
+  return compose;
+}
+
 describe("compose store — the honest close guard (review finding 3)", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
@@ -44,13 +54,6 @@ describe("compose store — the honest close guard (review finding 3)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
-
-  async function openComposer() {
-    const compose = useComposeStore();
-    await useComposeStore().probeCapability();
-    compose.openNew();
-    return compose;
-  }
 
   it("closes a pristine composer silently — no guard, no lie", async () => {
     const compose = await openComposer();
@@ -114,8 +117,280 @@ describe("compose store — the honest close guard (review finding 3)", () => {
     expect(compose.closeReason).toBe("edits");
   });
 
-  it("the seam never grows a send affordance", () => {
+  it("the seam carries sendMail and canSend probe-gates it (WP 7.1 invariant rewrite)", async () => {
     const backend = getBackend() as unknown as Record<string, unknown>;
-    expect(Object.keys(backend).filter((k) => /send/i.test(k))).toEqual([]);
+    expect(typeof backend.sendMail).toBe("function");
+    // The DEFAULT mock probe never lists sendMail → the affordance is hidden.
+    const compose = useComposeStore();
+    expect(compose.canSend).toBe(false);
+  });
+
+  /** WP 7.1: the send pipeline — save → send → draft to Trash — and the
+   *  honest failure path (a seeded provider-error fixture). */
+  describe("the send pipeline (WP 7.1, probe-on)", () => {
+    beforeEach(() => {
+      localStorage.clear();
+      setActivePinia(createPinia());
+      seedAccount();
+    });
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    async function openSendableComposer() {
+      const compose = useComposeStore();
+      await compose.probeCapability();
+      // The store snapshot must carry the singleton mock's real folder
+      // paths — the send pipeline resolves the Trash via the store.
+      const backend = getBackend();
+      const accounts = useAccountsStore();
+      const [mockAccounts, mockFolders] = await Promise.all([backend.listAccounts(), backend.listFolders(null)]);
+      const grouped: Record<string, Folder[]> = {};
+      for (const folder of mockFolders) (grouped[folder.accountId] ??= []).push(folder);
+      accounts.applySnapshot(mockAccounts, grouped);
+      // Force the probe ON (mirrors the Tier 3 server flip; the DEFAULT
+      // mock probe never lists sendMail).
+      const caps = useCapabilitiesStore();
+      const report = await backend.getCapabilityReport!();
+      vi.spyOn(backend, "getCapabilityReport").mockResolvedValue({
+        ...report,
+        tools: [...report.tools, "sendMail"],
+        mode: "read-write",
+      });
+      caps.report = null;
+      caps.probeFailed = false;
+      await caps.probe();
+      compose.openNew();
+      return compose;
+    }
+
+    it("send() saves, sends, files the redundant draft to Trash and closes", async () => {
+      const compose = await openSendableComposer();
+      const accounts = useAccountsStore();
+      expect(compose.canSend).toBe(true);
+      compose.to = [{ name: "", email: "mareike@wernerstudio.example" }];
+      compose.subject = "Send pipeline round-trip";
+      compose.setBody("<p>Sent from the pipeline test.</p>");
+      const backend = getBackend();
+      const draftsBefore = await backend.searchMessages({ text: "Send pipeline round-trip" });
+      const sentSpy = vi.spyOn(backend, "sendMail");
+      expect(await compose.send()).toBe(true);
+      expect(sentSpy).toHaveBeenCalledTimes(1);
+      expect(compose.open).toBe(false); // the sheet closes after a settled send
+      // The redundant draft was filed to Trash.
+      const trash = (await backend.listFolders(null)).find((f) => f.kind === "trash")!;
+      const trashRows = await backend.searchMessages({ text: "Send pipeline round-trip", scopeFolder: trash.path });
+      expect(trashRows.totalMatches).toBe(draftsBefore.totalMatches + 1);
+      // The marginalia says Sent.
+      const { useToastStore } = await import("../src/stores/toast");
+      expect(useToastStore().items.some((t) => (t.text ?? "").startsWith("Sent ·"))).toBe(true);
+      sentSpy.mockRestore();
+    });
+
+    it("a provider error answers honestly and keeps the draft", async () => {
+      const compose = await openSendableComposer();
+      compose.to = [{ name: "", email: "void@wernerstudio.example" }];
+      compose.subject = "Trigger the provider error";
+      compose.setBody("<p>This send must fail.</p>");
+      expect(await compose.send()).toBe(false);
+      expect(compose.sendState).toBe("failed");
+      expect(compose.sendError).toMatch(/550 mailbox unavailable/i);
+      expect(compose.open).toBe(true); // the sheet stays — nothing was sent
+    });
+
+    it("a save failure before send aborts the pipeline honestly", async () => {
+      const compose = await openSendableComposer();
+      const backend = getBackend();
+      vi.spyOn(backend, "saveDraft").mockRejectedValue(new Error("sidecar down"));
+      compose.subject = "Never sent";
+      compose.setBody("<p>x</p>");
+      expect(await compose.send()).toBe(false);
+      expect(compose.sendState).toBe("failed");
+      expect(compose.sendError).toMatch(/draft could not be saved/i);
+    });
+  });
+});
+
+/** WP 2.6: reply-to-newest picks the newest NON-draft thread row. */
+/** WP 5.1/5.2/5.3 (Tier 1): draft attachments, the composer sanitizer
+ *  policy, and the plain-text format rules. */
+describe("composer attachments (WP 5.1)", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    seedAccount();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("fields() carries a non-empty attachment list (and omits an empty one)", async () => {
+    const compose = await openComposer();
+    const ok = await compose.addAttachments([new File([new Uint8Array(1024)], "brief.pdf", { type: "application/pdf" })]);
+    expect(ok).toBe(true);
+    expect(compose.fields().attachments?.[0]?.name).toBe("brief.pdf");
+    expect(compose.fields().attachments?.[0]?.content.length).toBeGreaterThan(0);
+    expect(compose.dirty).toBe(true);
+    compose.removeAttachment("brief.pdf");
+    expect(compose.fields().attachments).toBeUndefined();
+  });
+
+  it("refuses a list over the 20 MB total cap, honestly", async () => {
+    const compose = await openComposer();
+    const big = new File([new Uint8Array(11 * 1024 * 1024)], "big.bin", { type: "application/octet-stream" });
+    const second = new File([new Uint8Array(11 * 1024 * 1024)], "big2.bin", { type: "application/octet-stream" });
+    expect(await compose.addAttachments([big])).toBe(true);
+    expect(await compose.addAttachments([second])).toBe(false); // refused
+    expect(compose.attachments.length).toBe(1);
+  });
+
+  it("the wire builder maps attachments to {name, contentType, base64} + keepAttachments:false", async () => {
+    const { draftCallArgs } = await import("../src/api/real-backend");
+    const args = draftCallArgs(
+      {
+        subject: "S",
+        body: "B",
+        attachments: [{ name: "a.pdf", contentType: "application/pdf", content: "QUJD" }],
+      },
+      "draft-1",
+      true,
+    );
+    expect(args.attachments).toEqual([{ name: "a.pdf", contentType: "application/pdf", base64: "QUJD" }]);
+    expect(args.keepAttachments).toBe(false);
+    // An update WITHOUT attachments keeps the draft's own set.
+    const keeping = draftCallArgs({ subject: "S", body: "B" }, "draft-1", true);
+    expect(keeping.attachments).toBeUndefined();
+    expect(keeping.keepAttachments).toBeUndefined();
+  });
+
+  it("the mock stores attachments on the draft and lists them on reopen", async () => {
+    const compose = await openComposer();
+    compose.subject = "Attachment round-trip";
+    await compose.addAttachments([new File([new Uint8Array(2048)], "demo.txt", { type: "text/plain" })]);
+    await compose.save({ manual: false });
+    const id = compose.draftId!;
+    const backend = getBackend();
+    const draftsPath = backend.listFolders(null).then ? (await backend.listFolders(null)).find((f) => f.kind === "drafts")!.path : "";
+    const detail = await backend.getMessage(id, draftsPath);
+    expect(detail.attachments.map((a) => a.name)).toContain("demo.txt");
+  });
+});
+
+describe("the composer sanitizer (WP 5.2)", () => {
+  it("keeps data:image sources, drops remote img and script-y markup", async () => {
+    const { sanitizeComposerBody } = await import("../src/stores/compose");
+    const html = [
+      "<p>Hi</p>",
+      '<img src="data:image/png;base64,iVBORw0KGgo=" alt="ok">',
+      '<img src="https://x.example/pixel.png" alt="remote">',
+      '<a href="https://ok.example">link</a>',
+      '<a href="javascript:alert(1)">bad</a>',
+      "<script>alert(1)</script>",
+    ].join("");
+    const out = sanitizeComposerBody(html);
+    expect(out).toContain("data:image/png;base64,iVBORw0KGgo=");
+    expect(out).not.toContain("https://x.example/pixel.png");
+    expect(out).toContain('href="https://ok.example"');
+    expect(out).not.toContain("javascript:");
+    expect(out).not.toContain("<script");
+  });
+
+  it("strips a data: href (the image policy never widens anchors)", async () => {
+    const { sanitizeComposerBody } = await import("../src/stores/compose");
+    const out = sanitizeComposerBody('<a href="data:text/html;base64,PHNjcmlwdD4=">sneaky</a>');
+    expect(out).not.toContain("href=\"data:");
+  });
+});
+
+describe("plain-text mode (WP 5.3)", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    seedAccount();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("a plain draft omits isHtml on the wire; an HTML draft declares isHtml: true", async () => {
+    const compose = await openComposer();
+    compose.plainText = true;
+    expect(compose.fields().isHtml).toBeUndefined();
+    compose.plainText = false;
+    expect(compose.fields().isHtml).toBe(true);
+  });
+
+  it("the mock stores a plain draft as text and it reopens in plain mode", async () => {
+    const compose = await openComposer();
+    compose.subject = "Plain round-trip";
+    compose.plainText = true;
+    compose.setBody("Just text — no markup at all.");
+    await compose.save({ manual: false });
+    const id = compose.draftId!;
+    const backend = getBackend();
+    const draftsPath = (await backend.listFolders(null)).find((f) => f.kind === "drafts")!.path;
+    const detail = await backend.getMessage(id, draftsPath);
+    expect(detail.bodyFormat).toBe("text");
+    expect(detail.body).toBe("Just text — no markup at all.");
+    // Reopen: the store reads the format back (locked, draftId set).
+    const accounts = useAccountsStore();
+    accounts.applySnapshot([account], {
+      "acc-1": [folder("imap://ada@wernerstudio.example/INBOX", "inbox"), folder("imap://ada@wernerstudio.example/Drafts", "drafts"), folder("imap://ada@wernerstudio.example/Trash", "trash")],
+    });
+    const mail = useMailStore();
+    mail.messages = [
+      {
+        id,
+        folderPath: draftsPath,
+        subject: "Plain round-trip",
+        author: "ada@wernerstudio.example",
+        recipients: "",
+        ccList: "",
+        date: new Date().toISOString(),
+        read: true,
+        flagged: false,
+        tags: [],
+        preview: "",
+      },
+    ];
+    await compose.openDraft(id);
+    expect(compose.plainText).toBe(true);
+    expect(compose.draftId).toBe(id);
+  });
+
+  it("the wire builder never sends isHtml on a plain update", async () => {
+    const { draftCallArgs } = await import("../src/api/real-backend");
+    const args = draftCallArgs({ body: "plain text", isHtml: undefined }, "draft-9", true);
+    expect(args.isHtml).toBeUndefined();
+    const html = draftCallArgs({ body: "<p>rich</p>", isHtml: true }, "draft-9", true);
+    expect(html.isHtml).toBe(true);
+  });
+});
+
+describe("newestNonDraft (WP 2.6)", () => {
+  const row = (id: string, date: string, folderPath: string): MessageSummary => ({
+    id,
+    folderPath,
+    subject: `S ${id}`,
+    author: "Someone <someone@demo.example>",
+    recipients: "ada@demo.example",
+    ccList: "",
+    date,
+    read: true,
+    flagged: false,
+    tags: [],
+    preview: "",
+  });
+
+  it("picks the newest row that is not filed under Drafts", () => {
+    const rows = [
+      row("old", "2026-11-01T10:00:00Z", "imap://x@demo/INBOX"),
+      row("draft", "2026-11-03T10:00:00Z", "imap://x@demo/Drafts"),
+      row("new", "2026-11-02T10:00:00Z", "imap://x@demo/INBOX"),
+    ];
+    expect(newestNonDraft(rows)?.id).toBe("new");
+  });
+
+  it("answers null when every member is a draft", () => {
+    const rows = [row("d1", "2026-11-03T10:00:00Z", "imap://x@demo/Drafts")];
+    expect(newestNonDraft(rows)).toBeNull();
   });
 });

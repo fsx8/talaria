@@ -10,14 +10,17 @@
  * VITE_BACKEND=mock selects it; the UI labels the session "Demo data".
  */
 
-import type { AttachmentPayload, ComposeTarget, CreateFolderResult, DraftFields, DraftResult, MailBackend, MessagePatch, MessageRef, MessageSource, Recipient, UpdateResult } from "./backend-interface";
-import { ACCOUNT_PALETTE_SIZE } from "./real-backend";
+import type { AttachmentPayload, ComposeTarget, CreateFolderResult, DraftFields, DraftResult, MailBackend, MessageHeaders, MessagePatch, MessageRef, MessageSource, Recipient, SavedSearchCondition, SendFields, UpdateResult } from "./backend-interface";
+import { ACCOUNT_PALETTE_SIZE, parseUnsubscribeInfo } from "./real-backend";
+import { base64ToBytes } from "./mime";
 import type {
   Account,
   AttachmentInfo,
   ContactSearchResult,
+  DateRange,
   Folder,
   FolderKind,
+  GroupRow,
   HealthInfo,
   MailEvent,
   MailEventCallback,
@@ -31,6 +34,13 @@ import type {
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+/** The demo register's tag vocabulary (mirrors TB defaults + the seeds). */
+const KNOWN_TAGS = ["Important", "Work", "Personal", "To Do", "Later", "Travel"];
+
+/** A 1×1 transparent PNG — the demo register's inline (cid:) image. */
+const PNG_1PX =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
 /** Small pause so the mock's optimistic-UI paths are observable. */
 function delay(ms: number): Promise<void> {
@@ -63,6 +73,13 @@ interface Seed {
   body?: string;
   /** Messages sharing a thread key form one conversation (`threadOf`). */
   thread?: string;
+  /** Messages sharing a dedup key are copies of one message in several
+   *  folders (dedupByMessageId parity — newest wins, others listed). */
+  dupKey?: string;
+  /** List-Unsubscribe demo flags: "oneclick" = all three forms in one. */
+  unsub?: "oneclick" | "https" | "mailto";
+  /** Inline cid: images demo: the body references these part names. */
+  inlineCid?: boolean;
 }
 
 interface AccountSeed {
@@ -152,6 +169,7 @@ Mareike`,
           "Danke für die erste Runde! Die Vorstandschaft hat sich gestern zwei Stunden damit…",
         attachments: [
           { name: "logo-varianten-r2.pdf", size: 2_417_000, contentType: "application/pdf", part: "1.2" },
+          { name: "logo-varianten-r2.png", size: 540_000, contentType: "image/png", part: "1.3" },
         ],
         auth: ALL_PASS,
         body: `Danke für die erste Runde, Ada!
@@ -211,6 +229,7 @@ You are receiving this because you are a maintainer of wernerstudio/atelier-api.
         recipients: "ada@wernerstudio.de",
         ago: 5 * HOUR,
         read: true,
+        dupKey: "dup-rechnung-24816",
         preview: "Rechnungsbetrag: 41,76 € · fällig am 30.11.2026 · SEPA-Lastschrift in 4 Tagen…",
         attachments: [{ name: "rechnung-24816.pdf", size: 82_400, contentType: "application/pdf", part: "1" }],
         auth: {
@@ -308,6 +327,7 @@ Jannis`,
         ago: 4 * DAY,
         read: true,
         preview: "This week: Monthly release 140.3.0 ships a new address book cache; plus community…",
+        unsub: "oneclick",
       },
       {
         id: "m-108",
@@ -318,6 +338,16 @@ Jannis`,
         ago: 5 * DAY + 3 * HOUR,
         read: true,
         preview: "Ihr Paket mit 3 Positionen (Papiermuster Gmund) ist in der Zustellung…",
+      },
+      {
+        // The WP 4.2 demo target: a manually-run filter files it away.
+        id: "m-108a",
+        folder: "Inbox",
+        subject: "Zwischenablage für den filter demo Lauf",
+        author: "Durchlaufring <ablage@druckwerk-nk.example>",
+        recipients: "ada@wernerstudio.de",
+        ago: 7 * HOUR,
+        preview: "Bitte einsortieren — der Ablage-Ring gehört in den Newsletter-Ordner…",
       },
       {
         id: "m-109",
@@ -350,6 +380,20 @@ Jannis`,
         preview: "Bitte prüfen Sie die übermittelten Angaben bis 30.11.2026…",
       },
       {
+        // A copy of m-103 (the Hetzner invoice) filed elsewhere — the dedup
+        // demo pair for the ×N copies affordance (WP 1.6).
+        id: "m-113a",
+        folder: "Archive",
+        subject: "Ihre Rechnung 24816/11 — Hetzner Online GmbH",
+        author: "Hetzner Online GmbH <rechnung@hetzner.de>",
+        recipients: "ada@wernerstudio.de",
+        ago: 5 * HOUR,
+        read: true,
+        dupKey: "dup-rechnung-24816",
+        preview: "Rechnungsbetrag: 41,76 € · fällig am 30.11.2026 · SEPA-Lastschrift in 4 Tagen…",
+        attachments: [{ name: "rechnung-24816.pdf", size: 82_400, contentType: "application/pdf", part: "1" }],
+      },
+      {
         id: "m-112",
         folder: "Inbox",
         subject: "Atelier-Termine KW 48",
@@ -360,6 +404,9 @@ Jannis`,
         read: true,
         tags: ["Work"],
         preview: "Dienstag 10:00 Vorstand, Donnerstag Druckabnahme, Freitag Vernissage-Bau…",
+        attachments: [
+          { name: "atelier-termine.ics", size: 640, contentType: "text/calendar", part: "2" },
+        ],
       },
       {
         id: "m-113",
@@ -487,6 +534,16 @@ Ada`,
         ago: 20 * HOUR,
         read: true,
         preview: "This week: the filter revival nobody asked for, and why your kettle matters…",
+        unsub: "https",
+        inlineCid: true,
+        body: `Good morning, brewer.
+
+This week's banner says it all:
+
+<img src="cid:banner@counterfeit.coffee" alt="The filter revival" />
+
+The filter revival nobody asked for — and why your kettle matters more
+than your grinder. Plus: three roasters we actually trust.`,
       },
       {
         id: "m-131",
@@ -497,6 +554,7 @@ Ada`,
         ago: 3 * DAY,
         read: true,
         preview: "AMD-Update, IPv6-Deadline verschoben, und: Tastatur der Woche…",
+        unsub: "mailto",
       },
       {
         id: "m-132",
@@ -805,11 +863,6 @@ Tuana`,
 
 /* ---------- seed compilation ---------- */
 
-function folderPathOf(account: AccountSeed, folderName: string): string {
-  const host = `imap://${encodeURIComponent(account.email)}@mail.example`;
-  return `${host}/${folderName}`;
-}
-
 interface CompiledMessage {
   summary: MessageSummary;
   detail: Omit<MessageDetail, "id" | "folderPath" | "subject" | "author" | "recipients" | "ccList" | "date" | "tags">;
@@ -837,8 +890,15 @@ function compile(): {
       ],
     });
     const pathByFolder = new Map<string, string>();
+    /** WP 3.3: folder paths nest by depth — a depth-1 folder is a child of
+     *  the nearest preceding shallower folder, so collapse/chevron logic
+     *  sees real parent-child structure (like Thunderbird's tree). */
+    const depthPaths = new Map<number, string>();
+    depthPaths.set(-1, `imap://${encodeURIComponent(seed.email)}@mail.example`);
     for (const folderSeed of seed.folders) {
-      const path = folderPathOf(seed, folderSeed.name);
+      const parent = depthPaths.get(folderSeed.depth - 1) ?? depthPaths.get(-1)!;
+      const path = `${parent}/${folderSeed.name}`;
+      depthPaths.set(folderSeed.depth, path);
       pathByFolder.set(folderSeed.name, path);
       folders.push({
         path,
@@ -1045,12 +1105,12 @@ function at(day: number, hour?: number, minute = 0, durationMinutes = 60): { sta
   return { start: start.toISOString(), end: end.toISOString(), allDay: false };
 }
 
-const EVENT_SEEDS: Array<{ id: string; calendarId: string; title: string; location?: string; slot: ReturnType<typeof at>; recurring?: boolean }> = [
-  { id: "e-vorstand", calendarId: "cal-atelier", title: "Vorstandssitzung — Logo R2", location: "Atelier / Meet", slot: at(1, 10, 0, 90) },
-  { id: "e-druck", calendarId: "cal-atelier", title: "Druckabnahme Banner", location: "Druckwerk Neukölln", slot: at(2, 14, 0, 90) },
-  { id: "e-geburtstag", calendarId: "cal-atelier", title: "Tuana hat Geburtstag", slot: at(3), recurring: true },
+const EVENT_SEEDS: Array<{ id: string; calendarId: string; title: string; location?: string; slot: ReturnType<typeof at>; recurring?: boolean; status?: "tentative" | "confirmed" | "cancelled"; showAs?: "busy" | "free"; reminders?: number[] }> = [
+  { id: "e-vorstand", calendarId: "cal-atelier", title: "Vorstandssitzung — Logo R2", location: "Atelier / Meet", slot: at(1, 10, 0, 90), status: "confirmed", showAs: "busy", reminders: [15] },
+  { id: "e-druck", calendarId: "cal-atelier", title: "Druckabnahme Banner", location: "Druckwerk Neukölln", slot: at(2, 14, 0, 90), status: "tentative", showAs: "busy" },
+  { id: "e-geburtstag", calendarId: "cal-atelier", title: "Tuana hat Geburtstag", slot: at(3), recurring: true, showAs: "free" },
   { id: "e-essen", calendarId: "cal-atelier", title: "Familienessen", slot: at(4, 12, 30, 120) },
-  { id: "e-vernissage", calendarId: "cal-atelier", title: "Vernissage Katalog", location: "Sander-Bauhaus Foyer", slot: at(5, 18, 0, 180) },
+  { id: "e-vernissage", calendarId: "cal-atelier", title: "Vernissage Katalog", location: "Sander-Bauhaus Foyer", slot: at(5, 18, 0, 180), status: "cancelled", reminders: [30, 10] },
   { id: "e-advent", calendarId: "cal-holidays", title: "Erster Advent", slot: at(5) },
 ];
 
@@ -1113,9 +1173,98 @@ function textMatch(hay: string, needle: string): boolean {
   return hay.toLowerCase().includes(needle.toLowerCase());
 }
 
+/** True when the folder URI is a Drafts folder (group picks skip drafts). */
+function isDraftFolder(folderPath: string): boolean {
+  return folderPath.endsWith("/Drafts");
+}
+
+/** Mock stand-in for the addon's date filter: a DateRange → the inclusive
+ *  [start, end) ISO instants a fixture's `ago:`-derived date must satisfy.
+ *  null = unbounded on that side. */
+function dateRangeCutoff(range: DateRange): { start: string | null; end: string | null } {
+  if (range === "default" || range === "all") return { start: null, end: null };
+  const now = Date.now();
+  const DAY = 86_400_000;
+  if (range === "today") {
+    const start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+    const end = new Date(now);
+    end.setHours(23, 59, 59, 999);
+    return { start: start.toISOString(), end: end.toISOString() };
+  }
+  if (range === "7d" || range === "30d") {
+    return { start: new Date(now - (range === "7d" ? 7 : 30) * DAY).toISOString(), end: null };
+  }
+  if (range === "month") {
+    const start = new Date(now);
+    start.setDate(1);
+    start.setHours(0, 0, 0, 0);
+    return { start: start.toISOString(), end: null };
+  }
+  return {
+    start: range.start ? new Date(range.start).toISOString() : null,
+    end: range.end ? new Date(range.end).toISOString() : null,
+  };
+}
+
 /* ---------- the backend ---------- */
 
-export function createMockBackend(): MailBackend {
+/** The mock's probe fixture: the tools the LIVE deployment lists today
+ *  (the enabled 21, send/deletes never enabled). Deliberately the honest
+ *  live mirror — WP 7.x flows override it via `options.tools` (tests) or
+ *  localStorage "talaria.mockTools" (harnesses probe the post-flip state). */
+export const MOCK_LIVE_TOOLS = [
+  "listAccounts",
+  "listFolders",
+  "searchMessages",
+  "getMessage",
+  "getMessages",
+  "saveDraft",
+  "listCalendars",
+  "listEvents",
+  "listCategories",
+  "listTasks",
+  "listAddressBooks",
+  "searchContacts",
+  "getContact",
+  "replyToMessage",
+  "forwardMessage",
+  "getRecentMessages",
+  "updateMessage",
+  "createFolder",
+  "listFilters",
+  "applyFilters",
+  "getAccountAccess",
+];
+
+/** Tools the seam may never report as enabled, whatever the override says
+ *  (the UI mirrors the server gate; the mock must not fantasize). Overridable
+ *  ONLY for the send/delete pair (Tier 3 flips them server-side). */
+const FORBIDDEN_TOOLS = new Set(["displayMessage", "deleteFolder", "renameFolder", "moveFolder"]);
+
+export interface MockBackendOptions {
+  /** Overrides the probe fixture (tests/harnesses). Filtered against the
+   *  seam's hard-forbidden list; the default stays the live mirror. */
+  tools?: string[];
+}
+
+export function createMockBackend(options: MockBackendOptions = {}): MailBackend {
+  /** The probe fixture: an explicit override (tests) or the localStorage
+   *  override (harnesses), else the honest live mirror. */
+  const overrideTools = options.tools ?? (() => {
+    try {
+      const raw = localStorage.getItem("talaria.mockTools");
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((t): t is string => typeof t === "string") : null;
+    } catch {
+      return null;
+    }
+  })();
+  const probeTools = (
+    overrideTools ?? MOCK_LIVE_TOOLS
+  ).filter((t) => !FORBIDDEN_TOOLS.has(t));
+
   const compiled = compile();
   const threadKeys = new Map<string, string>();
   /** Draft id → the message it quotes (reply/forward drafts keep the quote on autosave). */
@@ -1125,6 +1274,62 @@ export function createMockBackend(): MailBackend {
       if (m.thread) threadKeys.set(m.id, m.thread);
     }
   }
+  /** Copy collapsing (dedupByMessageId defaults true live): dupKey → member ids. */
+  const dupKeys = new Map<string, string[]>();
+  const dupKeyByMessage = new Map<string, string>();
+  for (const seed of ACCOUNT_SEEDS) {
+    for (const m of seed.messages) {
+      if (!m.dupKey) continue;
+      const ids = dupKeys.get(m.dupKey) ?? [];
+      if (!ids.includes(m.id)) ids.push(m.id);
+      dupKeys.set(m.dupKey, ids);
+      dupKeyByMessage.set(m.id, m.dupKey);
+    }
+  }
+  /** The dedup key of a message id, or undefined when it has no copies. */
+  function findDupKey(id: string): string | undefined {
+    return dupKeyByMessage.get(id);
+  }
+
+  /** WP 3.2: the demo virtual folders (created in "Thunderbird" — i.e.
+   *  seeded) plus whatever the session created. Scoped searches re-run the
+   *  conditions instead of prefix-matching a path (the honest fallback). */
+  const savedSearches: Array<{ folder: Folder; conditions: SavedSearchCondition[] }> = [
+    {
+      folder: {
+        path: "imap://ada%40wernerstudio.de@mail.example/Rechnungen",
+        name: "Invoices",
+        kind: "savedsearch",
+        accountId: "account1",
+        total: 0,
+        unread: 0,
+        depth: 0,
+        favorite: false,
+      },
+      conditions: [{ field: "subject", op: "contains", value: "Rechnung" }],
+    },
+    {
+      folder: {
+        path: "imap://vorstand%40feldverein.org@mail.example/Vereins-Druck",
+        name: "Print jobs",
+        kind: "savedsearch",
+        accountId: "account3",
+        total: 0,
+        unread: 0,
+        depth: 0,
+        favorite: false,
+      },
+      conditions: [{ field: "subject", op: "contains", value: "Druck" }],
+    },
+  ];
+  function savedSearchByPath(path: string) {
+    return savedSearches.find((s) => s.folder.path === path) ?? null;
+  }
+
+  /** WP 3.1: the Sync-now demo arrival — one fixture mail per refresh,
+   *  capped so the demo register doesn't grow without bound. */
+  const syncArrivals = new Set<string>();
+
   let lastUnread = countUnread();
 
   function countUnread(): number {
@@ -1179,7 +1384,9 @@ export function createMockBackend(): MailBackend {
   /** Store (or rewrite) one demo draft, mirroring the addon's contract.
    *  keepQuote=true with draftId replaces the typed text and keeps the
    *  quote block the demo added when the draft was created (reply/fwd);
-   *  undefined fields keep what the demo draft already has. */
+   *  undefined fields keep what the demo draft already has. WP 5.1:
+   *  a provided attachment list REPLACES the draft's set (the composer
+   *  sends full lists); WP 5.3: isHtml false (omitted) stores text. */
   function storeDraft(fields: DraftFields, draftId: string | undefined, keepQuote: boolean, meta: { from: string; subject?: string; quoteOf?: CompiledMessage }): DraftResult {
     let row = draftId ? compiled.messages.get(draftId) : undefined;
     const identityAccount =
@@ -1193,15 +1400,18 @@ export function createMockBackend(): MailBackend {
     // Quote block: appended when a reply/forward creates the draft, and kept
     // on updates only while keepQuote asks for it (autosave path).
     const keepQuoteBlock = meta.quoteOf !== undefined || (draftId !== undefined && keepQuote);
+    const isText = fields.isHtml !== true;
     const quote =
       quoted && keepQuoteBlock && fields.body !== undefined
         ? `\n\n<blockquote><p>On ${quoted.summary.date}, ${quoted.summary.author} wrote:</p><p>${escapeHtml(quoted.detail.body)}</p></blockquote>`
         : "";
     const bodyHtml =
       fields.body !== undefined
-        ? /<[a-z][\s\S]*>/i.test(fields.body)
-          ? fields.body // already HTML (forward quotes): store verbatim
-          : `<p>${escapeHtml(fields.body).replaceAll("\n", "<br />")}</p>${quote}`
+        ? isText
+          ? fields.body // plain-text draft: stored verbatim, format "text"
+          : /<[a-z][\s\S]*>/i.test(fields.body)
+            ? fields.body // already HTML (forward quotes): store verbatim
+            : `<p>${escapeHtml(fields.body).replaceAll("\n", "<br />")}</p>${quote}`
         : (row?.detail.body ?? "");
     if (row) {
       row.summary.subject = subject;
@@ -1209,8 +1419,11 @@ export function createMockBackend(): MailBackend {
       if (fields.cc !== undefined) row.summary.ccList = cc;
       if (fields.body !== undefined) {
         row.detail.body = bodyHtml;
-        row.detail.bodyFormat = "html";
+        row.detail.bodyFormat = isText ? "text" : "html";
       }
+      // WP 5.1: a provided list replaces the draft's set (WYSIWYG); an
+      // omitted list keeps whatever the draft already holds.
+      if (fields.attachments !== undefined) row.detail.attachments = fields.attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: Math.floor((a.content.length * 3) / 4) }));
       if (quoteId) draftQuotes.set(row.summary.id, quoteId);
     } else {
       const id = `m-draft-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4)}`;
@@ -1226,10 +1439,17 @@ export function createMockBackend(): MailBackend {
         flagged: false,
         tags: [],
         preview: (fields.body ?? "").slice(0, 120),
+        hasAttachments: fields.attachments && fields.attachments.length > 0 ? true : undefined,
       };
       row = {
         summary,
-        detail: { body: bodyHtml, bodyFormat: "html", attachments: [], authentication: undefined, bodyTruncated: false },
+        detail: {
+          body: bodyHtml,
+          bodyFormat: isText ? "text" : "html",
+          attachments: (fields.attachments ?? []).map((a) => ({ name: a.name, contentType: a.contentType, size: Math.floor((a.content.length * 3) / 4) })),
+          authentication: undefined,
+          bodyTruncated: false,
+        },
       };
       compiled.messages.set(id, row);
       if (quoteId) draftQuotes.set(id, quoteId);
@@ -1252,14 +1472,42 @@ export function createMockBackend(): MailBackend {
 
     async searchMessages(query: MessageQuery): Promise<SearchResult> {
       const parsed = parseQuery(query.text ?? "");
-      let rows = [...compiled.messages.values()];
+      // Per-query copies: this pass annotates summaries (matched
+      // attachments, dup locations) — the compiled register stays pristine.
+      let rows = [...compiled.messages.values()].map((m) => ({ ...m, summary: { ...m.summary } }));
+      /** Addon-voice warnings (unknown tag, ignored short terms) ride the
+       *  same envelope field the real sidecar surfaces. */
+      const warnings: string[] = [];
 
       if (query.scopeFolder) {
-        const prefix = query.scopeFolder;
-        rows = rows.filter((m) => m.summary.folderPath.startsWith(prefix));
+        const saved = savedSearchByPath(query.scopeFolder);
+        if (saved) {
+          // A virtual folder is not a path scope — its conditions re-run
+          // over the visible corpus (subject contains …).
+          for (const condition of saved.conditions) {
+            if (condition.field === "subject" && condition.op === "contains") {
+              const needle = condition.value.toLowerCase();
+              rows = rows.filter((m) => m.summary.subject.toLowerCase().includes(needle));
+            }
+          }
+        } else {
+          const prefix = query.scopeFolder;
+          rows = rows.filter((m) => m.summary.folderPath.startsWith(prefix));
+        }
       }
       if (query.unreadOnly) rows = rows.filter((m) => !m.summary.read);
       if (query.flaggedOnly) rows = rows.filter((m) => m.summary.flagged);
+      if (query.tag) {
+        if (!KNOWN_TAGS.includes(query.tag)) {
+          warnings.push(`Unknown tag “${query.tag}” — known tags: ${KNOWN_TAGS.join(", ")}`);
+        }
+        rows = rows.filter((m) => m.summary.tags.includes(query.tag!));
+      }
+      if (query.dateRange && query.dateRange !== "default") {
+        const cutoff = dateRangeCutoff(query.dateRange);
+        if (cutoff.start !== null) rows = rows.filter((m) => m.summary.date >= cutoff.start!);
+        if (cutoff.end !== null) rows = rows.filter((m) => m.summary.date <= cutoff.end!);
+      }
       if (!query.scopeFolder) {
         // Mirror the sidecar: whole-register searches skip Trash and Junk.
         const trashish = new Set(
@@ -1267,6 +1515,25 @@ export function createMockBackend(): MailBackend {
         );
         rows = rows.filter((m) => !trashish.has(m.summary.folderPath));
       }
+      rows.sort((a, b) => b.summary.date.localeCompare(a.summary.date));
+
+      // WP 1.6: the addon collapses copies by default (dedupByMessageId
+      // defaults true) — newest copy wins, others listed in dupLocations.
+      // Membership is computed within the scoped corpus (a folder-scoped
+      // query only knows the copies it can see).
+      const seenDup = new Map<string, string[]>();
+      rows = rows.filter((m) => {
+        const key = findDupKey(m.summary.id);
+        if (!key) return true;
+        const members = seenDup.get(key);
+        if (members) {
+          members.push(m.summary.id);
+          return false;
+        }
+        seenDup.set(key, [m.summary.id]);
+        return true;
+      });
+
       rows = rows.filter((m) => {
         const s = m.summary;
         if (parsed.from && !textMatch(s.author, parsed.from)) return false;
@@ -1281,14 +1548,136 @@ export function createMockBackend(): MailBackend {
           const addresses = `${s.author} ${s.recipients} ${s.ccList}`.toLowerCase();
           if (!domains.some((d) => addresses.includes(`@${d}`))) return false;
         }
+        if (query.attachmentName || query.attachmentType) {
+          // WP 1.2: the filename substring and the MIME prefix must both
+          // hold; matching files ride the row (matchedAttachments).
+          const wantedName = query.attachmentName?.toLowerCase();
+          const wantedType = query.attachmentType === "pdf" ? "application/pdf" : query.attachmentType === "image" ? "image/" : null;
+          const hits = m.detail.attachments.filter((a) => {
+            const nameOk = !wantedName || a.name.toLowerCase().includes(wantedName);
+            const type = (a.contentType ?? "").toLowerCase();
+            const typeOk = !wantedType || type.startsWith(wantedType);
+            return nameOk && typeOk;
+          });
+          if (hits.length === 0) return false;
+          m.summary.matchedAttachments = hits;
+          return true;
+        }
+        if (query.searchBody) {
+          // Gloda stand-in: quoted phrases or bare words, ALL must match in
+          // the body; terms under 3 characters are ignored (addon rule) and
+          // reported honestly.
+          const terms = (parsed.words.length > 0 ? parsed.words : [parsed.subject ?? ""]).filter(Boolean);
+          const body = m.detail.body.toLowerCase();
+          for (const term of terms) {
+            if (term.length < 3) {
+              if (!warnings.includes(`Body search ignores terms under 3 characters (kept: “${term}”)`)) {
+                warnings.push(`Body search ignores terms under 3 characters (kept: “${term}”)`);
+              }
+              continue;
+            }
+            if (!body.includes(term)) return false;
+          }
+          if (terms.every((t) => t.length < 3)) return true; // nothing left to require
+          return true;
+        }
         for (const word of parsed.words) {
           const hay = `${s.subject} ${s.author} ${s.recipients} ${s.ccList} ${s.preview}`.toLowerCase();
           if (!hay.includes(word)) return false;
         }
         return true;
       });
-      rows.sort((a, b) => b.summary.date.localeCompare(a.summary.date));
 
+      // WP 1.6: dupLocations on the surviving copies (in-scope siblings).
+      for (const row of rows) {
+        const key = findDupKey(row.summary.id);
+        if (!key) continue;
+        const others = (seenDup.get(key) ?? [])
+          .filter((id) => id !== row.summary.id)
+          .map((id) => compiled.messages.get(id)?.summary.folderPath)
+          .filter((p): p is string => Boolean(p));
+        if (others.length > 0) row.summary.dupLocations = others;
+      }
+
+      const offset = query.offset ?? 0;
+      const limit = query.maxResults ?? 50;
+
+      if (query.groupBy === "sender" || query.groupBy === "thread") {
+        const groups = new Map<string, typeof rows>();
+        for (const row of rows) {
+          const key = query.groupBy === "sender" ? row.summary.author : (threadOfMessage(row.summary.id) ?? row.summary.id);
+          const bucket = groups.get(key) ?? [];
+          if (bucket.length === 0) groups.set(key, bucket);
+          bucket.push(row);
+        }
+        const mapped: Array<{ row: (typeof rows)[number]; members: typeof rows }> = [];
+        for (const [key, members] of groups) {
+          void key;
+          const newest = [...members]
+            .sort((a, b) => b.summary.date.localeCompare(a.summary.date))
+            .find((m) => !isDraftFolder(m.summary.folderPath));
+          if (!newest) continue;
+          mapped.push({ row: newest, members });
+        }
+        mapped.sort((a, b) => b.row.summary.date.localeCompare(a.row.summary.date));
+        const page = mapped.slice(offset, offset + limit);
+        const groupRows: GroupRow[] = page.map(({ row, members }) => ({
+          kind: query.groupBy!,
+          label: query.groupBy === "sender" ? row.summary.author : row.summary.subject,
+          detail:
+            query.groupBy === "sender"
+              ? row.summary.subject
+              : row.summary.author,
+          count: members.length,
+          unread: members.filter((m) => !m.summary.read).length,
+          latestId: row.summary.id,
+          latestFolderPath: row.summary.folderPath,
+          latestDate: row.summary.date,
+          firstDate: [...members].sort((a, b) => a.summary.date.localeCompare(b.summary.date))[0]!.summary.date,
+        }));
+        const warning = warnings[0];
+        return {
+          messages: [],
+          groups: groupRows,
+          totalMatches: mapped.length,
+          offset,
+          limit,
+          hasMore: offset + limit < mapped.length,
+          ...(warning ? { warning } : {}),
+        };
+      }
+
+      const page = rows.slice(offset, offset + limit);
+      const warning = warnings[0];
+      return {
+        messages: page.map((m) => m.summary),
+        totalMatches: rows.length,
+        offset,
+        limit,
+        hasMore: offset + limit < rows.length,
+        ...(warning ? { warning } : {}),
+      };
+    },
+
+    /** WP 1.8: countOnly totals from the same filter chain, no rows. */
+    async countMessages(query: MessageQuery): Promise<{ count: number; incomplete: boolean }> {
+      const full = await this.searchMessages({ ...query, maxResults: 1, offset: 0 });
+      return { count: full.totalMatches, incomplete: false };
+    },
+
+    /** WP 1.9: the recents digest from the fixture dates (same envelope as
+     *  searchMessages; the demo register skips Trash/Junk like the tool). */
+    async getRecentMessages(query: { daysBack?: number; unreadOnly?: boolean; maxResults?: number; offset?: number }): Promise<SearchResult> {
+      const days = query.daysBack ?? 7;
+      const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+      const trashish = new Set(
+        compiled.folders.filter((f) => f.kind === "trash" || f.kind === "junk").map((f) => f.path),
+      );
+      let rows = [...compiled.messages.values()].filter(
+        (m) => m.summary.date >= cutoff && !trashish.has(m.summary.folderPath),
+      );
+      if (query.unreadOnly) rows = rows.filter((m) => !m.summary.read);
+      rows.sort((a, b) => b.summary.date.localeCompare(a.summary.date));
       const offset = query.offset ?? 0;
       const limit = query.maxResults ?? 50;
       const page = rows.slice(offset, offset + limit);
@@ -1385,6 +1774,26 @@ export function createMockBackend(): MailBackend {
       const detail = await this.getMessage(id, folderPath);
       const known = detail.attachments.find((a) => a.name === attachment.name);
       if (!known) throw new Error("Attachment not found in the demo register.");
+      // Calendar invites carry honest VEVENT bytes so the .ics card (WP 2.7)
+      // exercises the real parser against the demo register.
+      if ((known.contentType ?? "").toLowerCase() === "text/calendar") {
+        const ics = [
+          "BEGIN:VCALENDAR",
+          "VERSION:2.0",
+          "PRODID:-//Talaria Demo//EN",
+          "BEGIN:VEVENT",
+          `UID:${detail.id}-demo@talaria`,
+          `SUMMARY:${detail.subject}`,
+          "DTSTART:20261201T090000Z",
+          "DTEND:20261201T103000Z",
+          "LOCATION:Atelier / Meet",
+          "RRULE:FREQ=WEEKLY;COUNT=4",
+          "END:VEVENT",
+          "END:VCALENDAR",
+          "",
+        ].join("\r\n");
+        return { bytes: new TextEncoder().encode(ics) };
+      }
       // Deterministic demo bytes (never a real document): a header line, the
       // attachment name and padding — enough to prove the download path.
       const text = [
@@ -1395,12 +1804,77 @@ export function createMockBackend(): MailBackend {
       return { bytes: new TextEncoder().encode(text) };
     },
 
+    /** WP 2.2: fabricated raw headers — the demo newsletter seeds carry
+     *  List-Unsubscribe in all three shapes; parsed by the SAME exported
+     *  parser the real backend uses (honest parity). */
+    async getMessageHeaders(id, folderPath): Promise<MessageHeaders> {
+      const row = compiled.messages.get(id);
+      if (!row || row.summary.folderPath !== folderPath) {
+        throw new Error("Message not found in the demo register.");
+      }
+      void folderPath;
+      const seed = ACCOUNT_SEEDS.flatMap((a) => a.messages).find((m) => m.id === id);
+      const lines = [
+        "Message-ID: <" + id + "@demo.talaria>",
+        `From: ${row.summary.author}`,
+        `To: ${row.summary.recipients}`,
+        `Subject: ${row.summary.subject}`,
+        `Date: ${row.summary.date}`,
+        "MIME-Version: 1.0",
+      ];
+      if (seed?.unsub === "oneclick") {
+        lines.push(
+          "List-Unsubscribe: <mailto:leave-news@demo.talaria>, <https://demo.talaria/unsubscribe>",
+          "List-Unsubscribe-Post: List-Unsubscribe=One-Click",
+        );
+      } else if (seed?.unsub === "https") {
+        lines.push("List-Unsubscribe: <https://demo.talaria/unsubscribe>");
+      } else if (seed?.unsub === "mailto") {
+        lines.push("List-Unsubscribe: <mailto:leave-news@demo.talaria>");
+      }
+      const headers = lines.join("\r\n");
+      return { headers, unsubscribe: parseUnsubscribeInfo(headers) };
+    },
+
+    /** WP 2.1: the demo inline image — a tiny deterministic PNG for the
+     *  seeded cid: reference (multipart/related stand-in). */
+    async getMessageInlineImages(id): Promise<Record<string, Uint8Array>> {
+      const row = compiled.messages.get(id);
+      const seed = ACCOUNT_SEEDS.flatMap((a) => a.messages).find((m) => m.id === id);
+      if (!row || !seed?.inlineCid) return {};
+      return {
+        "banner@counterfeit.coffee": base64ToBytes(PNG_1PX),
+      };
+    },
+
     /* ---- W1 organize (Round 3): demo writes, strictly in memory ---- */
 
     async updateMessages(items: MessageRef[], patch: MessagePatch): Promise<UpdateResult> {
       await delay(180); // let the optimistic UI be visible
+      const tagChange = (patch.addTags?.length ?? 0) > 0 || (patch.removeTags?.length ?? 0) > 0;
+      if (patch.moveTo !== undefined && patch.trash !== undefined) {
+        throw new Error("trash and moveTo are mutually exclusive — pick one destination.");
+      }
+      if ((patch.moveTo !== undefined || patch.trash !== undefined) && tagChange) {
+        throw new Error("Tags and a move must not be combined in one call — apply them separately.");
+      }
+      // WP 7.2: trash rides the same move machinery, destination = the
+      // account's Trash folder (like the addon's updateMessage trash flag).
+      let trashTargets: Map<string, Folder> | null = null;
+      let accountRoots: Map<string, string> | null = null;
+      if (patch.trash) {
+        trashTargets = new Map();
+        accountRoots = new Map();
+        for (const folder of compiled.folders) {
+          if (folder.kind === "trash") trashTargets.set(folder.accountId, folder);
+          if (folder.depth === 0) {
+            accountRoots.set(folder.accountId, folder.path.slice(0, folder.path.lastIndexOf("/")));
+          }
+        }
+      }
       let updated = 0;
       const notFound: string[] = [];
+      let warning: string | undefined;
       for (const item of items) {
         const row = compiled.messages.get(item.id);
         if (!row || row.summary.folderPath !== item.folderPath) {
@@ -1410,11 +1884,112 @@ export function createMockBackend(): MailBackend {
         if (patch.read !== undefined) row.summary.read = patch.read;
         if (patch.flagged !== undefined) row.summary.flagged = patch.flagged;
         if (patch.moveTo !== undefined) row.summary.folderPath = patch.moveTo;
+        if (patch.trash === true) {
+          let trash: Folder | undefined;
+          for (const [accountId, root] of accountRoots!) {
+            if (item.folderPath.startsWith(`${root}/`)) {
+              trash = trashTargets!.get(accountId);
+              break;
+            }
+          }
+          if (!trash) {
+            warning = "This account has no Trash folder — the entry stays where it is.";
+            continue;
+          }
+          row.summary.folderPath = trash.path;
+        }
+        if (tagChange) {
+          const tags = new Set(row.summary.tags);
+          for (const tag of patch.addTags ?? []) {
+            // WP 4.1: unknown names are answered with the known list — the
+            // addon's warning contract, honest in the demo register too.
+            if (!KNOWN_TAGS.includes(tag)) {
+              warning = `Unknown tag “${tag}” — known tags: ${KNOWN_TAGS.join(", ")}`;
+              continue;
+            }
+            tags.add(tag);
+          }
+          for (const tag of patch.removeTags ?? []) {
+            if (!KNOWN_TAGS.includes(tag)) {
+              warning = `Unknown tag “${tag}” — known tags: ${KNOWN_TAGS.join(", ")}`;
+              continue;
+            }
+            tags.delete(tag);
+          }
+          row.summary.tags = [...tags];
+        }
         updated += 1;
       }
       recomputeTallies();
       lastUnread = countUnread();
-      return { updated, notFound };
+      return { updated, notFound, ...(warning ? { warning } : {}) };
+    },
+
+    /** WP 4.2: the demo filter run — moves the seeded "file me" fixture
+     *  into Newsletter and reports the rule Thunderbird would skip. */
+    async runFilters(folderPath): Promise<{ ran: boolean; skipped?: string[]; warning?: string }> {
+      await delay(220);
+      const target = [...compiled.messages.values()].find(
+        (m) => m.summary.folderPath === folderPath && m.summary.subject.includes("filter demo"),
+      );
+      const newsletter = compiled.folders.find((f) => f.kind === "folder" && f.name === "Newsletter");
+      if (!target || !newsletter) {
+        return { ran: true, warning: "No manually-run filters matched anything in this folder." };
+      }
+      target.summary.folderPath = newsletter.path;
+      recomputeTallies();
+      lastUnread = countUnread();
+      return { ran: true, skipped: ["Weekly digest (not Manually Run)"] };
+    },
+
+    /** WP 7.3: empty a Discarded folder — the fixtures leave the register.
+     *  Only Trash/Junk folders qualify (the real backend maps the kind to
+     *  emptyTrash/emptyJunk). */
+    async emptyFolder(folderPath): Promise<{ ok: boolean }> {
+      await delay(300);
+      const folder = compiled.folders.find((f) => f.path === folderPath);
+      if (!folder) throw new Error("Unknown folder in the demo register.");
+      if (folder.kind !== "trash" && folder.kind !== "junk") {
+        throw new Error("Only Trash or Junk can be emptied.");
+      }
+      for (const [id, row] of compiled.messages) {
+        if (row.summary.folderPath === folderPath) compiled.messages.delete(id);
+      }
+      recomputeTallies();
+      lastUnread = countUnread();
+      return { ok: true };
+    },
+
+    /** WP 4.3: four fixture rules — enabled/manual variety, read-only. */
+    async listFilters(): Promise<Array<{ name: string; enabled: boolean; manual?: boolean; conditions?: string[]; actions?: string[] }>> {
+      return [
+        {
+          name: "Newsletters → Newsletter",
+          enabled: true,
+          manual: true,
+          conditions: ["subject contains briefing", "from contains newsletter"],
+          actions: ["move to Newsletter"],
+        },
+        {
+          name: "Receipts → Archive",
+          enabled: true,
+          manual: false,
+          conditions: ["subject contains Rechnung"],
+          actions: ["move to Archive"],
+        },
+        {
+          name: "Flag invoices from the client",
+          enabled: true,
+          conditions: ["from contains sander-bauhaus"],
+          actions: ["add tag Important"],
+        },
+        {
+          name: "Weekly digest cleanup",
+          enabled: false,
+          conditions: ["subject contains digest"],
+          actions: ["mark read"],
+        },
+      ];
     },
 
     async createFolder(parentPath, name): Promise<CreateFolderResult> {
@@ -1433,6 +2008,74 @@ export function createMockBackend(): MailBackend {
         favorite: false,
       });
       return { name, path: `${parentPath}/${name}` };
+    },
+
+    /** WP 3.1: pull new mail for one folder — resolves after ~300 ms and
+     *  a demo message "arrives" (end-to-end assertable in the harness). */
+    async refreshFolder(folderPath): Promise<void> {
+      await delay(300);
+      const folder = compiled.folders.find((f) => f.path === folderPath);
+      if (!folder) throw new Error("Unknown folder in the demo register.");
+      const arrivals = [...syncArrivals].length;
+      if (arrivals >= 3) return; // the demo well runs dry, honestly
+      const id = `m-sync-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4)}`;
+      const now = new Date().toISOString();
+      compiled.messages.set(id, {
+        summary: {
+          id,
+          folderPath,
+          subject: `Sync-now arrival #${arrivals + 1}`,
+          author: "Demo Mailer Daemon <sync@demo.talaria>",
+          recipients: compiled.accounts.find((a) => a.id === folder.accountId)?.email ?? "",
+          ccList: "",
+          date: now,
+          read: false,
+          flagged: false,
+          tags: [],
+          preview: "Pulled from the demo mail server by Sync now.",
+        },
+        detail: {
+          body: "This demo message arrived because you asked the folder to check for new mail.",
+          bodyFormat: "markdown",
+          attachments: [],
+          authentication: undefined,
+          bodyTruncated: false,
+        },
+      });
+      syncArrivals.add(id);
+      recomputeTallies();
+      lastUnread = countUnread();
+    },
+
+    /** WP 3.2: the seeded + session-created virtual folders. */
+    async listSavedSearches(): Promise<Folder[]> {
+      return savedSearches.map((s) => ({ ...s.folder, total: 0, unread: 0 }));
+    },
+
+    /** WP 3.2: in-memory creation, validating the required args. */
+    async createSavedSearch(name, scopePaths, conditions): Promise<CreateFolderResult> {
+      await delay(180);
+      const trimmed = name.trim();
+      if (!trimmed) throw new Error("A saved search needs a name.");
+      if (!scopePaths.length) throw new Error("A saved search needs at least one folder scope.");
+      if (!conditions.length) throw new Error("A saved search needs at least one condition.");
+      const parent = compiled.folders.find((f) => f.path === scopePaths[0]);
+      const path = `${scopePaths[0]}/«${trimmed}»`;
+      if (savedSearchByPath(path)) throw new Error("A saved search with that name already exists.");
+      savedSearches.push({
+        folder: {
+          path,
+          name: trimmed,
+          kind: "savedsearch",
+          accountId: parent?.accountId ?? compiled.accounts[0]?.id ?? "account1",
+          total: 0,
+          unread: 0,
+          depth: 0,
+          favorite: false,
+        },
+        conditions: conditions.map((c) => ({ ...c })),
+      });
+      return { name: trimmed, path };
     },
 
     /* ---- W2 drafts composer (Round 3, Stage 3): demo drafts, in memory ----
@@ -1469,7 +2112,68 @@ export function createMockBackend(): MailBackend {
     },
 
     async hasComposeTools(): Promise<boolean> {
-      return true;
+      return ["saveDraft", "replyToMessage", "forwardMessage"].every((name) => probeTools.includes(name));
+    },
+
+    /**
+     * WP 7.1: the demo send — the draft moves into the account's Sent
+     *  folder (that becomes the durable copy). A seeded provider-error
+     *  fixture (subject contains "provider error") drives the honest
+     *  failure state. Only meaningful post-flip: the DEFAULT probe fixture
+     *  never lists sendMail, so the UI hides the affordance entirely. */
+    async sendMail(fields: SendFields): Promise<{ success: boolean; warning?: string; error?: string }> {
+      await delay(400);
+      if (/provider error/i.test(fields.subject)) {
+        return { success: false, error: "SMTP rejected — 550 mailbox unavailable (demo provider error)." };
+      }
+      const from = fields.from || compiled.accounts[0]!.identities[0]!.email;
+      const identityAccount =
+        compiled.accounts.find((a) => a.identities.some((i) => i.email === from)) ?? compiled.accounts[0]!;
+      let sent = compiled.folders.find((f) => f.accountId === identityAccount.id && f.kind === "sent");
+      if (!sent) {
+        const root = compiled.folders.find((f) => f.accountId === identityAccount.id);
+        const path = `${root ? root.path.slice(0, root.path.lastIndexOf("/")) : "imap://demo@mail.example"}/Sent`;
+        sent = { path, name: "Sent", kind: "sent", accountId: identityAccount.id, total: 0, unread: 0, depth: 0, favorite: false };
+        compiled.folders.push(sent);
+      }
+      const id = `m-sent-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4)}`;
+      const summary: MessageSummary = {
+        id,
+        folderPath: sent.path,
+        subject: fields.subject || "(no subject)",
+        author: from,
+        recipients: (fields.to ?? []).filter((r) => r.email).map((r) => (r.name && r.name !== r.email ? `${r.name} <${r.email}>` : r.email)).join(", "),
+        ccList: "",
+        date: new Date().toISOString(),
+        read: true,
+        flagged: false,
+        tags: [],
+        preview: fields.body.slice(0, 120),
+      };
+      compiled.messages.set(id, {
+        summary,
+        detail: {
+          body: fields.body,
+          bodyFormat: "html",
+          attachments: [],
+          authentication: undefined,
+          bodyTruncated: false,
+        },
+      });
+      recomputeTallies();
+      lastUnread = countUnread();
+      return { success: true };
+    },
+
+    /** WP 6.1: the capability report from the probe fixture + the demo
+     *  accounts. The fixture mirrors the live deployment — send/deletes
+     *  are never listed as enabled (unless a Tier 3 override says so). */
+    async getCapabilityReport(): Promise<{ tools: string[]; mode: string; accounts: Array<{ id: string; name: string; type: string }> }> {
+      return {
+        tools: [...probeTools],
+        mode: probeTools.includes("sendMail") ? "read-write" : "drafts",
+        accounts: compiled.accounts.map((a) => ({ id: a.id, name: a.label || a.email, type: a.type })),
+      };
     },
 
     async listAddressBooks() {
@@ -1550,6 +2254,9 @@ export function createMockBackend(): MailBackend {
         allDay: e.slot.allDay,
         location: e.location ?? "",
         isRecurring: e.recurring ?? false,
+        ...(e.status ? { status: e.status } : {}),
+        ...(e.showAs ? { showAs: e.showAs } : {}),
+        ...(e.reminders ? { reminders: e.reminders } : {}),
       }));
     },
 

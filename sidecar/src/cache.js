@@ -56,14 +56,16 @@ const NEVER_CACHE = new Set([
   'forwardMessage',
 ]);
 
-/** The write tier (Round 3): W1 organize + W2 drafts — the only write tools
- *  the sidecar will proxy. Server-side, commonpost still gates everything
- *  else off via disabledTools (sendMail stays disabled, as do deletions);
- *  this list exists so a successful write can flush the read caches it
- *  invalidates (a move/mark-read/draft-save changes search results and
- *  folder tallies; filter runs change search results). replyToMessage and
- *  forwardMessage are listed for completeness but can never succeed
- *  through the proxy (blocked upstream-hang guard in index.js). */
+/** The write tier (Round 3 + Tier 1 send/delete group): W1 organize + W2
+ *  drafts + WP 7.1 sendMail (probe-hidden until the Tier 3 gate flip) +
+ *  WP 7.3 empties (probe-hidden likewise) — the write tools the sidecar
+ *  proxies, so a successful write can flush the read caches it
+ *  invalidates (a move/mark-read/draft-save/send/empty changes search
+ *  results and folder tallies). replyToMessage and forwardMessage are
+ *  listed for completeness but can never succeed through the proxy
+ *  (blocked upstream-hang guard in index.js). sendMail/emptyTrash/
+ *  emptyJunk stay inert until the server-side disabledTools flip lists
+ *  them — the SPA probe-gates every affordance. */
 export const WRITE_TOOLS = new Set([
   'updateMessage',
   'createFolder',
@@ -71,6 +73,9 @@ export const WRITE_TOOLS = new Set([
   'saveDraft',
   'replyToMessage',
   'forwardMessage',
+  'sendMail',
+  'emptyTrash',
+  'emptyJunk',
 ]);
 
 /** @type {Map<string, {at: number, value: any}>} cache key -> entry */

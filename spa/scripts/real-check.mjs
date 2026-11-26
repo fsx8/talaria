@@ -67,6 +67,32 @@ try {
   result.folioUnread = null;
 }
 
+// WP 1.9: one read-only getRecentMessages probe — the recents digest the
+// SPA calls after a lastVisit exists (shape + row sanity, never content).
+try {
+  const probe = await page.evaluate(async () => {
+    const response = await fetch("/api/tools/call", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "getRecentMessages",
+        arguments: { daysBack: 3, maxResults: 5, fields: ["date", "subject", "read"] },
+      }),
+    });
+    const payload = await response.json();
+    const rows = Array.isArray(payload?.data?.messages) ? payload.data.messages : [];
+    return {
+      ok: payload.ok === true,
+      rows: rows.length,
+      rowShape: rows[0] ? Object.keys(rows[0]).sort() : [],
+      newestFirst: rows.every((r, i) => i === 0 || String(rows[i - 1].date) >= String(r.date)),
+    };
+  });
+  result.recentDigestProbe = probe;
+} catch (err) {
+  result.errors.push("digest probe failed: " + String(err).slice(0, 80));
+}
+
 await page.screenshot({ path: "../docs/local/screenshots/real-desktop.png" });
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

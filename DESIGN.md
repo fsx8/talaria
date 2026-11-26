@@ -15,13 +15,30 @@ together.
   agate columns). Messages are *entries*; the reader is a *record sheet*.
 - **Write actions are marginalia.** Organize results confirm as small
   toasts (marginalia slips) — never dialogs unless irreversible-ish
-  (discard draft, close unsaved composer).
+  (discard draft, close unsaved composer). A batch of *reversible*
+  moves (WP 4.2's filter run, WP 4.5's mark-all) is also marginalia:
+  one explicit click on a control that names scope and count.
 - **Honesty over polish.** Loading, empty, error and truncation states say
   what is true ("Draft saved" = the addon accepted it, not IMAP-durable;
   the composer says so). A state that can't be verified is labeled as not
   verified.
-- **No send, no delete.** The UI has no affordances for them; the addon
-  blocks them server-side. This is a product invariant, not a limitation.
+- **Send & delete are probe-gated affordances (Tier 1, owner decision
+  2026-11-24).** The old "no send, no delete" invariant is rewritten:
+  the seam carries the methods, but every affordance renders only where
+  the `tools/list` probe lists the tool — pre-flip that means no Send
+  button and delete riding the always-enabled `updateMessage { trash }`.
+  Send is marginalia-honest ("Sending… / Sent · HH:MM / failed —
+  reason"), deletes are Trash-semantics with an Undo slip, and
+  permanence (empty Trash/Junk) stays behind the app's one dialog.
+  Assertions live in `backend-seam.spec.ts` + the harnesses.
+- **Composer sanitizer policy (WP 5.2).** Draft bodies may carry
+  `data:image/*` sources — inline images are message content and do not
+  phone home. Remote `http(s)` image sources stay forbidden in the
+  composer, and the draft-reopen sanitizer keeps `data:image/*` instead
+  of stripping all images. Anchors keep the reader's
+  `/^(?:https?|mailto):/i` discipline — no `javascript:`, no `data:`
+  hrefs. WP 5.3: a plain-text draft stores escaped text verbatim; the
+  format locks at first save.
 
 ## Surfaces
 

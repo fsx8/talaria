@@ -3,30 +3,34 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import DOMPurify from "dompurify";
+import Image from "@tiptap/extension-image";
 import { computed, nextTick, ref, watch } from "vue";
 import { EditorContent, useEditor } from "@tiptap/vue-3";
 import StarterKit from "@tiptap/starter-kit";
 import { Placeholder } from "@tiptap/extensions";
 import IconGlyph from "./IconGlyph.vue";
 import RecipientField from "./RecipientField.vue";
-import { clockTime } from "../composables/format";
+import { byteSize, clockTime } from "../composables/format";
 import { useAccountsStore } from "../stores/accounts";
-import { useComposeStore } from "../stores/compose";
+import { sanitizeComposerBody, useComposeStore } from "../stores/compose";
+import { useToastStore } from "../stores/toast";
 
 /**
  * The drafts composer (Round 3, Stage 3): a record sheet placed on top of
  * the register — same paper, same rules. Every path here ends in a DRAFT:
- * the footer says so, always, and there is no send affordance anywhere.
+ * the footer says so, always, and (until the WP 7.1 probe opens it) there
+ * is no send affordance. WP 5.1 adds the attachment row, WP 5.2 the
+ * Link/Image controls and the data:-image sanitizer policy, WP 5.3 the
+ * plain-text mode whose format locks at first save.
  *
  * Editor: Tiptap 3 (Vue binding). Its schema is the paste sanitizer —
  * scripts and styles cannot survive parsing — and stored draft bodies are
- * additionally round-tripped through DOMPurify when a draft is reopened
- * (images stripped: a draft must not phone home while it is being edited).
+ * additionally round-tripped through DOMPurify when a draft is reopened.
  */
 
 const compose = useComposeStore();
 const accounts = useAccountsStore();
+const toast = useToastStore();
 
 /** Every identity of every visible account, flattened for the From select. */
 const identities = computed(() =>
@@ -79,15 +83,11 @@ function revealBcc() {
 
 /* ---- the editor ---- */
 
-/** Stored bodies are sanitized before they enter the editor (strip scripts,
- *  styles and images — the draft being edited must not fetch anything). */
+/** Stored bodies are sanitized before they enter the editor — WP 5.2's
+ *  policy lives in the store (data:image/* survives, remote sources and
+ *  script-y markup never). */
 function sanitizeBody(html: string): string {
-  if (!html) return "";
-  return DOMPurify.sanitize(html, {
-    FORBID_TAGS: ["img", "style", "form", "input", "link", "meta"],
-    FORBID_ATTR: ["style", "srcset"],
-    ALLOWED_URI_REGEXP: /^(?:https?|mailto):/i,
-  });
+  return sanitizeComposerBody(html);
 }
 
 const sanitizedOriginal = computed(() => sanitizeBody(compose.targetBodyHtml));
@@ -102,7 +102,10 @@ const editor = useEditor({
       codeBlock: false,
       code: false,
       horizontalRule: false,
+      // WP 5.2: the Link control drives StarterKit's built-in link mark
+      // (adding the separate extension would register it twice).
     }),
+    Image.configure({ inline: true, allowBase64: true }),
     Placeholder.configure({ placeholder: "Write your message…" }),
   ],
   editorProps: {
@@ -126,11 +129,18 @@ watch(
   () => compose.body,
   (value) => {
     if (!editor.value) return;
+    if (compose.plainText) return; // the textarea owns the body in plain mode
     if (value === lastEmitted.value) return;
     lastEmitted.value = value;
     editor.value.commands.setContent(sanitizeBody(value), { emitUpdate: false });
   },
 );
+
+/** Plain-text mode swaps the editor for a textarea — the body is the raw
+ *  escaped text, stored verbatim. */
+function onPlainTextInput(event: Event) {
+  compose.setBody((event.target as HTMLTextAreaElement).value);
+}
 
 /* Reactive toolbar state: the editor instance is shallow, so transactions
  * bump a tick to re-evaluate the active/can queries. */
@@ -138,7 +148,7 @@ const tick = ref(0);
 
 const editorReady = computed(() => {
   void tick.value;
-  return editor.value !== undefined;
+  return editor.value !== undefined && !compose.plainText;
 });
 
 function isActive(kind: string): boolean {
@@ -158,6 +168,94 @@ function run(command: (chain: ReturnType<NonNullable<typeof editor.value>["chain
   tick.value += 1;
 }
 
+/* ---- WP 5.2: the Link control ---- */
+
+const linkInputVisible = ref(false);
+const linkDraft = ref("");
+const linkField = ref<HTMLInputElement | null>(null);
+
+function openLinkInput() {
+  linkInputVisible.value = true;
+  linkDraft.value = "";
+  requestAnimationFrame(() => linkField.value?.focus());
+}
+
+function cancelLink() {
+  linkInputVisible.value = false;
+  linkDraft.value = "";
+}
+
+function applyLink() {
+  const href = linkDraft.value.trim();
+  cancelLink();
+  if (!/^https?:\/\//i.test(href)) return;
+  const instance = editor.value;
+  if (!instance) return;
+  const { empty } = instance.state.selection;
+  if (empty) {
+    // No selection: insert the URL itself as the link text.
+    const safe = href.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+    run((chain) => chain.insertContent(`<a href="${safe}">${safe}</a>`).run());
+  } else {
+    run((chain) => chain.extendMarkRange("link").setLink({ href }).run());
+  }
+}
+
+function removeLink() {
+  cancelLink();
+  run((chain) => chain.extendMarkRange("link").unsetLink().run());
+}
+
+/* ---- WP 5.2: the Image control (data URIs only — they cannot phone home) ---- */
+
+const imageInput = ref<HTMLInputElement | null>(null);
+/** ≤1 MB per image, ≤4 MB total — deliberately the addon's inline caps. */
+const IMAGE_MAX_BYTES = 1024 * 1024;
+const IMAGE_TOTAL_MAX = 4 * 1024 * 1024;
+
+function pickImage() {
+  imageInput.value?.click();
+}
+
+async function onImagePicked(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = ""; // re-picking the same file must fire change again
+  if (!file) return;
+  if (file.size > IMAGE_MAX_BYTES) {
+    toast.err("Inline images stay under 1 MB — attach bigger ones instead.");
+    return;
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.byteLength + compose.attachmentsTotal() > IMAGE_TOTAL_MAX) {
+    toast.err("Inline images together stay under 4 MB.");
+    return;
+  }
+  const mime = file.type.startsWith("image/") ? file.type : "image/png";
+  let binaryString = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binaryString += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  const dataUri = `data:${mime};base64,${btoa(binaryString)}`;
+  run((chain) => chain.setImage({ src: dataUri, alt: file.name }).run());
+}
+
+/* ---- WP 5.1: the attachment row ---- */
+
+const attachInput = ref<HTMLInputElement | null>(null);
+
+function pickAttachments() {
+  attachInput.value?.click();
+}
+
+async function onAttachmentsPicked(event: Event) {
+  const input = event.target as HTMLInputElement;
+  if (!input.files?.length) return;
+  await compose.addAttachments(input.files);
+  input.value = "";
+}
+
 /* ---- saved indicator ---- */
 
 const savedLabel = computed(() => {
@@ -174,6 +272,29 @@ const savedDot = computed(() =>
 
 function saveDraft() {
   void compose.save({ manual: true });
+}
+
+/** WP 7.1: the send indicator — replaces the plain "sending happens in
+ *  Thunderbird" agate line wherever the probe passed. */
+const sendLabel = computed(() => {
+  if (compose.sendState === "sending") return "Sending…";
+  if (compose.sendState === "failed") return "Send failed";
+  if (compose.sendState === "sent" && compose.sentAt) {
+    return `Sent · ${clockTime(new Date(compose.sentAt).toISOString())}`;
+  }
+  return "";
+});
+
+const sendDot = computed(() =>
+  compose.sendState === "sending"
+    ? "status-warning"
+    : compose.sendState === "failed"
+      ? "status-error"
+      : "status-success",
+);
+
+function sendNow() {
+  void compose.send();
 }
 
 function onFromChange(event: Event) {
@@ -310,101 +431,187 @@ function onSubjectInput(event: Event) {
           </div>
         </div>
 
-        <!-- format bar: the four things email needs -->
+        <!-- format bar: the things email needs (+ WP 5.2 link/image, WP 5.3
+             plain-text mode; the format locks at first save) -->
         <div class="flex flex-none items-center gap-0.5 border-b border-base-300 px-4 py-1">
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs h-7 w-7 p-0 font-semibold"
-            :class="isActive('bold') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
-            :disabled="!editorReady"
-            title="Bold (Ctrl+B)"
-            aria-label="Bold"
-            @click="run((chain) => chain.toggleBold().run())"
+          <template v-if="!compose.plainText">
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0 font-semibold"
+              :class="isActive('bold') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
+              :disabled="!editorReady"
+              title="Bold (Ctrl+B)"
+              aria-label="Bold"
+              @click="run((chain) => chain.toggleBold().run())"
+            >
+              B
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0 font-semibold italic"
+              :class="isActive('italic') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
+              :disabled="!editorReady"
+              title="Italic (Ctrl+I)"
+              aria-label="Italic"
+              @click="run((chain) => chain.toggleItalic().run())"
+            >
+              I
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0"
+              :class="isActive('bulletList') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
+              :disabled="!editorReady"
+              title="Bullet list"
+              aria-label="Bullet list"
+              @click="run((chain) => chain.toggleBulletList().run())"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="M9 6.5h11M9 12h11M9 17.5h11" />
+                <circle cx="5" cy="6.5" r="1.1" fill="currentColor" stroke="none" />
+                <circle cx="5" cy="12" r="1.1" fill="currentColor" stroke="none" />
+                <circle cx="5" cy="17.5" r="1.1" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0"
+              :class="isActive('orderedList') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
+              :disabled="!editorReady"
+              title="Numbered list"
+              aria-label="Numbered list"
+              @click="run((chain) => chain.toggleOrderedList().run())"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                <path d="M10 6.5h10M10 12h10M10 17.5h10" />
+                <path d="M4 6h1.4v3M4 10.5h2M4 13.5h1.5a1 1 0 0 1 0 2H5a1 1 0 0 0 0 2h1.5" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0"
+              :class="isActive('blockquote') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
+              :disabled="!editorReady"
+              title="Quote"
+              aria-label="Quote"
+              @click="run((chain) => chain.toggleBlockquote().run())"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 6.5c-2.5 1-4 3-4 6V18h5v-5H6c0-2 .8-3.4 2-4.2z" />
+                <path d="M19 6.5c-2.5 1-4 3-4 6V18h5v-5h-3c0-2 .8-3.4 2-4.2z" />
+              </svg>
+            </button>
+            <!-- WP 5.2: link (selection → inline https?-only input) -->
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0"
+              :class="isActive('link') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
+              :disabled="!editorReady"
+              title="Link (https-only)"
+              aria-label="Insert link"
+              @click="linkInputVisible ? cancelLink() : openLinkInput()"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 14a4.5 4.5 0 0 0 6.4 0l2.5-2.5a4.5 4.5 0 1 0-6.4-6.4L11 6.6" />
+                <path d="M14 10a4.5 4.5 0 0 0-6.4 0L5.1 12.5a4.5 4.5 0 1 0 6.4 6.4l1.5-1.4" />
+              </svg>
+            </button>
+            <!-- WP 5.2: inline image (data URI, ≤1 MB) -->
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0"
+              :disabled="!editorReady"
+              title="Insert image (data URI — never a remote fetch)"
+              aria-label="Insert image"
+              @click="pickImage"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3.5" y="5" width="17" height="14" rx="1.5" />
+                <circle cx="9" cy="10" r="1.8" />
+                <path d="m6 18.5 4.8-4.8a1.2 1.2 0 0 1 1.7 0l2.3 2.3" />
+                <path d="m13.5 14.5 2-2a1.2 1.2 0 0 1 1.7 0l3.3 3.3" />
+              </svg>
+            </button>
+            <input ref="imageInput" type="file" accept="image/*" class="hidden" @change="onImagePicked" />
+            <!-- the inline link input (Esc cancels) -->
+            <span v-if="linkInputVisible" class="ml-1 flex items-center gap-1">
+              <input
+                ref="linkField"
+                v-model="linkDraft"
+                type="url"
+                class="input input-ghost input-xs h-6 min-h-6 w-48 border border-base-300 px-1 text-[12px]"
+                placeholder="https://…"
+                aria-label="Link URL (https only)"
+                @keydown.enter.prevent="applyLink"
+                @keydown.escape.prevent="cancelLink"
+              />
+              <button type="button" class="btn btn-primary btn-xs btn-circle" :disabled="!linkDraft.trim()" aria-label="Apply link" @click.prevent="applyLink">
+                <IconGlyph name="check" :size="11" />
+              </button>
+              <button type="button" class="btn btn-ghost btn-xs btn-circle" aria-label="Cancel link" @click.prevent="cancelLink">
+                <IconGlyph name="close" :size="11" />
+              </button>
+              <button v-if="isActive('link')" type="button" class="btn btn-ghost btn-xs" aria-label="Remove link" @click.prevent="removeLink">
+                Remove
+              </button>
+            </span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs h-7 w-7 p-0"
+              :disabled="!editorReady || !canUndo()"
+              title="Undo (Ctrl+Z)"
+              aria-label="Undo"
+              @click="run((chain) => chain.undo().run())"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8.5 5.5 4 10l4.5 4.5" />
+                <path d="M4 10h10a6 6 0 0 1 6 6v1.5" />
+              </svg>
+            </button>
+          </template>
+          <span v-else class="agate px-1" aria-hidden="true">Plain text — no formatting</span>
+          <!-- WP 5.3: the format toggle — locked once the draft exists,
+               never offered on reply/forward (they quote HTML) -->
+          <label
+            v-if="compose.mode === 'new' || compose.mode === 'draft'"
+            class="agate ml-auto flex cursor-pointer items-center gap-1.5"
+            :class="compose.draftId ? 'cursor-not-allowed text-base-content/40' : ''"
+            :title="compose.draftId ? 'Format is fixed at first save' : 'Compose this draft in plain text'"
           >
-            B
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs h-7 w-7 p-0 font-semibold italic"
-            :class="isActive('italic') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
-            :disabled="!editorReady"
-            title="Italic (Ctrl+I)"
-            aria-label="Italic"
-            @click="run((chain) => chain.toggleItalic().run())"
-          >
-            I
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs h-7 w-7 p-0"
-            :class="isActive('bulletList') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
-            :disabled="!editorReady"
-            title="Bullet list"
-            aria-label="Bullet list"
-            @click="run((chain) => chain.toggleBulletList().run())"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M9 6.5h11M9 12h11M9 17.5h11" />
-              <circle cx="5" cy="6.5" r="1.1" fill="currentColor" stroke="none" />
-              <circle cx="5" cy="12" r="1.1" fill="currentColor" stroke="none" />
-              <circle cx="5" cy="17.5" r="1.1" fill="currentColor" stroke="none" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs h-7 w-7 p-0"
-            :class="isActive('orderedList') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
-            :disabled="!editorReady"
-            title="Numbered list"
-            aria-label="Numbered list"
-            @click="run((chain) => chain.toggleOrderedList().run())"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
-              <path d="M10 6.5h10M10 12h10M10 17.5h10" />
-              <path d="M4 6h1.4v3M4 10.5h2M4 13.5h1.5a1 1 0 0 1 0 2H5a1 1 0 0 0 0 2h1.5" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs h-7 w-7 p-0"
-            :class="isActive('blockquote') ? 'bg-base-300 text-base-content' : 'text-base-content/70'"
-            :disabled="!editorReady"
-            title="Quote"
-            aria-label="Quote"
-            @click="run((chain) => chain.toggleBlockquote().run())"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M8 6.5c-2.5 1-4 3-4 6V18h5v-5H6c0-2 .8-3.4 2-4.2z" />
-              <path d="M19 6.5c-2.5 1-4 3-4 6V18h5v-5h-3c0-2 .8-3.4 2-4.2z" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs h-7 w-7 p-0"
-            :disabled="!editorReady || !canUndo()"
-            title="Undo (Ctrl+Z)"
-            aria-label="Undo"
-            @click="run((chain) => chain.undo().run())"
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M8.5 5.5 4 10l4.5 4.5" />
-              <path d="M4 10h10a6 6 0 0 1 6 6v1.5" />
-            </svg>
-          </button>
+            <input
+              type="checkbox"
+              class="checkbox checkbox-primary checkbox-xs"
+              :checked="compose.plainText"
+              :disabled="Boolean(compose.draftId)"
+              aria-label="Plain-text mode"
+              @change="compose.plainText = ($event.target as HTMLInputElement).checked; compose.markDirty()"
+            />
+            Plain text
+            <span v-if="compose.draftId" class="text-base-content/40">— format is fixed at first save</span>
+          </label>
           <span
-            v-if="compose.mode === 'reply'"
-            class="agate ml-auto hidden md:inline"
+            v-if="compose.mode === 'forward' && !compose.plainText && compose.attachments.length === 0 && !compose.attachmentsLoading"
+            class="agate ml-auto hidden xl:inline"
           >
-            Thunderbird adds the quote + signature when the draft saves
-          </span>
-          <span v-else-if="compose.mode === 'forward'" class="agate ml-auto hidden xl:inline">
             Forwarded attachments are not copied — Thunderbird does that on send
+          </span>
+          <span v-else-if="compose.mode === 'reply' && !compose.plainText" class="agate ml-auto hidden md:inline">
+            Thunderbird adds the quote + signature when the draft saves
           </span>
         </div>
 
-        <!-- the writing surface -->
+        <!-- the writing surface (WP 5.3: plain mode = an honest textarea) -->
         <div class="min-h-0 flex-1 overflow-y-auto px-4">
-          <EditorContent :editor="editor" class="compose-editor" />
+          <textarea
+            v-if="compose.plainText"
+            class="h-full min-h-[240px] w-full resize-none border-0 bg-transparent py-3 font-mono text-[13.5px] leading-[1.6] text-base-content outline-none"
+            aria-label="Message body (plain text)"
+            spellcheck="true"
+            :value="compose.body"
+            @input="onPlainTextInput"
+            @blur="compose.flushOnBlur()"
+          />
+          <EditorContent v-else :editor="editor" class="compose-editor" />
         </div>
 
         <!-- reply: the original, for reference (Thunderbird builds the quote
@@ -424,6 +631,37 @@ function onSubjectInput(event: Event) {
           />
         </details>
 
+        <!-- WP 5.1: the attachment row — what the editor lists is what the
+             draft stores -->
+        <div
+          v-if="compose.attachments.length > 0 || compose.attachmentsLoading"
+          class="flex flex-none flex-col gap-1 border-t border-base-300 px-4 py-2"
+        >
+          <p v-if="compose.attachmentsLoading" class="agate" role="status">
+            Copying the original's attachments…
+          </p>
+          <div
+            v-for="attachment in compose.attachments"
+            :key="attachment.name"
+            class="group flex items-center gap-2 text-[12.5px]"
+          >
+            <IconGlyph name="paperclip" :size="13" class="flex-none text-base-content/55" />
+            <span class="min-w-0 flex-1 truncate font-medium">{{ attachment.name }}</span>
+            <span class="agate flex-none">{{ byteSize(Math.floor((attachment.content.length * 3) / 4)) }}</span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs btn-circle flex-none"
+              :aria-label="`Remove attachment ${attachment.name}`"
+              @click="compose.removeAttachment(attachment.name)"
+            >
+              <IconGlyph name="close" :size="12" />
+            </button>
+          </div>
+          <p v-if="compose.attachments.length > 0" class="agate text-base-content/55">
+            Attachments ride every save — up to 20 MB in total.
+          </p>
+        </div>
+
         <!-- footer: the honest contract (notice wraps above the buttons on phones) -->
         <footer class="flex flex-none flex-col gap-2 border-t border-base-300 px-4 py-2.5 sm:flex-row sm:items-center sm:gap-2">
           <div class="flex flex-none items-center gap-2">
@@ -436,22 +674,62 @@ function onSubjectInput(event: Event) {
               <IconGlyph name="trash" :size="14" />
               <span class="hidden md:inline">Discard</span>
             </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm h-8 gap-1 px-2 text-base-content/70"
+              title="Attach files (up to 20 MB in total)"
+              @click="pickAttachments"
+            >
+              <IconGlyph name="paperclip" :size="14" />
+              <span class="hidden md:inline">Attach</span>
+            </button>
+            <input ref="attachInput" type="file" multiple class="hidden" @change="onAttachmentsPicked" />
           </div>
 
-          <p class="agate mx-auto flex max-w-[52ch] items-center justify-center gap-1.5 text-center">
-            <IconGlyph name="mail" :size="12" class="flex-none text-base-content/55" />
-            Drafts save to your mailbox — sending happens in Thunderbird or on your phone.
-          </p>
-
-          <button
-            type="button"
-            class="btn btn-primary btn-sm ml-auto h-8 w-full gap-1.5 px-3.5 sm:ml-0 sm:w-auto"
-            :disabled="compose.saving"
-            @click="saveDraft"
-          >
-            <IconGlyph :name="compose.saving ? 'refresh' : 'check'" :size="14" :class="compose.saving ? 'animate-spin' : ''" />
-            Save draft
-          </button>
+          <!-- the honest footer: probe-gated send copy, or the drafts-only
+               contract. The Send button exists ONLY where the tools/list
+               probe passed (WP 7.1) — pre-flip this shows the drafts note. -->
+          <template v-if="compose.canSend">
+            <p class="agate mx-auto flex max-w-[52ch] flex-col items-center justify-center gap-0.5 text-center">
+              <span v-if="sendLabel" class="flex items-center gap-1.5" aria-live="polite">
+                <span class="status" :class="sendDot" aria-hidden="true" />
+                <span :class="compose.sendState === 'failed' ? 'text-error' : ''">{{ sendLabel }}</span>
+              </span>
+              <span v-else-if="compose.mode === 'reply' || compose.mode === 'replyAll'" class="flex items-center gap-1.5">
+                <IconGlyph name="alert" :size="12" class="flex-none text-base-content/55" />
+                Sending a reply this way loses the threading headers (In-Reply-To) until the addon's reply tool is restored.
+              </span>
+              <span v-else-if="compose.sendState === 'failed' && compose.sendError" class="text-error">{{ compose.sendError }}</span>
+              <span v-else class="flex items-center gap-1.5">
+                <IconGlyph name="mail" :size="12" class="flex-none text-base-content/55" />
+                Sending hands the message to Thunderbird's outbox — the Sent copy is the durable one.
+              </span>
+            </p>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm ml-auto h-8 w-full gap-1.5 px-3.5 sm:ml-0 sm:w-auto"
+              :disabled="compose.sendState === 'sending'"
+              @click="sendNow"
+            >
+              <IconGlyph :name="compose.sendState === 'sending' ? 'refresh' : compose.sendState === 'sent' ? 'check' : 'forward'" :size="14" :class="compose.sendState === 'sending' ? 'animate-spin' : ''" />
+              {{ compose.sendState === "sent" ? "Sent" : "Send" }}
+            </button>
+          </template>
+          <template v-else>
+            <p class="agate mx-auto flex max-w-[52ch] items-center justify-center gap-1.5 text-center">
+              <IconGlyph name="mail" :size="12" class="flex-none text-base-content/55" />
+              Drafts save to your mailbox — sending happens in Thunderbird or on your phone.
+            </p>
+            <button
+              type="button"
+              class="btn btn-primary btn-sm ml-auto h-8 w-full gap-1.5 px-3.5 sm:ml-0 sm:w-auto"
+              :disabled="compose.saving"
+              @click="saveDraft"
+            >
+              <IconGlyph :name="compose.saving ? 'refresh' : 'check'" :size="14" :class="compose.saving ? 'animate-spin' : ''" />
+              Save draft
+            </button>
+          </template>
         </footer>
       </div>
 

@@ -7,8 +7,9 @@ import { computed, onMounted, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import ThemePicker from "./ThemePicker.vue";
 import { getBackend } from "../api";
-import type { HealthInfo } from "../api";
+import type { FilterRule, HealthInfo } from "../api";
 import { useAccountsStore } from "../stores/accounts";
+import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useToastStore } from "../stores/toast";
@@ -48,9 +49,106 @@ async function checkHealth() {
   }
 }
 
+/* ---- WP 4.3: the read-only incoming-rules card ---- */
+
+const filterRules = ref<FilterRule[] | null>(null);
+
 onMounted(() => {
   void checkHealth();
+  // Feature-detected; an errored read hides the card (never a lie).
+  const backend = getBackend();
+  if (typeof backend.listFilters !== "function") return;
+  backend
+    .listFilters!()
+    .then((rules) => {
+      filterRules.value = rules;
+    })
+    .catch(() => {
+      filterRules.value = null;
+    });
 });
+
+/* ---- WP 6.1: the capability matrix ---- */
+
+const capabilities = useCapabilitiesStore();
+
+/** One lazily-probed report drives the matrix; failure renders nothing. */
+void capabilities.ensureProbed();
+
+interface ToolRow {
+  name: string;
+  label: string;
+  /** The disabled rows Talaria knows the addon gates off (named honestly). */
+  disabledLabel?: string;
+}
+
+const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
+  {
+    label: "Reads",
+    rows: [
+      { name: "listAccounts", label: "List accounts" },
+      { name: "listFolders", label: "List folders" },
+      { name: "searchMessages", label: "Search the register" },
+      { name: "getMessage", label: "Read a record" },
+      { name: "getMessages", label: "Batch-read records" },
+      { name: "getRecentMessages", label: "Recent entries digest" },
+      { name: "getAccountAccess", label: "Account access" },
+    ],
+  },
+  {
+    label: "Organize",
+    rows: [
+      { name: "updateMessage", label: "Mark read / flag / move / tag" },
+      { name: "createFolder", label: "Create folders & saved searches" },
+      { name: "applyFilters", label: "Run mail filters" },
+      { name: "listFilters", label: "List mail filters" },
+    ],
+  },
+  {
+    label: "Compose",
+    rows: [
+      { name: "saveDraft", label: "Save drafts" },
+      { name: "replyToMessage", label: "Reply (addon tool)", disabledLabel: "refused by the sidecar — replies are composed client-side" },
+      { name: "forwardMessage", label: "Forward (addon tool)", disabledLabel: "refused by the sidecar — forwards are composed client-side" },
+      { name: "sendMail", label: "Send mail", disabledLabel: "disabled in Thunderbird's add-on settings" },
+    ],
+  },
+  {
+    label: "Calendar & contacts",
+    rows: [
+      { name: "listCalendars", label: "List calendars" },
+      { name: "listEvents", label: "List events" },
+      { name: "listTasks", label: "List tasks" },
+      { name: "listCategories", label: "List categories" },
+      { name: "listAddressBooks", label: "List address books" },
+      { name: "searchContacts", label: "Search contacts" },
+      { name: "getContact", label: "Read a contact" },
+      { name: "deleteMessages", label: "Delete messages", disabledLabel: "disabled in Thunderbird's add-on settings" },
+      { name: "emptyTrash", label: "Empty Trash", disabledLabel: "disabled in Thunderbird's add-on settings" },
+      { name: "emptyJunk", label: "Empty Junk", disabledLabel: "disabled in Thunderbird's add-on settings" },
+      { name: "displayMessage", label: "Open in Thunderbird's window", disabledLabel: "disabled in Thunderbird's add-on settings" },
+    ],
+  },
+];
+
+/** The honest posture line, mirroring the TopBar chip. */
+const capabilityPosture = computed(() => {
+  if (!mail.canOrganize) {
+    return { label: "read-only view", hint: "File, flag and send live in Thunderbird." };
+  }
+  if (capabilities.hasTool("sendMail")) {
+    return { label: "send enabled (probe)", hint: "The add-on lists sendMail — the Send affordance follows this probe." };
+  }
+  if (mail.actionsVisible && compose.entryVisible) {
+    return { label: "drafts enabled", hint: "Compose, reply, reply-all and forward save drafts. Sending stays in Thunderbird." };
+  }
+  if (mail.actionsVisible) {
+    return { label: "organize enabled", hint: "Mark read/unread, flag, move to folder, create folder." };
+  }
+  return { label: "controls hidden", hint: "The courtesy switches in Actions hide the controls; the add-on keeps its tools enabled." };
+});
+
+const capMode = computed(() => capabilities.mode);
 
 const labelModes: Array<{ value: AccountLabelMode; label: string; hint: string }> = [
   {
@@ -93,8 +191,10 @@ function toggleAccountHidden(accountId: string, event: Event) {
   if (mail.messages.length > 0) void mail.refresh();
 }
 
-/** The honest posture line in About & status, per the active tier. */
-const posture = computed<"read-only" | "organize" | "organize-drafts" | "organize-hidden">(() => {
+/** The honest posture line in About & status, per the active tier. WP 7.1:
+ *  a send-enabled state when the sendMail probe passed. */
+const posture = computed<"read-only" | "organize" | "organize-drafts" | "organize-hidden" | "send-enabled">(() => {
+  if (compose.canSend) return "send-enabled";
   if (!mail.canOrganize) return "read-only";
   if (!settings.showActions) return "organize-hidden";
   return compose.available && settings.showComposer ? "organize-drafts" : "organize";
@@ -284,6 +384,73 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
           </div>
         </div>
 
+        <!-- WP 6.1: the capability matrix — what this register may do,
+             straight from the probes, consistent with the posture chip -->
+        <div class="card mt-4 border border-base-300 bg-base-100">
+          <div class="card-body gap-4 p-4 md:p-5">
+            <h3 class="card-title text-[13px] font-semibold">What this register may do</h3>
+
+            <template v-if="capabilities.report">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="badge badge-ghost badge-sm agate gap-1 !font-normal" :title="capabilityPosture.hint">
+                  {{ capabilityPosture.label }}
+                </span>
+                <span v-if="capMode" class="agate">add-on access mode: {{ capMode }}</span>
+                <span class="agate ml-auto tabular">{{ capabilities.report.tools.length }} tools enabled</span>
+              </div>
+
+              <div class="grid gap-x-6 gap-y-3 md:grid-cols-2">
+                <div v-for="group in TOOL_GROUPS" :key="group.label">
+                  <h4 class="agate mb-1 font-semibold uppercase tracking-[0.08em] text-base-content/55">{{ group.label }}</h4>
+                  <ul class="space-y-0.5">
+                    <li
+                      v-for="row in group.rows"
+                      :key="row.name"
+                      class="flex items-center gap-2 rounded-sm px-1 py-0.5 text-[12.5px]"
+                    >
+                      <span
+                        class="status flex-none"
+                        :class="capabilities.hasTool(row.name) ? 'status-success' : 'status-neutral'"
+                        aria-hidden="true"
+                      />
+                      <span
+                        class="min-w-0 flex-1 truncate"
+                        :class="capabilities.hasTool(row.name) ? '' : 'text-base-content/55'"
+                        :title="`${row.name} — ${capabilities.hasTool(row.name) ? 'enabled' : row.disabledLabel ?? 'not enabled'}`"
+                      >
+                        {{ row.label }}
+                      </span>
+                      <span
+                        v-if="!capabilities.hasTool(row.name)"
+                        class="agate flex-none max-w-[18ch] truncate text-right text-base-content/55"
+                      >
+                        {{ row.disabledLabel ?? "not enabled" }}
+                      </span>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+
+              <p class="agate">
+                Enabled tools answer the probes above; anything disabled in
+                Thunderbird's add-on settings never lights up here. The legend
+                mirrors the posture chip in the top bar.
+              </p>
+
+              <div v-if="capabilities.report.accounts.length" class="space-y-1">
+                <h4 class="agate font-semibold uppercase tracking-[0.08em] text-base-content/55">Account access</h4>
+                <p v-for="account in capabilities.report.accounts" :key="account.id" class="agate">
+                  {{ account.name }} · {{ account.type }}
+                </p>
+              </div>
+            </template>
+            <p v-else-if="capabilities.probeFailed" class="agate">
+              The capability probe could not be read — the matrix stays empty rather than guessing.
+            </p>
+            <p v-else class="agate" role="status">Asking the register what it may do…</p>
+          </div>
+        </div>
+
         <!-- Search (Stage 2): the implicit scope of typed queries -->
         <div class="card mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
@@ -320,8 +487,9 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
             </fieldset>
 
             <p class="agate">
-              Saved searches live in the rail under “Searches” — keep one from the
-              search field’s bookmark icon; right-click removes it.
+              Searches you keep from the search field live in this browser (“Searches” in the
+              rail, right-click removes). Virtual folders created in Thunderbird — or the
+              minimal subject-contains ones created in the rail — appear under “Virtual folders”.
             </p>
           </div>
         </div>
@@ -369,6 +537,59 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               Default: images are blocked per record with a “Load images” button —
               consent lasts for the session, then the record asks again.
             </p>
+          </div>
+        </div>
+
+        <!-- WP 4.3: Incoming rules (read-only) — sits between Privacy and
+             Accounts; hidden when the seam lacks the read or it errored -->
+        <div v-if="filterRules !== null" class="card mt-4 border border-base-300 bg-base-100">
+          <div class="card-body gap-4 p-4 md:p-5">
+            <h3 class="card-title text-[13px] font-semibold">Incoming rules</h3>
+            <p class="agate">
+              The mail filters Thunderbird applies on arrival — the ones marked
+              “manual” answer the register’s “Run filters” button.
+            </p>
+
+            <div class="overflow-x-auto">
+              <table class="table table-sm">
+                <thead>
+                  <tr class="agate">
+                    <th>Rule</th>
+                    <th>Status</th>
+                    <th>Runs on button</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="rule in filterRules" :key="rule.name">
+                    <td class="max-w-[22ch]">
+                      <span class="block truncate text-[12.5px] font-medium">{{ rule.name }}</span>
+                      <span v-if="rule.conditions?.length" class="agate block truncate">{{ rule.conditions.join(" · ") }}</span>
+                    </td>
+                    <td>
+                      <span class="flex items-center gap-1.5">
+                        <span class="status" :class="rule.enabled ? 'status-success' : 'status-neutral'" aria-hidden="true" />
+                        <span class="agate">{{ rule.enabled ? "enabled" : "disabled" }}</span>
+                      </span>
+                    </td>
+                    <td>
+                      <span v-if="rule.manual" class="badge badge-outline badge-sm agate !h-auto !py-0.5 !font-normal">manual</span>
+                      <span v-else class="agate text-base-content/55">on arrival</span>
+                    </td>
+                    <td class="max-w-[18ch]">
+                      <span class="agate block truncate">{{ rule.actions?.join(" · ") || "—" }}</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="alert alert-soft py-2.5" role="note">
+              <IconGlyph name="eye-off" :size="16" class="text-base-content/60" />
+              <span class="text-[12.5px]">
+                Rules are edited in Thunderbird — nothing here writes.
+              </span>
+            </div>
           </div>
         </div>
 
@@ -482,7 +703,14 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
 
             <div class="alert alert-soft py-2.5" role="note">
               <IconGlyph name="book" :size="16" class="text-base-content/60" />
-              <span v-if="posture === 'organize-drafts'" class="text-[12.5px]">
+              <span v-if="posture === 'send-enabled'" class="text-[12.5px]">
+                <strong class="font-semibold">Send + organize + drafts.</strong>
+                The add-on lists sendMail — the composer's Send button hands the
+                message to Thunderbird's outbox (replies sent this way carry no
+                threading headers yet). Organize, drafts and the delete-to-Trash
+                flow keep their documented behavior.
+              </span>
+              <span v-else-if="posture === 'organize-drafts'" class="text-[12.5px]">
                 <strong class="font-semibold">Organize + drafts tier (W1 + W2).</strong>
                 Read/unread, flag, move, folder creation and draft-only composition
                 (reply, reply-all, forward, new mail) are enabled. Sending is not part

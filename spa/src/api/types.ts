@@ -73,6 +73,32 @@ export interface MessageSummary {
   preview: string;
   /** True only when the backend can tell us; absent rows simply show nothing. */
   hasAttachments?: boolean;
+  /** The attachments that matched an attachmentName/attachmentType filter
+   *  (the addon lists them per row); absent when no attachment query ran. */
+  matchedAttachments?: AttachmentInfo[];
+  /** Folders holding other copies of this message (dedupByMessageId) —
+   *  only requested on explicit queries. */
+  dupLocations?: string[];
+}
+
+/**
+ * One row of the conversations/senders list modes (WP 1.5): one entry per
+ * group, pointing at the newest non-draft member. Live-verified wire shape
+ * (v0.26.1): sender rows carry `sender`, thread rows `subject`/`lastAuthor`.
+ */
+export interface GroupRow {
+  kind: "sender" | "thread";
+  /** The sender header (sender mode) or the thread subject (thread mode). */
+  label: string;
+  /** Newest member's subject (sender mode) / last author (thread mode). */
+  detail: string;
+  count: number;
+  unread: number;
+  /** Newest non-draft member — what activation opens. */
+  latestId: string;
+  latestFolderPath: string;
+  latestDate: string;
+  firstDate: string;
 }
 
 export interface AuthResult {
@@ -126,7 +152,29 @@ export interface SearchResult {
   offset: number;
   limit: number;
   hasMore: boolean;
+  /** Grouped rows (groupBy queries) — mutually exclusive with messages. */
+  groups?: GroupRow[];
+  /** Addon warning surfaced beside the results (unknown tag, ignored short
+   *  body-search terms, skipped attachments…) — never an error. */
+  warning?: string;
+  /** True when the corpus walk hit a read cap — the answer may be partial. */
+  incomplete?: boolean;
 }
+
+/**
+ * The register page's date scope (WP 1.3). "default" keeps the recent
+ * 14-day view byte-identical to the sidecar's prewarmed bootstrap key;
+ * "all" walks the whole corpus (may not complete); a range object is
+ * hour-floored so repeats within the hour share one cache entry.
+ */
+export type DateRange =
+  | "default"
+  | "today"
+  | "7d"
+  | "30d"
+  | "month"
+  | "all"
+  | { start: string; end: string };
 
 /** What the user expressed in the list pane; backends translate this. */
 export interface MessageQuery {
@@ -139,6 +187,21 @@ export interface MessageQuery {
   scopeFolder?: string | null;
   maxResults?: number;
   offset?: number;
+  /** Full-text body search via the Gloda index (slower; needs non-empty
+   *  text; terms under 3 characters are ignored). */
+  searchBody?: boolean;
+  /** The date scope; absent = the default recent view. */
+  dateRange?: DateRange;
+  /** Tag filter — label or key ("Important" / "$label1"). An unknown tag
+   *  answers with a warning listing the known ones. */
+  tag?: string;
+  /** Attachment filters: filename substring ("rechnung") or a MIME prefix
+   *  ("pdf" → application/pdf, "image" → image/). Mutually exclusive with
+   *  searchBody — the addon refuses the combination. */
+  attachmentName?: string;
+  attachmentType?: "pdf" | "image";
+  /** Conversations/senders list modes (WP 1.5); rows become GroupRow. */
+  groupBy?: "sender" | "thread";
 }
 
 /** SSE event payload from the sidecar. `hello` is the connect-time (and
@@ -247,6 +310,12 @@ export interface EventInfo {
   location: string;
   /** True when this row is an occurrence of a recurring series. */
   isRecurring: boolean;
+  /** WP 6.2: the confirmation state, when the backend reports one. */
+  status?: "tentative" | "confirmed" | "cancelled";
+  /** WP 6.2: free/busy transparency. */
+  showAs?: "busy" | "free";
+  /** WP 6.2: display reminders, minutes before start. */
+  reminders?: number[];
 }
 
 export interface TaskInfo {

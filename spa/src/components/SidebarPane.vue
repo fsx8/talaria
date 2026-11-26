@@ -6,10 +6,11 @@
 import { computed, onMounted, ref } from "vue";
 import { getBackend } from "../api";
 import type { HealthInfo } from "../api";
+import type { Folder } from "../api/types";
 import AgendaWidget from "./AgendaWidget.vue";
-import IconGlyph from "./IconGlyph.vue";
+import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
-import { useAccountsStore } from "../stores/accounts";
+import { DISCARDED_KINDS, useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
 import { useToastStore } from "../stores/toast";
@@ -46,13 +47,45 @@ async function checkHealth() {
 
 onMounted(() => {
   void accounts.load();
+  void accounts.loadSavedSearches(); // WP 3.2 — feature-detected
   void checkHealth();
 });
 
-const folders = computed(() => accounts.folders);
+const folders = computed(() => accounts.visibleFolders);
 
-function folderIcon(kind: string): "inbox" | "folder" {
-  return kind === "inbox" ? "inbox" : "folder";
+/** WP 1.7: the Discarded section — Trash and Junk render grouped and muted
+ *  at the end of the tree, still consultable via their explicit scope.
+ *  WP 3.3: the kept folders respect the collapsed branches. */
+const keptFolders = computed(() => folders.value.filter((f) => !DISCARDED_KINDS.has(f.kind)));
+const discardedFolders = computed(() => accounts.folders.filter((f) => DISCARDED_KINDS.has(f.kind)));
+
+/** WP 3.3: one drawn glyph per folder kind (trash keeps its bin). */
+function folderIcon(kind: string): IconName {
+  switch (kind) {
+    case "inbox":
+      return "inbox";
+    case "sent":
+      return "folder-sent";
+    case "drafts":
+      return "folder-drafts";
+    case "archive":
+      return "folder-archive";
+    case "junk":
+      return "folder-junk";
+    case "trash":
+      return "trash";
+    case "savedsearch":
+      return "search";
+    default:
+      return "folder";
+  }
+}
+
+/** WP 3.1: Sync-now is a quiet per-row control (feature-detected). */
+const canSync = computed(() => typeof getBackend().refreshFolder === "function");
+
+function syncFolder(path: string) {
+  void accounts.syncFolder(path);
 }
 
 function selectScope(scope: "all" | string) {
@@ -63,6 +96,35 @@ function selectScope(scope: "all" | string) {
 function selectAccount(id: string) {
   void accounts.selectAccount(id);
   ui.closeRailDrawer();
+}
+
+/* ---- WP 3.3: collapse + rail-side create ---- */
+
+function toggleCollapse(folder: Folder) {
+  accounts.toggleCollapsed(folder.path);
+}
+
+const creatingPath = ref<string | null>(null);
+const creatingName = ref("");
+const creatingInput = ref<HTMLInputElement | null>(null);
+
+function openCreate(path: string) {
+  creatingPath.value = path;
+  creatingName.value = "";
+  requestAnimationFrame(() => creatingInput.value?.focus());
+}
+
+function cancelCreate() {
+  creatingPath.value = null;
+  creatingName.value = "";
+}
+
+async function submitCreate() {
+  const parent = creatingPath.value;
+  const name = creatingName.value.trim();
+  if (!parent || !name) return;
+  const ok = await mail.createFolderUnder(parent, name);
+  if (ok) cancelCreate();
 }
 
 /* ---- Stage 2: saved searches ---- */
@@ -82,6 +144,48 @@ function removeSearch(id: string) {
   const entry = searches.items.find((item) => item.id === id);
   searches.remove(id);
   if (entry) toast.ok(`Search “${searches.displayName(entry)}” removed`);
+}
+
+/* ---- WP 3.2: the Thunderbird virtual folders (feature-detected) ---- */
+
+const canCreateSavedSearch = computed(() => typeof getBackend().createSavedSearch === "function");
+
+const savedSearchForm = ref(false);
+const savedSearchName = ref("");
+const savedSearchTerm = ref("");
+
+function openSavedSearchForm() {
+  savedSearchForm.value = true;
+  savedSearchName.value = "";
+  savedSearchTerm.value = "";
+  requestAnimationFrame(() => savedSearchInput.value?.focus());
+}
+
+const savedSearchInput = ref<HTMLInputElement | null>(null);
+
+/** The minimal honest template: one scope folder + one "subject contains".
+ *  Scope = the register's current folder scope (a virtual folder over the
+ *  whole corpus is not a thing the addon schema can express honestly). */
+async function submitSavedSearch() {
+  const name = savedSearchName.value.trim();
+  const term = savedSearchTerm.value.trim();
+  const scope = accounts.scopeFolder;
+  if (!name || !term || !scope) return;
+  const backend = getBackend();
+  try {
+    await backend.createSavedSearch!(name, [scope], [{ field: "subject", op: "contains", value: term }]);
+    await accounts.loadSavedSearches();
+    toast.ok(`Saved search “${name}” created`);
+    savedSearchForm.value = false;
+  } catch (cause) {
+    toast.err(cause instanceof Error ? cause.message : "The saved search could not be created.");
+  }
+}
+
+function openSavedSearch(path: string) {
+  ui.openView("mail");
+  void accounts.selectScope(path);
+  ui.closeRailDrawer();
 }
 
 const PRESS_MS = 550;
@@ -161,20 +265,114 @@ function pressCancel() {
       </button>
     </div>
 
-    <!-- folders of the selected account -->
-    <div v-if="folders.length" class="mb-2 mt-3 border-t border-base-300 pt-2">
-      <button
-        v-for="folder in folders"
+    <!-- folders of the selected account (WP 3.3: collapsible tree, kind
+         icons, per-row create; WP 3.1: quiet per-row Sync-now) -->
+    <div v-if="keptFolders.length" class="mb-2 mt-3 border-t border-base-300 pt-2">
+      <div
+        v-for="folder in keptFolders"
         :key="folder.path"
-        class="flex w-full items-center gap-2 rounded-field py-1.5 pr-2 text-left text-[13px]"
-        :class="[
-          folder.depth > 0 ? 'pl-6' : 'pl-2',
-          accounts.scopeFolder === folder.path ? 'bg-base-300 font-semibold' : 'text-base-content/70 hover:bg-base-300/50',
-        ]"
+        class="group/folder flex w-full items-center rounded-field pr-0.5"
+        :class="accounts.scopeFolder === folder.path ? 'bg-base-300' : ''"
+      >
+        <!-- collapse chevron (parents only) -->
+        <button
+          v-if="accounts.folderHasChildren(folder.path)"
+          type="button"
+          class="btn btn-ghost btn-xs btn-circle h-6 w-6 flex-none touch-target [--hit-inset:-5px]"
+          :aria-label="accounts.collapsedPaths.has(folder.path) ? `Expand ${folder.name}` : `Collapse ${folder.name}`"
+          :aria-expanded="!accounts.collapsedPaths.has(folder.path)"
+          @click.stop="toggleCollapse(folder)"
+        >
+          <IconGlyph :name="accounts.collapsedPaths.has(folder.path) ? 'chevron-right' : 'chevron-down'" :size="11" class="text-base-content/55" />
+        </button>
+        <span v-else class="ml-3 flex-none" aria-hidden="true" />
+
+        <button
+          class="flex min-w-0 flex-1 items-center gap-2 rounded-field py-1.5 text-left text-[13px]"
+          :class="accounts.scopeFolder === folder.path ? 'font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
+          :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
+          @click="selectScope(folder.path)"
+        >
+          <IconGlyph :name="folderIcon(folder.kind)" :size="14" class="text-base-content/55" />
+          <span class="flex-1 truncate">{{ folder.name }}</span>
+          <span class="agate">{{ groupCount(folder.total) }}</span>
+          <span
+            v-if="folder.unread > 0"
+            class="tabular min-w-[1.6em] text-right text-[11.5px] font-semibold text-primary"
+          >
+            {{ folder.unread }}
+          </span>
+        </button>
+
+        <!-- per-row quiet controls: Sync now + create subfolder -->
+        <span class="flex flex-none items-center gap-0.5">
+          <button
+            v-if="canSync"
+            type="button"
+            class="btn btn-ghost btn-xs btn-circle opacity-0 group-hover/folder:opacity-100 focus-visible:opacity-100 touch-target [--hit-inset:-5px]"
+            :class="accounts.isSyncing(folder.path) ? 'opacity-100' : ''"
+            :disabled="accounts.isSyncing(folder.path)"
+            :title="accounts.isSyncing(folder.path) ? `Checking ${folder.name}…` : `Sync now — check ${folder.name} for new mail`"
+            :aria-label="`Sync now: ${folder.name}`"
+            @click.stop="syncFolder(folder.path)"
+          >
+            <IconGlyph name="refresh" :size="12" :class="accounts.isSyncing(folder.path) ? 'animate-spin' : ''" />
+          </button>
+          <button
+            v-if="creatingPath !== folder.path"
+            type="button"
+            class="btn btn-ghost btn-xs btn-circle opacity-0 group-hover/folder:opacity-100 focus-visible:opacity-100 touch-target [--hit-inset:-5px]"
+            :aria-label="`New folder under ${folder.name}`"
+            :title="`New folder under ${folder.name}`"
+            @click.stop="openCreate(folder.path)"
+          >
+            <IconGlyph name="folder-plus" :size="12" />
+          </button>
+        </span>
+      </div>
+
+      <!-- inline create (rail-side, WP 3.3) -->
+      <div
+        v-if="creatingPath"
+        class="mb-1 ml-3 flex items-center gap-1 rounded-field border border-primary/40 bg-primary/5 px-1.5 py-1"
+      >
+        <IconGlyph name="folder-plus" :size="13" class="text-primary" />
+        <input
+          ref="creatingInput"
+          v-model="creatingName"
+          type="text"
+          class="input input-ghost input-xs h-6 min-h-6 w-full px-1 text-[12.5px]"
+          placeholder="Name of the new folder"
+          aria-label="New folder name"
+          @keydown.enter.prevent="submitCreate"
+          @keydown.escape.prevent="cancelCreate"
+        />
+        <button type="button" class="btn btn-primary btn-xs btn-circle" :disabled="!creatingName.trim() || mail.writeBusy" aria-label="Create folder" @click.prevent="submitCreate">
+          <IconGlyph name="check" :size="12" />
+        </button>
+        <button type="button" class="btn btn-ghost btn-xs btn-circle" aria-label="Cancel" @click.prevent="cancelCreate">
+          <IconGlyph name="close" :size="12" />
+        </button>
+      </div>
+    </div>
+
+    <!-- WP 3.1: the scoped folder's Sync-now (the big control lives where
+         the register names its scope) -->
+    <!-- WP 1.7: the Discarded register section — consultable, muted; what
+         permanence means here belongs to Thunderbird (and WP 7.3's dialog) -->
+    <div v-if="discardedFolders.length" class="mb-2 mt-1 border-t border-base-300 pt-2">
+      <h3 class="agate mb-1 px-2 font-semibold uppercase tracking-[0.08em] text-base-content/55">
+        Discarded — kept by Thunderbird
+      </h3>
+      <button
+        v-for="folder in discardedFolders"
+        :key="folder.path"
+        class="flex w-full items-center gap-2 rounded-field py-1.5 pr-2 text-left text-[13px] text-base-content/55 hover:bg-base-300/50"
+        :class="accounts.scopeFolder === folder.path ? 'bg-base-300 font-semibold text-base-content' : ''"
         :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
         @click="selectScope(folder.path)"
       >
-        <IconGlyph :name="folderIcon(folder.kind)" :size="14" class="text-base-content/55" />
+        <IconGlyph name="trash" :size="14" class="text-base-content/55" />
         <span class="flex-1 truncate">{{ folder.name }}</span>
         <span class="agate">{{ groupCount(folder.total) }}</span>
         <span
@@ -184,6 +382,82 @@ function pressCancel() {
           {{ folder.unread }}
         </span>
       </button>
+    </div>
+
+    <!-- WP 3.2: the account's Thunderbird virtual folders (feature-detected;
+         click scopes the register, creation is the honest minimal template) -->
+    <div v-if="accounts.savedSearches.length || canCreateSavedSearch" class="mb-2 mt-1 border-t border-base-300 pt-2">
+      <div class="flex items-center gap-1 px-2 pb-1">
+        <h3 class="agate flex-1 font-semibold uppercase tracking-[0.08em]">Virtual folders</h3>
+        <button
+          v-if="canCreateSavedSearch"
+          type="button"
+          class="btn btn-ghost btn-xs btn-circle"
+          :aria-label="savedSearchForm ? 'Cancel new virtual folder' : 'New virtual folder over the scoped register'"
+          :title="accounts.scopeFolder
+            ? `New virtual folder — subject contains X over ${accounts.folderByPath(accounts.scopeFolder)?.name ?? 'the scoped folder'}`
+            : 'Scope the register to a folder first, then create a virtual folder'"
+          :disabled="savedSearchForm"
+          @click="savedSearchForm ? (savedSearchForm = false) : openSavedSearchForm()"
+        >
+          <IconGlyph name="folder-plus" :size="12" />
+        </button>
+      </div>
+      <p class="agate mb-1 px-2 text-base-content/55">Created in Thunderbird</p>
+      <button
+        v-for="folder in accounts.savedSearches"
+        :key="folder.path"
+        class="flex w-full items-center gap-2 rounded-field py-1.5 pr-2 pl-2 text-left text-[13px]"
+        :class="accounts.scopeFolder === folder.path ? 'bg-base-300 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
+        :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
+        @click="openSavedSearch(folder.path)"
+      >
+        <IconGlyph name="search" :size="14" class="text-base-content/55" />
+        <span class="flex-1 truncate">{{ folder.name }}</span>
+      </button>
+
+      <!-- the minimal creation form: name + subject-contains over the scope -->
+      <div v-if="savedSearchForm" class="mb-1 mt-1 flex flex-col gap-1 rounded-field border border-primary/40 bg-primary/5 px-2 py-1.5">
+        <input
+          ref="savedSearchInput"
+          v-model="savedSearchName"
+          type="text"
+          class="input input-ghost input-xs h-6 min-h-6 w-full px-1 text-[12.5px]"
+          placeholder="Name of the virtual folder"
+          aria-label="Virtual folder name"
+          @keydown.escape.prevent="savedSearchForm = false"
+        />
+        <div class="flex items-center gap-1">
+          <span class="agate flex-none">subject contains</span>
+          <input
+            v-model="savedSearchTerm"
+            type="text"
+            class="input input-ghost input-xs h-6 min-h-6 w-full px-1 text-[12.5px]"
+            placeholder="Rechnung…"
+            aria-label="Subject contains"
+            @keydown.enter.prevent="submitSavedSearch"
+            @keydown.escape.prevent="savedSearchForm = false"
+          />
+        </div>
+        <p class="agate text-base-content/55">
+          {{
+            accounts.scopeFolder
+              ? `Over ${accounts.folderByPath(accounts.scopeFolder)?.name ?? "the scoped folder"} — edited in Thunderbird afterwards.`
+              : "Scope the register to a folder first."
+          }}
+        </p>
+        <div class="flex justify-end gap-1">
+          <button type="button" class="btn btn-ghost btn-xs" @click="savedSearchForm = false">Cancel</button>
+          <button
+            type="button"
+            class="btn btn-primary btn-xs"
+            :disabled="!savedSearchName.trim() || !savedSearchTerm.trim() || !accounts.scopeFolder"
+            @click="submitSavedSearch"
+          >
+            Create
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- saved searches (Stage 2): click re-runs; the ✕ is a real button

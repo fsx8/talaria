@@ -3,21 +3,52 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import PushControl from "./PushControl.vue";
 import SaveSearchControl from "./SaveSearchControl.vue";
 import ThemeMenu from "./ThemeMenu.vue";
-import { clockTime, groupCount } from "../composables/format";
+import { clockTime, groupCount, listDate, senderName } from "../composables/format";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
+import { loadRecentDigest, trackLastVisit } from "../stores/boot";
 import { useMailStore } from "../stores/mail";
 import { useUiStore } from "../stores/ui";
+import type { MessageSummary } from "../api/types";
 
 const ui = useUiStore();
 const mail = useMailStore();
 const accounts = useAccountsStore();
 const compose = useComposeStore();
+
+/* ---- WP 1.9: the "new since last visit" digest (marginalia popover) ---- */
+
+const digest = ref<{ rows: MessageSummary[]; lastVisit: string | null; capped: boolean }>({
+  rows: [],
+  lastVisit: null,
+  capped: false,
+});
+const digestOpen = ref(false);
+
+const digestHeading = computed(() => {
+  const d = digest.value;
+  if (!d.lastVisit || d.rows.length === 0) return "";
+  const count = `${d.rows.length} new since ${d.capped ? "your last visit (newest 30 days)" : listDate(d.lastVisit)}`;
+  return count;
+});
+
+onMounted(() => {
+  trackLastVisit();
+  void loadRecentDigest().then((d) => {
+    digest.value = d;
+    if (d.rows.length > 0) digestOpen.value = true;
+  });
+});
+
+function openDigestRow(row: MessageSummary) {
+  digestOpen.value = false;
+  void mail.select(row.id, row);
+}
 
 const searchInput = ref<HTMLInputElement | null>(null);
 const today = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" }).format(new Date());
@@ -62,8 +93,12 @@ function clearSearch() {
 }
 
 /* Stage 3: the posture chip grows a third state — with the draft tier live
- * (and its controls shown) this view drafts, files and flags. */
+ * (and its controls shown) this view drafts, files and flags. WP 7.1: a
+ * fourth state when the sendMail probe passed. */
 const posture = computed<{ label: string; icon: IconName; hint: string }>(() => {
+  if (compose.canSend) {
+    return { label: "send enabled", icon: "forward", hint: "The add-on lists sendMail — the composer can send directly. Organize and drafts remain available." };
+  }
   if (mail.actionsVisible && compose.entryVisible) {
     return { label: "drafts enabled", icon: "compose", hint: "W2 drafts: compose, reply, reply-all and forward save drafts. Sending stays in Thunderbird." };
   }
@@ -148,6 +183,17 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
               <IconGlyph name="close" :size="13" />
             </button>
           </label>
+          <button
+            type="button"
+            class="btn btn-sm ml-1 h-7 flex-none px-2 agate"
+            :class="mail.bodySearch ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+            :aria-pressed="mail.bodySearch"
+            :disabled="!mail.searchText"
+            title="Full text — searches bodies via the index; slower. Needs a search term."
+            @click="mail.toggleBodySearch()"
+          >
+            Full text
+          </button>
           <SaveSearchControl />
         </div>
       </div>
@@ -157,6 +203,36 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
            and the bar must never clip the theme control. -->
       <div class="ml-auto flex min-w-0 flex-none items-center gap-2">
         <span class="agate hidden xl:inline">{{ today }}</span>
+        <!-- WP 1.9: the "new since last visit" marginalia popover -->
+        <details v-if="digest.rows.length > 0" class="dropdown dropdown-end" :open="digestOpen || undefined">
+          <summary
+            class="badge badge-soft badge-primary agate cursor-pointer list-none gap-1 !font-semibold"
+            :aria-label="`${digest.rows.length} messages arrived since your last visit`"
+            @click.prevent="digestOpen = !digestOpen"
+          >
+            <IconGlyph name="bell" :size="12" />
+            {{ digest.rows.length }} new
+          </summary>
+          <div class="dropdown-content z-40 mt-2 w-80 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="New since last visit">
+            <p class="agate px-2 pb-1 pt-0.5 font-semibold">{{ digestHeading }}</p>
+            <button
+              v-for="row in digest.rows.slice(0, 8)"
+              :key="row.id"
+              type="button"
+              class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-base-300/60"
+              @click.prevent="openDigestRow(row)"
+            >
+              <span v-if="!row.read" class="unread-dot flex-none" aria-hidden="true" />
+              <span class="min-w-0 flex-1">
+                <span class="block truncate text-[12.5px]">{{ row.subject }}</span>
+                <span class="agate block truncate">{{ senderName(row.author) }} · {{ clockTime(row.date) }}</span>
+              </span>
+            </button>
+            <p v-if="digest.rows.length > 8" class="agate px-2 pb-1 pt-1 text-base-content/55">
+              and {{ digest.rows.length - 8 }} more — newest first in the register.
+            </p>
+          </div>
+        </details>
         <span
           class="flex items-center gap-1.5 rounded-field border border-base-300 bg-base-100 px-2 py-1"
           title="Unread across all accounts (Trash and Junk excluded)"
@@ -218,6 +294,17 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             <IconGlyph name="close" :size="13" />
           </button>
         </label>
+        <button
+          type="button"
+          class="btn btn-sm ml-1 h-8 flex-none px-2 agate"
+          :class="mail.bodySearch ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+          :aria-pressed="mail.bodySearch"
+          :disabled="!mail.searchText"
+          title="Full text — searches bodies via the index; slower. Needs a search term."
+          @click="mail.toggleBodySearch()"
+        >
+          Full text
+        </button>
         <SaveSearchControl />
       </div>
     </div>

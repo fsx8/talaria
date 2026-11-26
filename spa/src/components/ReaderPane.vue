@@ -8,10 +8,12 @@ import { marked } from "marked";
 import { computed, nextTick, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import MoveMenu from "./MoveMenu.vue";
+import TagPicker from "./TagPicker.vue";
 import ThreadSection from "./ThreadSection.vue";
 import { byteSize, fullDate, groupCount, initials, parseAddress } from "../composables/format";
 import type { AttachmentInfo, MessageRef } from "../api";
 import { getBackend } from "../api";
+import { parseIcsSummary, type IcsSummary } from "../api/ics";
 import { countRemoteImages, isTrackingPixel } from "../api/mime";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
@@ -29,7 +31,9 @@ const compose = useComposeStore();
 // through DOMPurify. Remote images are consent-gated (Stage 2): blocked by
 // default, per-message "Load images" opt-in, "always" / "never ask" in
 // Settings → Privacy. Tracking-pixel-sized images (≤2px) stay stripped even
-// when allowed — no read-receipts over Access.
+// when allowed — no read-receipts over Access. Inline cid: images (WP 2.1)
+// are PARTS of the message, not remote fetches: they render outside the
+// consent gate and are excluded from the blocked-image count.
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
   if (node.tagName === "A") {
     node.setAttribute("target", "_blank");
@@ -99,17 +103,111 @@ function stripTrackingPixels(html: string): string {
   }
 }
 
+/* ---- WP 2.1: inline cid: images, spliced client-side ---- */
+
+/** The seam carries the inline-image tier? */
+const canInlineImages = computed(() => typeof getBackend().getMessageInlineImages === "function");
+
+/** cid → blob-object URL for the open record (revoked on selection change). */
+const cidImages = ref<Record<string, string>>({});
+
+function revokeCidImages() {
+  for (const url of Object.values(cidImages.value)) URL.revokeObjectURL(url);
+  cidImages.value = {};
+}
+
+watch(
+  () => [mail.selectedId, mail.selectedDetail?.body] as const,
+  async ([id]) => {
+    const detail = mail.selectedDetail;
+    revokeCidImages();
+    if (!detail || !canInlineImages.value || mail.selectedId !== id) return;
+    if (!/src=["']cid:/i.test(rawBodyHtml(detail))) return;
+    const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+    try {
+      const images = await getBackend().getMessageInlineImages!(detail.id, folderPath);
+      if (mail.selectedId !== detail.id) return; // the reader moved on
+      const map: Record<string, string> = {};
+      for (const [cid, bytes] of Object.entries(images)) {
+        const buffer = new ArrayBuffer(bytes.byteLength);
+        new Uint8Array(buffer).set(bytes);
+        map[cid] = URL.createObjectURL(new Blob([buffer]));
+      }
+      cidImages.value = map;
+    } catch {
+      /* no splice — the body renders its alt texts; honest */
+    }
+  },
+  { immediate: true },
+);
+
+/** Blocked mode: every non-cid image goes (the consent gate); cid: hrefs
+ *  never survive as links. Allowed mode: tracking pixels go instead. */
+function consentPass(html: string): string {
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    for (const img of [...doc.querySelectorAll("img")]) {
+      const src = (img.getAttribute("src") ?? "").trim();
+      if (!/^cid:/i.test(src)) img.remove();
+    }
+    for (const a of [...doc.querySelectorAll("a[href]")]) {
+      if (/^cid:/i.test((a.getAttribute("href") ?? "").trim())) a.removeAttribute("href");
+    }
+    return doc.body.innerHTML;
+  } catch {
+    return html;
+  }
+}
+
+/** Post-sanitize splice: img[src^="cid:"] → blob URLs. A missing part gets
+ *  a data marker — the sheet renders a broken indicator for it. */
+function spliceCidImages(html: string): string {
+  if (!Object.keys(cidImages.value).length && !html.includes("cid:")) return html;
+  try {
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    let touched = false;
+    for (const img of [...doc.querySelectorAll("img")]) {
+      const src = (img.getAttribute("src") ?? "").trim();
+      if (!/^cid:/i.test(src)) continue;
+      touched = true;
+      const cid = src.slice(4).replace(/^<|>$/g, "");
+      const url = cidImages.value[cid];
+      if (url) {
+        img.setAttribute("src", url);
+        // Marked: an inline part is message content, not a remote pixel —
+        // the loaded-pixel stripper must never eat it.
+        img.setAttribute("data-cid-spliced", cid);
+        img.removeAttribute("data-cid-missing");
+      } else {
+        img.removeAttribute("src");
+        img.setAttribute("data-cid-missing", cid);
+      }
+    }
+    return touched ? doc.body.innerHTML : html;
+  } catch {
+    return html;
+  }
+}
+
 const bodyHtml = computed(() => {
   const detail = mail.selectedDetail;
   if (!detail) return "";
   const raw = rawBodyHtml(detail);
   const sanitized = DOMPurify.sanitize(raw, {
-    FORBID_TAGS: remoteImages.value === "allowed" ? ["style", "form", "input"] : ["img", "style", "form", "input"],
+    // img passes the sanitizer; the consent pass below strips every
+    // non-cid image when remote images are not allowed. cid: URIs are
+    // only meaningful on img src — hrefs are cleaned in the same pass.
+    FORBID_TAGS: ["style", "form", "input"],
     FORBID_ATTR: ["style", "srcset"],
-    ALLOWED_URI_REGEXP: /^(?:https?|mailto):/i,
+    ALLOWED_URI_REGEXP: /^(?:https?|mailto|cid):/i,
   });
-  return remoteImages.value === "allowed" ? stripTrackingPixels(sanitized) : sanitized;
+  let html = remoteImages.value === "allowed" ? stripTrackingPixels(sanitized) : consentPass(sanitized);
+  html = spliceCidImages(html);
+  return html;
 });
+
+/** Agate note for inline parts the raw source didn't carry. */
+const cidMissingVisible = computed(() => /<img [^>]*data-cid-missing/i.test(bodyHtml.value));
 
 /* Pixels that only reveal their size on load (no width/height attributes)
  * are removed after the render pass — the sheet never keeps them visible. */
@@ -119,6 +217,8 @@ function stripLoadedPixels() {
   const article = sheetRef.value;
   if (!article) return;
   for (const img of [...article.querySelectorAll("img")]) {
+    // cid: parts are message content, not remote pixels — never stripped.
+    if (img.hasAttribute("data-cid-missing") || img.hasAttribute("data-cid-spliced")) continue;
     const check = () => {
       if (img.isConnected && img.naturalWidth > 0 && img.naturalWidth <= 2 && img.naturalHeight > 0 && img.naturalHeight <= 2) {
         img.remove();
@@ -228,6 +328,8 @@ const isDraftRecord = computed(() => mail.selectedIsDraft);
 /** The seam carries the read-for-export tier? */
 const canExport = computed(() => typeof getBackend().getMessageSource === "function");
 const canDownload = computed(() => typeof getBackend().getAttachment === "function");
+/** WP 2.2/2.3: the seam carries the raw-headers tier? */
+const canHeaders = computed(() => typeof getBackend().getMessageHeaders === "function");
 
 const exporting = ref(false);
 const downloadingName = ref<string | null>(null);
@@ -305,6 +407,199 @@ async function downloadAttachment(attachment: AttachmentInfo) {
   }
 }
 
+/* ---- WP 2.5: inline previews + Save all ---- */
+
+interface Preview {
+  name: string;
+  contentType: string;
+  url: string;
+}
+const preview = ref<Preview | null>(null);
+const previewOverlay = ref<HTMLElement | null>(null);
+
+const isPreviewable = (attachment: AttachmentInfo): boolean =>
+  /^(image\/|application\/pdf)/i.test(attachment.contentType ?? "");
+
+async function openPreview(attachment: AttachmentInfo) {
+  const detail = mail.selectedDetail;
+  if (!detail || !canDownload.value || preview.value) return;
+  if ((attachment.size ?? 0) > DOWNLOAD_MAX_BYTES) {
+    toast.err(`“${attachment.name}” is over the 25 MB preview limit — download it instead.`);
+    return;
+  }
+  downloadingName.value = attachment.name;
+  try {
+    const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+    const { bytes } = await getBackend().getAttachment!(detail.id, folderPath, attachment);
+    const buffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(buffer).set(bytes);
+    const url = URL.createObjectURL(
+      new Blob([buffer], { type: attachment.contentType || "application/octet-stream" }),
+    );
+    preview.value = {
+      name: attachment.name,
+      contentType: attachment.contentType || "application/octet-stream",
+      url,
+    };
+    void nextTick(() => previewOverlay.value?.focus());
+  } catch (cause) {
+    toast.err(cause instanceof Error ? cause.message : "The preview could not be read.");
+  } finally {
+    downloadingName.value = null;
+  }
+}
+
+function closePreview() {
+  if (preview.value) URL.revokeObjectURL(preview.value.url);
+  preview.value = null;
+}
+
+/** "Save all": one getAttachment loop at a time (the single downloading
+ *  guard stays), reusing the cached raw source. Oversize files are skipped
+ *  with an honest note; a failure names the file and stops. */
+const saveAllBusy = ref(false);
+
+async function saveAllAttachments() {
+  const detail = mail.selectedDetail;
+  if (!detail || !canDownload.value || saveAllBusy.value) return;
+  const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+  const attachments = detail.attachments;
+  if (attachments.length === 0) return;
+  saveAllBusy.value = true;
+  let saved = 0;
+  let skipped = 0;
+  try {
+    for (const attachment of attachments) {
+      if ((attachment.size ?? 0) > DOWNLOAD_MAX_BYTES) {
+        skipped += 1;
+        continue;
+      }
+      downloadingName.value = attachment.name;
+      const { bytes } = await getBackend().getAttachment!(detail.id, folderPath, attachment);
+      saveBlob(
+        bytes,
+        sanitizeFilename(attachment.name, "attachment"),
+        attachment.contentType || "application/octet-stream",
+      );
+      saved += 1;
+    }
+    if (saved > 0) toast.ok(`Saved ${saved} attachment${saved === 1 ? "" : "s"}`);
+    if (skipped > 0) toast.err(`${skipped} over the 25 MB limit — use Thunderbird for ${skipped === 1 ? "it" : "them"}.`);
+  } catch (cause) {
+    toast.err(
+      `${downloadingName.value ?? "An attachment"} failed: ${cause instanceof Error ? cause.message : "read error"}`,
+    );
+  } finally {
+    downloadingName.value = null;
+    saveAllBusy.value = false;
+  }
+}
+
+/* ---- WP 2.7: read-only .ics invite cards ---- */
+
+const icsSummaries = ref<Map<string, IcsSummary | null>>(new Map());
+
+watch(
+  () => mail.selectedDetail?.attachments,
+  async (attachments) => {
+    const detail = mail.selectedDetail;
+    icsSummaries.value = new Map();
+    if (!detail || !canDownload.value) return;
+    const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+    for (const attachment of attachments ?? []) {
+      if ((attachment.contentType ?? "").toLowerCase() !== "text/calendar") continue;
+      try {
+        const { bytes } = await getBackend().getAttachment!(detail.id, folderPath, attachment);
+        if (mail.selectedId !== detail.id) return; // moved on
+        icsSummaries.value.set(attachment.name, parseIcsSummary(bytes));
+      } catch {
+        icsSummaries.value.set(attachment.name, null);
+      }
+    }
+  },
+  { immediate: true },
+);
+
+/* ---- WP 2.2: List-Unsubscribe routes ---- */
+
+const unsubscribe = computed(() => mail.headersFor(mail.selectedId)?.unsubscribe);
+
+/** mailto route → a prefilled DRAFT (never a send — Talaria drafts only). */
+function unsubscribeByMail() {
+  const mailto = unsubscribe.value?.mailto;
+  if (!mailto || !compose.entryVisible) return;
+  const address = mailto.replace(/^mailto:/i, "").split("?")[0]!.trim();
+  if (!address) return;
+  compose.openNew();
+  if (!compose.open) return;
+  compose.to = [{ name: "", email: address }];
+  compose.subject = "unsubscribe";
+  compose.body = "<p>unsubscribe</p>";
+  compose.markDirty();
+}
+
+function unsubscribeByLink() {
+  const url = unsubscribe.value?.https;
+  if (!url) return;
+  window.open(url, "_blank", "noopener");
+}
+
+/* ---- WP 2.3: the raw-headers viewer ---- */
+
+const headersText = computed(() => mail.headersFor(mail.selectedId)?.headers ?? "");
+
+async function copyHeaders() {
+  if (!headersText.value) return;
+  try {
+    await navigator.clipboard.writeText(headersText.value);
+    toast.ok("Headers copied");
+  } catch {
+    toast.err("The clipboard refused this copy — select the text instead.");
+  }
+}
+
+/* ---- WP 2.4: the raw-source viewer ---- */
+
+const sourceOpen = ref(false);
+const sourceText = ref("");
+const sourceLoading = ref(false);
+const sourceError = ref<string | null>(null);
+const sourceOverlay = ref<HTMLElement | null>(null);
+
+async function openSource() {
+  const detail = mail.selectedDetail;
+  if (!detail || !canExport.value || sourceOpen.value) return;
+  sourceOpen.value = true;
+  sourceLoading.value = true;
+  sourceError.value = null;
+  try {
+    const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+    const { bytes } = await getBackend().getMessageSource!(detail.id, folderPath);
+    sourceText.value = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  } catch (cause) {
+    sourceError.value = cause instanceof Error ? cause.message : "The source could not be read.";
+  } finally {
+    sourceLoading.value = false;
+  }
+  // Focus the overlay so ITS Escape closes it before the app-level guard.
+  void nextTick(() => sourceOverlay.value?.focus());
+}
+
+function closeSource() {
+  sourceOpen.value = false;
+  sourceText.value = "";
+}
+
+async function copySource() {
+  if (!sourceText.value) return;
+  try {
+    await navigator.clipboard.writeText(sourceText.value);
+    toast.ok("Source copied");
+  } catch {
+    toast.err("The clipboard refused this copy — select the text instead.");
+  }
+}
+
 /** Print: the sheet only (dedicated print CSS isolates it from the chrome). */
 function printSheet() {
   window.print();
@@ -312,7 +607,7 @@ function printSheet() {
 </script>
 
 <template>
-  <section class="flex min-h-0 min-w-0 flex-1 bg-base-200 md:border-l md:border-base-300" aria-label="Message reader">
+  <section class="flex min-h-0 min-w-0 flex-1 bg-base-200" aria-label="Message reader">
     <!-- nothing selected -->
     <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
       <IconGlyph name="book" :size="28" class="text-base-content/55" />
@@ -394,6 +689,21 @@ function printSheet() {
               <span class="hidden md:inline">{{ isFlagged ? "Unflag" : "Flag" }}</span>
             </button>
             <MoveMenu :items="currentRef" />
+            <!-- WP 4.1: tag editing beside the filing picker -->
+            <TagPicker :items="currentRef" :disabled="mail.writeBusy" />
+            <!-- WP 7.2: delete to Trash — reversible, undo from the slip;
+                 hidden in the Discarded scopes (one semantics per surface) -->
+            <button
+              v-if="mail.canDelete && !accounts.scopeIsDiscarded"
+              class="btn btn-ghost btn-sm gap-1 px-2 hover:text-error"
+              title="Delete — moves to Trash (undo from the slip)"
+              aria-label="Delete this record (moves to Trash)"
+              :disabled="mail.writeBusy"
+              @click="mail.deleteItems(currentRef)"
+            >
+              <IconGlyph name="trash" :size="14" />
+              <span class="hidden md:inline">Delete</span>
+            </button>
           </template>
 
           <!-- W2 drafts: reply / reply-all / forward — the composer opens
@@ -429,7 +739,7 @@ function printSheet() {
             </button>
           </template>
 
-          <!-- Stage 2: export + print -->
+          <!-- Stage 2: export + source + print -->
           <span v-if="canExport" class="mx-1 h-5 w-px flex-none bg-base-300" aria-hidden="true" />
           <button
             v-if="canExport"
@@ -441,6 +751,16 @@ function printSheet() {
           >
             <IconGlyph name="download" :size="14" />
             <span class="hidden md:inline">Export</span>
+          </button>
+          <button
+            v-if="canExport"
+            class="btn btn-ghost btn-sm gap-1 px-2"
+            title="Read the exact RFC 2822 source in-app"
+            aria-label="View message source"
+            @click="openSource"
+          >
+            <IconGlyph name="book" :size="14" />
+            <span class="hidden md:inline">Source</span>
           </button>
           <button
             class="btn btn-ghost btn-sm gap-1 px-2"
@@ -490,6 +810,31 @@ function printSheet() {
           <span class="text-[12.5px] tabular text-base-content/70">{{ fullDate(mail.selectedDetail.date) }}</span>
         </div>
 
+        <!-- WP 2.2: the List-Unsubscribe routes (agate line under the meta
+             grid; the mailto route prefills a DRAFT — never a send) -->
+        <div v-if="unsubscribe" class="mt-2 flex flex-wrap items-center gap-2" role="note">
+          <span class="agate">Unsubscribe:</span>
+          <button
+            v-if="unsubscribe.https"
+            type="button"
+            class="btn btn-outline btn-xs h-6 min-h-6"
+            @click="unsubscribeByLink"
+          >
+            Open list page
+          </button>
+          <button
+            v-if="unsubscribe.mailto && compose.entryVisible"
+            type="button"
+            class="btn btn-outline btn-xs h-6 min-h-6"
+            @click="unsubscribeByMail"
+          >
+            Draft a leave note
+          </button>
+          <span v-if="unsubscribe.oneClick" class="agate text-base-content/55">
+            One-click unsubscribe needs a sending register — use the link or Thunderbird.
+          </span>
+        </div>
+
         <!-- seals + tags -->
         <div v-if="seals.length > 0 || mail.selectedDetail.tags.length" class="mt-3 flex flex-wrap items-center gap-1.5">
           <span
@@ -511,6 +856,25 @@ function printSheet() {
           </span>
         </div>
 
+        <!-- WP 2.3: headers as received (escaped text, never v-html) -->
+        <details v-if="canHeaders && headersText" class="mt-3 print:hidden">
+          <summary class="flex w-fit cursor-pointer list-none items-center gap-1.5 agate hover:text-base-content">
+            <IconGlyph name="chevron-down" :size="12" />
+            Headers as received
+          </summary>
+          <div class="mt-1.5 rounded-field border border-base-300 bg-base-200 p-2">
+            <pre class="agate overflow-x-auto whitespace-pre">{{ headersText }}</pre>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs mt-1.5"
+              @click="copyHeaders"
+            >
+              <IconGlyph name="check" :size="12" />
+              Copy
+            </button>
+          </div>
+        </details>
+
         <hr class="my-4 border-base-300" />
 
         <!-- Stage 2: the remote-image consent card -->
@@ -530,6 +894,10 @@ function printSheet() {
         <!-- body -->
         <div class="register-prose" v-html="bodyHtml" />
 
+        <p v-if="cidMissingVisible" class="agate mt-2 text-base-content/55" role="note">
+          Some inline images could not be recovered from this copy of the message.
+        </p>
+
         <div v-if="mail.selectedDetail.bodyTruncated" class="mt-4 flex items-center gap-2 print:hidden">
           <p class="agate">{{ mail.bodyError ?? "This record is truncated." }}</p>
           <button
@@ -546,32 +914,103 @@ function printSheet() {
 
         <!-- attachments inventory (Stage 2: entries download via raw-source extraction) -->
         <div v-if="mail.selectedDetail.attachments.length > 0" class="mt-6 border-t border-base-300 pt-3">
-          <h3 class="text-[12px] font-semibold">Attachments</h3>
+          <div class="flex items-baseline gap-2">
+            <h3 class="text-[12px] font-semibold">Attachments</h3>
+            <button
+              v-if="canDownload && mail.selectedDetail.attachments.length > 1"
+              type="button"
+              class="btn btn-ghost btn-xs ml-auto"
+              :disabled="saveAllBusy"
+              @click="saveAllAttachments"
+            >
+              <IconGlyph
+                name="download"
+                :size="12"
+                :class="saveAllBusy ? 'animate-spin' : ''"
+              />
+              {{ saveAllBusy ? "Saving…" : "Save all" }}
+            </button>
+          </div>
           <ul class="mt-2 space-y-1">
             <li
               v-for="attachment in mail.selectedDetail.attachments"
               :key="attachment.part ?? attachment.name"
-              class="group flex items-center gap-2 text-[12.5px]"
             >
-              <IconGlyph name="paperclip" :size="13" class="text-base-content/55" />
-              <span class="truncate font-medium">{{ attachment.name }}</span>
-              <span class="agate flex-none">{{ byteSize(attachment.size) }}</span>
-              <span v-if="attachment.contentType" class="agate flex-none hidden md:inline">{{ attachment.contentType }}</span>
-              <button
-                v-if="canDownload"
-                class="btn btn-ghost btn-xs btn-circle ml-auto flex-none opacity-0 group-hover:opacity-100 focus:opacity-100 print:hidden"
-                :class="downloadingName === attachment.name ? 'opacity-100' : ''"
-                :title="downloadingName === attachment.name ? `Saving ${attachment.name}…` : `Download ${attachment.name}`"
-                :aria-label="`Download ${attachment.name}`"
-                :disabled="downloadingName !== null"
-                @click="downloadAttachment(attachment)"
+              <!-- WP 2.7: the read-only .ics invite card -->
+              <div
+                v-if="(attachment.contentType ?? '').toLowerCase() === 'text/calendar' && icsSummaries.get(attachment.name)"
+                class="rounded-field border border-base-300 bg-base-200 px-3 py-2"
               >
-                <IconGlyph
-                  :name="downloadingName === attachment.name ? 'refresh' : 'download'"
-                  :size="13"
-                  :class="downloadingName === attachment.name ? 'animate-spin' : ''"
-                />
-              </button>
+                <div class="flex items-center gap-2">
+                  <IconGlyph name="calendar" :size="15" class="flex-none text-base-content/70" />
+                  <span class="min-w-0 flex-1 truncate text-[12.5px] font-semibold">
+                    {{ icsSummaries.get(attachment.name)?.summary || attachment.name }}
+                  </span>
+                  <span
+                    v-if="icsSummaries.get(attachment.name)?.recurring"
+                    class="badge badge-ghost badge-sm agate flex-none !font-normal"
+                  >
+                    recurring
+                  </span>
+                  <button
+                    v-if="canDownload"
+                    type="button"
+                    class="btn btn-ghost btn-xs btn-circle flex-none print:hidden"
+                    :aria-label="`Save ${attachment.name}`"
+                    :disabled="downloadingName !== null"
+                    @click="downloadAttachment(attachment)"
+                  >
+                    <IconGlyph name="download" :size="13" />
+                  </button>
+                </div>
+                <p class="agate mt-1">
+                  <template v-if="icsSummaries.get(attachment.name)?.dtStart">
+                    {{ icsSummaries.get(attachment.name)!.dtStart }}<template v-if="icsSummaries.get(attachment.name)?.dtEnd"> – {{ icsSummaries.get(attachment.name)!.dtEnd }}</template>
+                  </template>
+                  <template v-if="icsSummaries.get(attachment.name)?.location">
+                    · {{ icsSummaries.get(attachment.name)!.location }}
+                  </template>
+                </p>
+                <p class="agate mt-0.5 text-base-content/55">Import into Thunderbird to respond.</p>
+              </div>
+
+              <!-- generic attachment row -->
+              <div v-else class="group flex items-center gap-2 text-[12.5px]">
+                <IconGlyph name="paperclip" :size="13" class="text-base-content/55" />
+                <span class="truncate font-medium">{{ attachment.name }}</span>
+                <span class="agate flex-none">{{ byteSize(attachment.size) }}</span>
+                <span v-if="attachment.contentType" class="agate flex-none hidden md:inline">{{ attachment.contentType }}</span>
+                <span class="ml-auto flex flex-none items-center gap-0.5 print:hidden">
+                  <button
+                    v-if="canDownload && isPreviewable(attachment)"
+                    type="button"
+                    class="btn btn-ghost btn-xs btn-circle opacity-0 group-hover:opacity-100 focus:opacity-100"
+                    :class="downloadingName === attachment.name ? 'opacity-100' : ''"
+                    :title="`Preview ${attachment.name}`"
+                    :aria-label="`Preview ${attachment.name}`"
+                    :disabled="downloadingName !== null"
+                    @click="openPreview(attachment)"
+                  >
+                    <IconGlyph name="image" :size="13" />
+                  </button>
+                  <button
+                    v-if="canDownload"
+                    type="button"
+                    class="btn btn-ghost btn-xs btn-circle opacity-0 group-hover:opacity-100 focus:opacity-100"
+                    :class="downloadingName === attachment.name ? 'opacity-100' : ''"
+                    :title="downloadingName === attachment.name ? `Saving ${attachment.name}…` : `Download ${attachment.name}`"
+                    :aria-label="`Download ${attachment.name}`"
+                    :disabled="downloadingName !== null"
+                    @click="downloadAttachment(attachment)"
+                  >
+                    <IconGlyph
+                      :name="downloadingName === attachment.name ? 'refresh' : 'download'"
+                      :size="13"
+                      :class="downloadingName === attachment.name ? 'animate-spin' : ''"
+                    />
+                  </button>
+                </span>
+              </div>
             </li>
           </ul>
           <p class="agate mt-2">
@@ -582,5 +1021,109 @@ function printSheet() {
         </div>
       </div>
     </article>
+
+    <!-- WP 2.4: the raw-source overlay sheet -->
+    <Teleport to="body">
+      <div
+        v-if="sourceOpen"
+        ref="sourceOverlay"
+        tabindex="-1"
+        class="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(8,14,22,0.45)] p-4 outline-none print:hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Message source"
+        @click.self="closeSource"
+        @keydown.esc.prevent.stop="closeSource"
+      >
+        <div class="flex h-full max-h-[85vh] w-full max-w-[900px] flex-col overflow-hidden rounded-field border border-base-300 bg-base-100 shadow-[0_18px_56px_var(--sheet-shadow)]">
+          <div class="flex flex-none items-center gap-2 border-b border-base-300 px-4 py-2">
+            <h3 class="text-[13px] font-semibold">Message source</h3>
+            <span class="agate">Exact RFC 2822 source — {{ groupCount(sourceText.length) }} bytes</span>
+            <div class="ml-auto flex items-center gap-1">
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                :disabled="!sourceText"
+                @click="copySource"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs btn-circle"
+                aria-label="Close source viewer"
+                @click="closeSource"
+              >
+                <IconGlyph name="close" :size="13" />
+              </button>
+            </div>
+          </div>
+          <div class="min-h-0 flex-1 overflow-auto px-4 py-3">
+            <p v-if="sourceLoading" class="agate">Reading the source…</p>
+            <p v-else-if="sourceError" class="agate text-error">{{ sourceError }}</p>
+            <pre v-else class="agate overflow-x-auto whitespace-pre-wrap">{{ sourceText }}</pre>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- WP 2.5: the attachment preview overlay -->
+    <Teleport to="body">
+      <div
+        v-if="preview"
+        ref="previewOverlay"
+        tabindex="-1"
+        class="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(8,14,22,0.45)] p-4 outline-none print:hidden"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="`Preview of ${preview.name}`"
+        @click.self="closePreview"
+        @keydown.esc.prevent.stop="closePreview"
+      >
+        <div class="flex h-full max-h-[88vh] w-full max-w-[860px] flex-col overflow-hidden rounded-field border border-base-300 bg-base-100 shadow-[0_18px_56px_var(--sheet-shadow)]">
+          <div class="flex flex-none items-center gap-2 border-b border-base-300 px-4 py-2">
+            <IconGlyph name="paperclip" :size="14" class="text-base-content/70" />
+            <h3 class="min-w-0 truncate text-[13px] font-semibold">{{ preview.name }}</h3>
+            <span class="agate hidden md:inline">{{ preview.contentType }}</span>
+            <div class="ml-auto flex items-center gap-1">
+              <a
+                v-if="/pdf/i.test(preview.contentType)"
+                :href="preview.url"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-ghost btn-xs"
+              >
+                Open in new tab
+              </a>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs btn-circle"
+                aria-label="Close preview"
+                @click="closePreview"
+              >
+                <IconGlyph name="close" :size="13" />
+              </button>
+            </div>
+          </div>
+          <div class="flex min-h-0 flex-1 items-center justify-center overflow-auto bg-base-300/40 p-3">
+            <img
+              v-if="/^image\//i.test(preview.contentType)"
+              :src="preview.url"
+              :alt="preview.name"
+              class="max-h-full max-w-full object-contain"
+            />
+            <iframe
+              v-else
+              :src="preview.url"
+              class="h-full w-full rounded-field border border-base-300 bg-white"
+              :title="`PDF preview of ${preview.name}`"
+            />
+          </div>
+          <p v-if="/pdf/i.test(preview.contentType)" class="agate border-t border-base-300 px-4 py-1.5 text-base-content/55">
+            Hardened browsers sometimes refuse PDFs from object URLs — “Open in new tab” is the honest fallback.
+          </p>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>

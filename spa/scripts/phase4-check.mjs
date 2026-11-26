@@ -128,6 +128,56 @@ if (MODE === "mock") {
   await page.getByRole("tab", { name: "Register" }).first().click();
   await page.waitForTimeout(400);
   await shot(page, "mock-mail-agenda-docked-desktop");
+
+  // WP 6.1: the capability matrix card — renders from the mock's live
+  // mirror (send/deletes never enabled) and its legend matches the chip.
+  await page.getByRole("tab", { name: "Settings" }).first().click();
+  await page.waitForSelector("text=What this register may do", { timeout: 15_000 });
+  result.checks.mockCapabilityCard = true;
+  result.checks.mockCapabilityLegend = await page.isVisible("text=drafts enabled");
+  result.checks.mockCapabilityNoSend = !(await page.$$eval("li", (els) =>
+    els.some((el) => (el.textContent ?? "").includes("Send mail") && el.querySelector(".status-success")),
+  ));
+  result.checks.mockCapabilityDisabledNote = await page.isVisible("text=disabled in Thunderbird's add-on settings");
+
+  // WP 6.2: the agenda's honest chips render on the fixture days.
+  await page.getByRole("tab", { name: "Agenda" }).first().click();
+  await page.waitForFunction(() => document.body.innerText.includes("Today"), { timeout: 10_000 });
+  result.checks.mockAgendaChips = await page.evaluate(() => {
+    const text = document.body.innerText;
+    return {
+      tentative: text.includes("tentative"),
+      cancelled: text.includes("cancelled"),
+      free: text.includes("free"),
+      reminder: text.includes("reminder"),
+    };
+  });
+  await page.getByRole("tab", { name: "Register" }).first().click();
+
+  // WP 1.9: the "new since last visit" digest popover — a lastVisit two
+  // days back must surface the younger fixture rows from the TopBar folio.
+  // Seeded via addInitScript: a plain setItem would be re-stamped by the
+  // pagehide "visit left" bookkeeping during the reload itself.
+  await context.addInitScript(() => {
+    localStorage.setItem("talaria.lastVisit", new Date(Date.now() - 2 * 86_400_000).toISOString());
+  });
+  await page.reload({ waitUntil: "networkidle" });
+  await page.waitForSelector("[role=option]", { timeout: 20_000 });
+  await page.waitForTimeout(1_000);
+  result.checks.mockDigestBadge = await page.isVisible('[aria-label*="messages arrived since your last visit"]');
+  result.checks.mockDigestHeading = await page
+    .waitForFunction(
+      () => document.querySelector('div[role="menu"][aria-label="New since last visit"]') !== null,
+      { timeout: 8_000 },
+    )
+    .then(() =>
+      page.evaluate(
+        () =>
+          document.querySelector('div[role="menu"][aria-label="New since last visit"] p')?.textContent?.trim() ?? null,
+      ),
+    )
+    .catch(() => null);
+  await shot(page, "mock-digest-popover");
   await context.close();
 
   // mobile: stacked reader with thread + contacts + agenda

@@ -138,10 +138,34 @@ const rangeLabel = computed(() => {
               />
               <span class="agate w-[11em] flex-none whitespace-nowrap tabular">{{ timeRange(event.startDate, event.endDate, event.allDay) }}</span>
               <span class="min-w-0 flex-1">
-                <span class="block truncate text-[13px]" :class="event.allDay ? 'font-normal text-base-content/70' : 'font-semibold'">
+                <span
+                  class="block truncate text-[13px]"
+                  :class="[
+                    event.allDay ? 'font-normal text-base-content/70' : 'font-semibold',
+                    event.status === 'cancelled' ? 'line-through opacity-60' : '',
+                  ]"
+                >
                   {{ event.title }}
                 </span>
                 <span v-if="event.location" class="block truncate agate">{{ event.location }}</span>
+              </span>
+              <!-- WP 6.2: the honest event-state chips -->
+              <span v-if="event.status === 'cancelled'" class="badge badge-ghost badge-sm agate flex-none !font-normal" title="Cancelled">
+                cancelled
+              </span>
+              <span v-else-if="event.status === 'tentative'" class="badge badge-outline badge-sm agate flex-none gap-1 !font-normal" title="Tentative">
+                <span class="inline-block h-2 w-2 rounded-full border border-base-content/60" aria-hidden="true" />
+                tentative
+              </span>
+              <span v-if="event.showAs === 'free'" class="agate flex-none text-base-content/55" title="Free — blocks no time">
+                free
+              </span>
+              <span
+                v-if="event.reminders?.length"
+                class="agate flex-none tabular text-base-content/55"
+                :title="`Reminder ${event.reminders[0]} minutes before`"
+              >
+                reminder {{ event.reminders[0] }} min
               </span>
               <span v-if="event.isRecurring" class="flex flex-none items-center text-base-content/55" title="Recurring entry">
                 <IconGlyph name="repeat" :size="12" />

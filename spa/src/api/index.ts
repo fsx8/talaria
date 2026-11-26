@@ -17,6 +17,8 @@ export type {
   MessagePatch,
   UpdateResult,
   CreateFolderResult,
+  FilterRunResult,
+  FilterRule,
   BodyChunk,
   ComposeTarget,
   DraftFields,

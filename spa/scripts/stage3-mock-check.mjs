@@ -39,8 +39,12 @@ await page.keyboard.press("c");
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
 result.steps.composerOpens = true;
 result.steps.draftOnlyNotice = await page.isVisible('text=Drafts save to your mailbox — sending happens in Thunderbird or on your phone.');
-result.steps.noSendButton = (await page.$$eval(".compose-sheet button", (els) =>
-  els.filter((b) => /\bsend\b/i.test(b.textContent ?? "")).length)) === 0;
+// WP 7.1: pre-flip (the DEFAULT mock probe mirrors the live deployment),
+// no Send button exists. Post-flip the probe lists sendMail and the
+// button appears + works — asserted at the end of this file via the
+// talaria.mockTools override.
+result.steps.noSendButtonPreFlip = (await page.$$eval(".compose-sheet button", (els) =>
+  els.filter((b) => /^send\b/i.test(b.textContent?.trim() ?? "")).length)) === 0;
 
 await page.fill('[aria-label="To recipients"]', "mareike@sander-bauhaus.de");
 await page.keyboard.press("Enter");
@@ -204,10 +208,259 @@ result.steps.demoDraftClean = !result.steps.demoDraftBody.rawMarkdown && result.
 await page.keyboard.press("Escape"); // close without touching it
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
 
+/* ---- Tier 1 composer group (WP 5.1/5.2/5.3) ---- */
+import { writeFileSync } from "node:fs";
+import { join as joinPath } from "node:path";
+
+// 5.1: attach a file → save → reopen shows it in the composer list.
+const attachPath = "/tmp/opencode/stage3-attachment.txt";
+writeFileSync(attachPath, "Tier 1 demo attachment for the stage3 harness.");
+await page.keyboard.press("g");
+await page.keyboard.press("i");
+await page.waitForTimeout(1200);
+await page.keyboard.press("c");
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+await page.fill("#compose-subject", "Attachment harness draft");
+await page.setInputFiles('input[type="file"][multiple]', attachPath);
+await page.waitForTimeout(400);
+result.steps.attachListed = await page.isVisible("text=stage3-attachment.txt");
+await page.click('.compose-sheet button:has-text("Save draft")');
+await page.waitForSelector(".compose-sheet >> text=Draft saved", { timeout: 20_000 });
+const attachDraftId = true;
+result.steps.attachSaved = attachDraftId;
+await page.keyboard.press("Escape");
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+await page.keyboard.press("g");
+await page.keyboard.press("d");
+await page.waitForTimeout(1200);
+await page.locator("[role=option]", { hasText: "Attachment harness draft" }).first().click();
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
+result.steps.attachReopened = await page.isVisible("text=stage3-attachment.txt");
+await page.keyboard.press("Escape");
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+await page.waitForTimeout(600);
+
+// 5.1: forward prefills the original's attachments.
+await page.keyboard.press("g");
+await page.keyboard.press("i");
+await page.waitForTimeout(1200);
+await page.fill("#talaria-search", "second round of variants");
+await page.waitForTimeout(900);
+// click the MAIL row — the reply DRAFT ("To: …") also matches this search
+// and a drafts row re-opens the composer instead of the reader
+const mailRows = await page.$$("[role=option]");
+for (let i = 0; i < Math.min(mailRows.length, 6); i++) {
+  const label = ((await mailRows[i].textContent()) ?? "").trim();
+  if (label.startsWith("To: ")) continue;
+  await mailRows[i].click();
+  break;
+}
+await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
+await page.waitForTimeout(800);
+result.steps.forwardBtnPresent = await page.isVisible('article button[aria-label="Forward as a draft"]');
+if (!result.steps.forwardBtnPresent) {
+  result.steps.forwardDebug = await page.evaluate(() => ({
+    subject: document.querySelector("article.record-sheet h2")?.textContent?.trim(),
+    composerOpen: !!document.querySelector('[aria-label="Drafts composer"]'),
+    articlePresent: !!document.querySelector("article.record-sheet"),
+  }));
+} else {
+  await page.click('article button[aria-label="Forward as a draft"]');
+  await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 10_000 });
+  await page.waitForTimeout(2_000);
+  result.steps.forwardPrefillsAttachments = await page.isVisible("text=logo-varianten-r2.pdf");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+  await page.waitForTimeout(600);
+}
+// the search field still carries the forward step's query — clear it and
+// blur (the single-key shortcuts ignore keys typed into the search field)
+await page.fill("#talaria-search", "");
+await page.evaluate(() => (document.activeElement instanceof HTMLElement ? document.activeElement.blur() : null));
+await page.waitForTimeout(800);
+
+// 5.2: insert a data:image and an https link → save → reopen, both survive.
+const imagePath = "/tmp/opencode/stage3-inline.png";
+writeFileSync(imagePath, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
+await page.keyboard.press("g");
+await page.keyboard.press("i");
+await page.waitForTimeout(1200);
+await page.keyboard.press("c");
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+await page.fill("#compose-subject", "Rich body harness draft");
+await page.click(".compose-prose");
+await page.keyboard.type("Body with assets.");
+await page.setInputFiles('input[type="file"][accept="image/*"]', imagePath);
+await page.waitForTimeout(500);
+await page.click('button[aria-label="Insert link"]');
+await page.waitForTimeout(300);
+await page.fill('[aria-label="Link URL (https only)"]', "https://demo.talaria/notes");
+await page.keyboard.press("Enter");
+await page.waitForTimeout(300);
+await page.click('.compose-sheet button:has-text("Save draft")');
+await page.waitForSelector(".compose-sheet >> text=Draft saved", { timeout: 20_000 });
+await page.keyboard.press("Escape");
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+await page.keyboard.press("g");
+await page.keyboard.press("d");
+await page.waitForTimeout(1200);
+const richRow = page.locator("[role=option]", { hasText: "Rich body harness draft" }).first();
+if (!(await richRow.isVisible().catch(() => false))) {
+  result.steps.richDebug = {
+    rows: await page.$$eval("[role=option]", (els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 40))),
+    scope: await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim()),
+  };
+} else {
+  await richRow.click();
+  await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
+  await page.waitForTimeout(800);
+  result.steps.richReopenImage = (await page.$$eval(".compose-prose img", (els) => els.length)) > 0;
+  result.steps.richReopenImageIsData = await page.$$eval(".compose-prose img", (els) =>
+    els.some((i) => (i.getAttribute("src") ?? "").startsWith("data:image/")),
+  );
+  result.steps.richReopenLink = (await page.$$eval(".compose-prose a", (els) =>
+    els.filter((a) => (a.getAttribute("href") ?? "") === "https://demo.talaria/notes").length,
+  )) > 0;
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+  await page.waitForTimeout(600);
+}
+
+// 5.3: a plain-text draft round-trips as text.
+await page.keyboard.press("g");
+await page.keyboard.press("i");
+await page.waitForTimeout(1200);
+await page.keyboard.press("c");
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+result.steps.plainToggleOffered = await page.isVisible('[aria-label="Plain-text mode"]');
+await page.check('[aria-label="Plain-text mode"]');
+await page.waitForTimeout(300);
+result.steps.plainTextareaShown = await page.isVisible('[aria-label="Message body (plain text)"]');
+await page.fill("#compose-subject", "Plain harness draft");
+await page.fill('[aria-label="Message body (plain text)"]', "Line one of plain text.\nLine two — **not bold**.");
+await page.click('.compose-sheet button:has-text("Save draft")');
+await page.waitForSelector(".compose-sheet >> text=Draft saved", { timeout: 20_000 });
+await page.keyboard.press("Escape");
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+await page.keyboard.press("g");
+await page.keyboard.press("d");
+await page.waitForTimeout(1200);
+const plainRow = page.locator("[role=option]", { hasText: "Plain harness draft" }).first();
+if (!(await plainRow.isVisible().catch(() => false))) {
+  result.steps.plainDebug = {
+    rows: await page.$$eval("[role=option]", (els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 44))),
+    scope: await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim()),
+    composerOpen: await page.isVisible('[aria-label="Drafts composer"]'),
+    toasts: await page.$$eval(".toast", (els) => els.map((t) => t.textContent?.trim().slice(0, 60))),
+  };
+} else {
+  await plainRow.click();
+  await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
+  await page.waitForTimeout(800);
+  result.steps.plainReopenedAsTextarea = await page.isVisible('[aria-label="Message body (plain text)"]');
+  result.steps.plainReopenLocked = await page.$$eval('input[aria-label="Plain-text mode"]', (els) =>
+    els.every((el) => el.disabled),
+  );
+  result.steps.plainBodyVerbatim = await page.$eval(
+    '[aria-label="Message body (plain text)"]',
+    (el) => el.value.includes("**not bold**"),
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+}
+
 /* 9. settings: the composer toggle exists and works in mock */
 await page.goto("http://localhost:5173/settings", { waitUntil: "domcontentloaded" });
 await page.waitForSelector("text=Drafts composer", { timeout: 15_000 });
 result.steps.settingsTogglePresent = true;
+
+/* ---- Tier 1 WP 7.1: the probe-on send flow ----
+ * The DEFAULT probe fixture never lists sendMail (the honest live
+ * mirror); the talaria.mockTools localStorage override mirrors the Tier 3
+ * server flip so this harness can exercise the send pipeline offline. */
+const MOCK_LIVE_TOOLS_FOR_SEND = [
+  "listAccounts", "listFolders", "searchMessages", "getMessage", "getMessages",
+  "saveDraft", "listCalendars", "listEvents", "listCategories", "listTasks",
+  "listAddressBooks", "searchContacts", "getContact", "replyToMessage",
+  "forwardMessage", "getRecentMessages", "updateMessage", "createFolder",
+  "listFilters", "applyFilters", "getAccountAccess",
+];
+await page.evaluate((tools) => {
+  localStorage.setItem("talaria.mockTools", JSON.stringify([...tools, "sendMail"]));
+}, MOCK_LIVE_TOOLS_FOR_SEND);
+await page.goto("http://localhost:5173/", { waitUntil: "domcontentloaded" });
+await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.keyboard.press("c");
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+result.steps.sendButtonProbeOn = await page.isVisible('.compose-sheet button:has-text("Send")');
+result.steps.sendFooterCopy = await page.isVisible("text=Sending hands the message to Thunderbird's outbox");
+await page.fill('[aria-label="To recipients"]', "mareike@sander-bauhaus.de");
+await page.keyboard.press("Enter");
+await page.fill("#compose-subject", "Mock send pipeline");
+await page.click(".compose-prose");
+await page.keyboard.type("Sent through the mock sendMail.");
+await page.click('.compose-sheet button:has-text("Send")');
+await page.waitForSelector(".toast >> text=Sent ·", { timeout: 30_000 });
+result.steps.sendToast = true;
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+result.steps.sendClosesSheet = true;
+// the redundant draft was filed to Trash: scope into Trash, the row is there
+await page.locator("aside button", { hasText: "Trash" }).first().click();
+await page.waitForTimeout(1_200);
+result.steps.sendDraftInTrash = await page.isVisible('[role=option]:has-text("Mock send pipeline")');
+// a seeded provider-error fixture drives the honest failure state
+await page.locator("aside button", { hasText: "All mail" }).first().click();
+await page.waitForTimeout(1_000);
+await page.keyboard.press("c");
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+await page.fill('[aria-label="To recipients"]', "void@sander-bauhaus.de");
+await page.keyboard.press("Enter");
+await page.fill("#compose-subject", "Trigger the provider error");
+await page.click(".compose-prose");
+await page.keyboard.type("This must fail honestly.");
+await page.click('.compose-sheet button:has-text("Send")');
+await page.waitForSelector(".compose-sheet >> text=Send failed", { timeout: 30_000 });
+result.steps.providerErrorShown = await page.isVisible("text=550 mailbox unavailable");
+result.steps.providerErrorKeepsSheet = await page.isVisible('[aria-label="Drafts composer"]');
+await page.keyboard.press("Escape");
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+// restore the honest default probe for any later page load
+await page.evaluate(() => localStorage.removeItem("talaria.mockTools"));
+
+/* ---- Tier 1 WP 2.2/2.3: List-Unsubscribe + raw headers viewer ---- */
+await page.goto("http://localhost:5173", { waitUntil: "domcontentloaded" });
+await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.fill("#talaria-search", "weekly briefing");
+await page.waitForTimeout(900);
+await page.locator('[role=option]', { hasText: "weekly briefing" }).first().click();
+await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
+await page.waitForTimeout(1_200);
+
+// WP 2.2: the unsubscribe routes line — the one-click demo carries both a
+// link and a mailto route plus the honest one-click note.
+result.steps.unsubLine = await page.isVisible("article.record-sheet >> text=Unsubscribe:");
+result.steps.unsubLink = await page.isVisible('article.record-sheet button:has-text("Open list page")');
+result.steps.unsubMailto = await page.isVisible('article.record-sheet button:has-text("Draft a leave note")');
+result.steps.unsubOneClickNote = await page.isVisible("text=One-click unsubscribe needs a sending register");
+// The mailto click prefills a DRAFT (subject "unsubscribe") — no send.
+await page.click('article.record-sheet button:has-text("Draft a leave note")');
+await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 10_000 });
+result.steps.unsubDraftOpens = true;
+result.steps.unsubDraftSubject = (await page.$eval("#compose-subject", (el) => el.value)) === "unsubscribe";
+result.steps.unsubDraftBody = await page.isVisible('.compose-sheet >> text=unsubscribe');
+result.steps.unsubDraftNoSend = (await page.$$eval(".compose-sheet button", (els) =>
+  els.filter((b) => /\bsend\b/i.test(b.textContent ?? "")).length)) === 0;
+await page.keyboard.press("Escape");
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+
+// WP 2.3: "Headers as received" — expands, renders < literally, copy btn.
+await page.click('article.record-sheet summary:has-text("Headers as received")');
+await page.waitForTimeout(400);
+result.steps.headersExpanded = await page.isVisible("article.record-sheet pre");
+result.steps.headersAngleLiteral = await page.$$eval("article.record-sheet pre", (els) =>
+  (els[0]?.textContent ?? "").includes("<"),
+);
+result.steps.headersCopyButton = await page.isVisible('article.record-sheet button:has-text("Copy")');
 
 result.steps.errorsCount = errors.length;
 console.log(JSON.stringify(result, null, 1));

@@ -17,7 +17,8 @@
  * for every in-flight query.
  */
 
-import type { Account, Folder, SearchResult } from "../api/types";
+import type { Account, Folder, MessageSummary, SearchResult } from "../api/types";
+import { getBackend } from "../api";
 import { useAccountsStore } from "./accounts";
 import { useMailStore } from "./mail";
 
@@ -106,6 +107,84 @@ export function clearBootSnapshot(): void {
     localStorage.removeItem(STORAGE_KEY);
   } catch {
     /* ignore */
+  }
+}
+
+/* ---- WP 1.9: last-visit bookkeeping + the "new since last visit" digest ---- */
+
+const LAST_VISIT_KEY = "talaria.lastVisit";
+/** The digest never walks more than 30 days back (the tool's honest cap). */
+const DIGEST_MAX_DAYS = 30;
+
+/** The ISO instant of the previous visit, or null on a first visit. */
+export function loadLastVisit(): string | null {
+  try {
+    const raw = localStorage.getItem(LAST_VISIT_KEY);
+    if (!raw) return null;
+    const time = Date.parse(raw);
+    return Number.isNaN(time) ? null : new Date(time).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+/** Record "now" as the visit being left (called on visibility hidden). */
+export function stampLastVisit(): void {
+  try {
+    localStorage.setItem(LAST_VISIT_KEY, new Date().toISOString());
+  } catch {
+    /* storage unavailable — the digest simply never shows */
+  }
+}
+
+let visitListenerWired = false;
+
+/** Wire the visibility-hidden stamp once per page life. */
+export function trackLastVisit(): void {
+  if (visitListenerWired) return;
+  visitListenerWired = true;
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") stampLastVisit();
+  });
+  window.addEventListener("pagehide", stampLastVisit);
+}
+
+/** daysBack for the digest query: the whole absence + 1 day of slack,
+ *  capped at 30 ("> 30 d" visits get the newest 30 days and the popover
+ *  says so). Exported pure for the seam tests. */
+export function digestDaysBack(lastVisit: string, now = Date.now()): number {
+  const since = Math.max(0, now - Date.parse(lastVisit));
+  return Math.min(Math.floor(since / 86_400_000) + 1, DIGEST_MAX_DAYS);
+}
+
+/** True when the absence outran the cap — the popover labels the digest
+ *  "newest 30 days" instead of naming a day. */
+export function digestIsCapped(lastVisit: string, now = Date.now()): boolean {
+  return now - Date.parse(lastVisit) > DIGEST_MAX_DAYS * 86_400_000;
+}
+
+/**
+ * Fetch the "new since <lastVisit>" rows via the getRecentMessages seam
+ * (optional — backends without it answer with an empty digest). The rows
+ * render outside `mail.messages` on purpose: they never inherit the
+ * register's filter state.
+ */
+export async function loadRecentDigest(): Promise<{ rows: MessageSummary[]; lastVisit: string | null; capped: boolean }> {
+  const lastVisit = loadLastVisit();
+  if (!lastVisit) return { rows: [], lastVisit: null, capped: false };
+  const backend = getBackend();
+  if (typeof backend.getRecentMessages !== "function") {
+    return { rows: [], lastVisit, capped: false };
+  }
+  try {
+    const result = await backend.getRecentMessages({
+      daysBack: digestDaysBack(lastVisit),
+      maxResults: 50,
+    });
+    const rows = result.messages.filter((m) => m.date > lastVisit);
+    return { rows, lastVisit, capped: digestIsCapped(lastVisit) };
+  } catch {
+    return { rows: [], lastVisit, capped: false };
   }
 }
 

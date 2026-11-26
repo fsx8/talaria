@@ -28,6 +28,8 @@ const groups: Array<{ title: string; rows: Row[] }> = [
       { keys: ["X"], label: "Toggle batch selection on the row" },
       { keys: ["F"], label: "Flag / unflag the record" },
       { keys: ["M"], label: "Open the move menu" },
+      { keys: ["#"], label: "Delete — moves to Trash (undo from the slip)" },
+      { keys: ["Del"], label: "Delete — same as #" },
     ],
   },
   {

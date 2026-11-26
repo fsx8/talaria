@@ -68,18 +68,26 @@ package), vite 8, pinia 4, web-push 4 (ESM — named imports only),
 playwright-core 1.65.1 (CI image pinned to the matching
 v1.65.1-noble).
 
-## Security posture — do not weaken
+## Security posture — Tier 1 (owner decision 2026-11-24) supersedes the older "no send" lines
 
 - The addon's write-tool gate lives in the TB profile's `user.js`
   (`extensions.commonpost-mcp.disabledTools`, JSON array with `\"` escaping;
-  applies at TB start). **Enabled: `updateMessage`, `createFolder`,
-  `applyFilters`, `saveDraft`, `replyToMessage`, `forwardMessage`. Disabled:
-  `sendMail`, all deletions (`deleteMessages`/`emptyTrash`/`emptyJunk`/
-  `deleteFolder`), folder rename/move, filter/contact/calendar/task writes,
+  applies at TB start). **Enabled today: `updateMessage` (incl. `trash` and
+  tag fields), `createFolder`, `applyFilters`, `saveDraft`,
+  `replyToMessage`, `forwardMessage`. Disabled until the Tier 3 flip:
+  `sendMail`, `deleteMessages`, `emptyTrash`, `emptyJunk`, `deleteFolder`,
+  folder rename/move, filter/contact/calendar/task writes,
   `displayMessage`.**
-- **`sendMail` must never be enabled** — Talaria composes drafts only;
-  sending happens in Thunderbird or on the phone. The composer has no Send
-  button (asserted in tests).
+- **Send and delete are product features now, gated TWICE.** The server
+  gate comes first (the `user.js` disabledTools list + the addon's
+  skipReview block — the Tier 3 flip); the UI gate is the `tools/list`
+  probe: every send/delete affordance renders only where the probe lists
+  the tool, and the seam's safety tests assert the DEFAULT mock probe
+  never lists them. Because `updateMessage { trash: true }` is enabled
+  TODAY, delete-to-Trash ships without any flip; direct send (WP 7.1)
+  ships probe-hidden and only works after the Tier 3 flip is verified
+  live. The sidecar refuses `replyToMessage`/`forwardMessage` outright
+  (upstream hang) — listed ≠ callable.
 - `COMMONPOST_MCP_TOKEN` (stable token, 64-hex) lives in your compose
   `.env` + the TB profile pref — **never print, never commit, never embed in
   the SPA**. Real account URIs/addresses never get committed either — the

@@ -191,5 +191,59 @@ await page.click('label:has-text("Show move & organize controls") input');
 await page.waitForTimeout(400);
 
 result.folioUnread.end = await folioText();
+
+/* ---- Tier 1 WP 7.2: one real delete round-trip — trash, verify in the
+ * Discarded register (a scoped search), restore. Rides the always-enabled
+ * updateMessage trash flag; the entry ends back where it started. ---- */
+try {
+  // Find (or create) a throwaway entry IN the test folder via one search.
+  const inFolder = await api("searchMessages", {
+    query: "",
+    folderPath: TEST_PATH,
+    maxResults: 5,
+    fields: ["date", "subject"],
+  });
+  if (inFolder.totalMatches === 0) {
+    // Nothing to trash here — copy a recent row in via a move round-trip:
+    // search the recent view, move the newest row into the test folder.
+    const recent = await api("searchMessages", {
+      query: "",
+      startDate: new Date(Math.floor((Date.now() - 14 * 86400000) / 3600000) * 3600000).toISOString(),
+      maxResults: 1,
+      fields: ["date", "subject"],
+    });
+    const seed = recent.messages[0];
+    if (!seed) throw new Error("no recent row to seed the trash round-trip");
+    await api("updateMessage", { messageIds: [seed.id], folderPath: seed.folderPath, moveTo: TEST_PATH });
+  }
+  const afterSeed = await api("searchMessages", { query: "", folderPath: TEST_PATH, maxResults: 5 });
+  const victim = afterSeed.messages[0];
+  result.steps.trashVictimFound = Boolean(victim);
+  if (victim) {
+    // The delete, through the same tool the UI rides.
+    await api("updateMessage", { messageIds: [victim.id], folderPath: victim.folderPath, trash: true });
+    // Verify in Trash via a scoped search (the stateless-addon rule: read
+    // back before trusting; IMAP settles can take a while — poll a bit).
+    const folders = await api("listFolders", {});
+    const trashPath = folders.find((f) => f.type === "trash")?.path;
+    let inTrash = false;
+    for (let attempt = 0; attempt < 6 && !inTrash; attempt++) {
+      await new Promise((r) => setTimeout(r, 4_000));
+      const trashRows = trashPath
+        ? await api("searchMessages", { query: "", folderPath: trashPath, maxResults: 50 })
+        : { messages: [] };
+      inTrash = trashRows.messages.some((m) => m.id === victim.id);
+    }
+    result.steps.trashVerifiedInTrash = inTrash;
+    // Restore: re-file from Trash back to the test folder.
+    if (inTrash && trashPath) {
+      await api("updateMessage", { messageIds: [victim.id], folderPath: trashPath, moveTo: TEST_PATH });
+      result.steps.trashRestored = true;
+    }
+  }
+} catch (err) {
+  result.errors.push("trash round-trip: " + String(err).slice(0, 120));
+}
+
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

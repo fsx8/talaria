@@ -6,7 +6,7 @@
 import { computed } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { listDate, parseAddress, senderName } from "../composables/format";
-import type { MessageSummary } from "../api";
+import type { GroupRow, MessageSummary } from "../api";
 import { useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
 
@@ -15,36 +15,89 @@ import { useMailStore } from "../stores/mail";
  * toggles (overlay — the row grid never shifts, the virtualizer keeps its
  * measurements) and, in batch mode, a leading checkbox column. Stage 3:
  * drafts-folder rows file under the recipient's name — the author of a
- * draft is always you.
+ * draft is always you. WP 1.2/1.6 add the agate extras (matched attachment
+ * names, ×N copies). WP 1.5 adds the compact group-row variant
+ * (conversations/senders modes — a group is not a message: no hover
+ * actions, no checkbox).
  */
 
-const props = defineProps<{ summary: MessageSummary; selected: boolean; derivedAttachments?: boolean }>();
+const props = defineProps<{
+  summary?: MessageSummary;
+  group?: GroupRow;
+  selected: boolean;
+  derivedAttachments?: boolean;
+}>();
 const emit = defineEmits<{ open: [] }>();
 
 const mail = useMailStore();
 const accounts = useAccountsStore();
 
-const isDraft = computed(() => accounts.folderByPath(props.summary.folderPath)?.kind === "drafts");
+const isDraft = computed(() =>
+  props.summary ? accounts.folderByPath(props.summary.folderPath)?.kind === "drafts" : false,
+);
 const line1 = computed(() => {
+  if (props.group) return props.group.label;
+  if (!props.summary) return "";
   if (isDraft.value) {
     const to = props.summary.recipients.trim();
     return to ? `To: ${parseAddress(to.split(/[,;]+/)[0]!.trim()).name}` : "To: (no recipient)";
   }
   return senderName(props.summary.author);
 });
-const dateLabel = computed(() => listDate(props.summary.date));
-const hasClip = computed(() => props.summary.hasAttachments ?? props.derivedAttachments);
+const dateLabel = computed(() => listDate(props.group?.latestDate ?? props.summary?.date ?? ""));
+const hasClip = computed(() =>
+  props.summary ? (props.summary.hasAttachments ?? props.derivedAttachments) : false,
+);
+
+/** WP 1.6: where the other copies live, resolved to folder names. */
+const copiesLabel = computed(() => {
+  const locs = props.summary?.dupLocations;
+  if (!locs || locs.length === 0) return null;
+  const names = locs.map((p) => accounts.folderByPath(p)?.name ?? p);
+  return { count: locs.length, names: names.join(", ") };
+});
 
 function toggleRead() {
+  if (!props.summary) return;
   mail.setRead([{ id: props.summary.id, folderPath: props.summary.folderPath }], !props.summary.read);
 }
 function toggleFlag() {
+  if (!props.summary) return;
   mail.setFlagged([{ id: props.summary.id, folderPath: props.summary.folderPath }], !props.summary.flagged);
 }
 </script>
 
 <template>
+  <!-- group row (WP 1.5): label · count · unread · latest date -->
+  <button
+    v-if="group"
+    class="register-row grid w-full grid-cols-[16px_1fr] gap-x-2 px-3 text-left"
+    :class="selected ? 'bg-base-300/70' : 'bg-transparent'"
+    role="option"
+    :aria-selected="selected"
+    @click="mail.openGroupLatest(group)"
+  >
+    <span class="flex justify-center pt-[7px]" aria-hidden="true">
+      <span v-if="group.unread > 0" class="unread-dot" />
+      <span v-else class="h-[7px] w-[7px]" />
+    </span>
+    <span class="min-w-0">
+      <span class="flex items-baseline gap-2">
+        <span
+          class="min-w-0 flex-1 truncate text-[13px] leading-[1.45]"
+          :class="group.unread > 0 ? 'font-semibold' : 'font-normal text-base-content/70'"
+        >{{ group.label }}</span>
+        <span class="badge badge-ghost badge-sm agate flex-none gap-1 !font-normal" :title="`${group.count} entries in this group`">
+          {{ group.count }}
+        </span>
+        <time class="agate flex-none" :datetime="group.latestDate">{{ dateLabel }}</time>
+      </span>
+      <span class="mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/55">{{ group.detail }}</span>
+    </span>
+  </button>
+
   <div
+    v-else-if="summary"
     class="group/row relative border-b border-base-300"
     :class="selected ? 'bg-base-300/70' : 'bg-transparent'"
     role="option"
@@ -109,19 +162,44 @@ function toggleFlag() {
           :class="summary.read ? 'font-normal text-base-content/70' : 'font-semibold'"
         >{{ summary.subject }}</span>
 
-        <!-- line 3: agate preview -->
-        <span class="row-preview mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/55">{{ summary.preview }}</span>
+        <!-- line 3: agate preview (+ matched attachments / copies, WP 1.2/1.6) -->
+        <span class="row-preview mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/55">
+          <template v-if="summary.matchedAttachments && summary.matchedAttachments.length > 0">
+            <IconGlyph name="paperclip" :size="10" class="mr-0.5 inline align-[-1px] text-base-content/55" />
+            Matched: {{ summary.matchedAttachments.map((a) => a.name).join(", ") }} — {{ summary.preview }}
+          </template>
+          <template v-else>{{ summary.preview }}</template>
+        </span>
+
+        <!-- WP 1.6: the copies line (explicit queries only — the field is
+             not requested on the default view, keeping its cache key) -->
+        <span
+          v-if="copiesLabel"
+          class="agate mt-0.5 block truncate text-[11.5px]"
+          :title="`Also filed under: ${copiesLabel.names}`"
+        >
+          ×{{ copiesLabel.count + 1 }} copies — also under {{ copiesLabel.names }}
+        </span>
       </span>
     </button>
 
     <!-- quick actions: hover overlay, right-aligned over the date slot.
-         Confirmation-free by design — both toggles are reversible.
-         32 px visuals with a ≥44 px touch ring (see .touch-target) —
-         quiet for the eye, honest for the thumb. -->
+         Confirmation-free by design — both toggles are reversible, and so
+         is delete (WP 7.2: Trash semantics + undo slip). Hidden entirely
+         in the Discarded scopes (WP 1.7). -->
     <div
-      v-if="mail.actionsVisible && !mail.selectMode"
+      v-if="mail.canDelete && !accounts.scopeIsDiscarded && !mail.selectMode"
       class="row-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100"
     >
+      <button
+        type="button"
+        class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px] text-base-content/60 hover:text-error"
+        title="Delete — moves to Trash (undo from the slip)"
+        aria-label="Delete entry (moves to Trash)"
+        @click.stop="mail.deleteItems([{ id: summary.id, folderPath: summary.folderPath }])"
+      >
+        <IconGlyph name="trash" :size="14" />
+      </button>
       <button
         type="button"
         class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px]"
