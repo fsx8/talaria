@@ -3,12 +3,15 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed } from "vue";
-import IconGlyph from "./IconGlyph.vue";
-import { listDate, parseAddress, senderName } from "../composables/format";
+import { computed, ref } from "vue";
+import IconGlyph, { type IconName } from "./IconGlyph.vue";
+import { listDate, parseAddress, selfRecipientKind, senderName } from "../composables/format";
+import { INITIAL_SWIPE, swipeMove, swipeShouldCommit, swipeTravel } from "../composables/swipe";
 import type { GroupRow, MessageSummary } from "../api";
 import { useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
+import { useSettingsStore } from "../stores/settings";
+import { useUiStore } from "../stores/ui";
 
 /**
  * One register row. W1 organize (Round 3): hover-revealed read/flag
@@ -27,14 +30,169 @@ const props = defineProps<{
   selected: boolean;
   derivedAttachments?: boolean;
 }>();
-const emit = defineEmits<{ open: [] }>();
+const emit = defineEmits<{
+  open: [];
+  context: [payload: { x: number; y: number; phone: boolean }];
+}>();
 
 const mail = useMailStore();
 const accounts = useAccountsStore();
+const settings = useSettingsStore();
+const ui = useUiStore();
+
+/* ---- WP 2.5/2.20: the row's phone gesture — ONE classifier owns it.
+ * Vertical scroll wins (touch-action: pan-y); the long-press owns the
+ * sub-8px hold; horizontal travel beyond engages the swipe. Every
+ * listener stays passive — no preventDefault needed with pan-y. ---- */
+
+const PRESS_MS = 550;
+let pressTimer: ReturnType<typeof setTimeout> | null = null;
+let snapTimer: ReturnType<typeof setTimeout> | null = null;
+const gestureStart = ref<{ x: number; y: number } | null>(null);
+
+/** The swipe tier needs the organize gates: actions visible, not in batch
+ *  selection, on the phone. The long-press menu stays outside this gate
+ *  (it degrades to copy/search in read-only mode). */
+const swipeActive = computed(() => ui.isPhone && !mail.selectMode && mail.actionsVisible);
+
+const swipe = ref(INITIAL_SWIPE);
+const snappingBack = ref(false);
+
+function cancelPressTimer() {
+  if (pressTimer) {
+    clearTimeout(pressTimer);
+    pressTimer = null;
+  }
+}
+
+function onTouchStart(event: TouchEvent) {
+  cancelPressTimer();
+  if (snapTimer) {
+    clearTimeout(snapTimer);
+    snapTimer = null;
+  }
+  snappingBack.value = false;
+  swipe.value = INITIAL_SWIPE;
+  gestureStart.value = null;
+  if (!ui.isPhone || event.touches.length !== 1) return;
+  const touch = event.touches[0]!;
+  gestureStart.value = { x: touch.clientX, y: touch.clientY };
+  const target = event.currentTarget as HTMLElement;
+  pressTimer = setTimeout(() => {
+    pressTimer = null;
+    target.focus?.();
+    const rect = target.getBoundingClientRect();
+    emit("context", { x: rect.left + rect.width / 2, y: rect.bottom, phone: true });
+  }, PRESS_MS);
+}
+
+function onTouchMove(event: TouchEvent) {
+  if (!gestureStart.value || event.touches.length !== 1) return;
+  const touch = event.touches[0]!;
+  const dx = touch.clientX - gestureStart.value.x;
+  const dy = touch.clientY - gestureStart.value.y;
+  if (!swipeActive.value) return;
+  const next = swipeMove(swipe.value, dx, dy);
+  if (next.engaged && !swipe.value.engaged) cancelPressTimer(); // the swipe owns the gesture now
+  swipe.value = next;
+}
+
+function releaseSwipe(committed: boolean) {
+  const state = swipe.value;
+  gestureStart.value = null;
+  cancelPressTimer();
+  if (state.engaged && swipeActive.value && committed && swipeShouldCommit(state.dx)) {
+    commitSwipe(state.dx);
+  } else if (state.engaged) {
+    // Snap back inside the motion rule (≤120 ms two-frame step).
+    snappingBack.value = true;
+    snapTimer = setTimeout(() => {
+      snapTimer = null;
+      snappingBack.value = false;
+    }, 140);
+  }
+  swipe.value = INITIAL_SWIPE;
+}
+
+function commitSwipe(dx: number) {
+  if (!props.summary) return;
+  const ref = { id: props.summary.id, folderPath: props.summary.folderPath };
+  if (dx > 0) {
+    void mail.setRead([ref], !props.summary.read);
+  } else {
+    void mail.archiveItems([ref]); // WP 2.10: fallback toast when no Archive
+  }
+}
+
+function onTouchEnd() {
+  releaseSwipe(true);
+}
+
+function onTouchCancel() {
+  releaseSwipe(false);
+}
+
+/** The tracked translate + the snap-back transition (never while tracking). */
+const swipeStyle = computed(() => {
+  if (!swipe.value.engaged) return snappingBack.value ? { transition: "transform 120ms steps(2, end)" } : {};
+  return { transform: `translateX(${swipeTravel(swipe.value.dx)}px)`, transition: "none" };
+});
+
+/** The reveal hint at the edge the swipe opens — neutral tint, no red. */
+const swipeHint = computed(() => {
+  if (!swipe.value.engaged) return null;
+  return swipe.value.dx > 0 ? (props.summary?.read ? "mail" : "mail-open") : "archive";
+});
+
+function onContextmenu(event: MouseEvent) {
+  (event.currentTarget as HTMLElement)?.focus?.();
+  emit("context", { x: event.clientX, y: event.clientY, phone: false });
+}
+
+/** Keyboard: Shift+F10 or the Menu key opens on the focused row. */
+function onRowKeydown(event: KeyboardEvent) {
+  const menuKey = event.key === "ContextMenu" || (event.key === "F10" && event.shiftKey);
+  if (!menuKey) return;
+  event.preventDefault();
+  const el = event.currentTarget as HTMLElement;
+  el?.focus?.();
+  const rect = el.getBoundingClientRect();
+  emit("context", { x: rect.left + rect.width / 2, y: rect.bottom, phone: ui.isPhone });
+}
 
 const isDraft = computed(() =>
   props.summary ? accounts.folderByPath(props.summary.folderPath)?.kind === "drafts" : false,
 );
+
+/** WP 2.7: shift-click on the checkbox checks the anchor→clicked range.
+ *  The click event (which carries shiftKey) fires BEFORE the change event —
+ *  remember the modifier there, act on the store in the change handler, and
+ *  let the store-driven :checked paint the result. */
+let checkboxShift = false;
+function onCheckboxClick(event: MouseEvent) {
+  checkboxShift = event.shiftKey;
+}
+function onCheckboxChange() {
+  if (!props.summary) return;
+  if (checkboxShift && mail.selectAnchorId) mail.checkRange(props.summary.id);
+  else mail.toggleChecked(props.summary.id);
+}
+
+/** WP 2.2: the provenance chip — only in the unified All-mail view with
+ *  more than one visible account; drafts rows skip it (they are yours). */
+const accountChip = computed(() => {
+  if (!props.summary || isDraft.value) return null;
+  if (accounts.scopeFolder !== null || accounts.visibleAccounts.length <= 1) return null;
+  const accountId = accounts.accountOfFolder(props.summary.folderPath);
+  return accounts.accounts.find((a) => a.id === accountId) ?? null;
+});
+
+/** WP 2.9: "To me" / "Cc me" — the record is addressed to one of the
+ *  user's own addresses. Quiet label, never a color code. */
+const selfBadge = computed(() => {
+  if (!props.summary || isDraft.value) return null;
+  return selfRecipientKind(props.summary.recipients, props.summary.ccList, accounts.selfAddresses);
+});
 const line1 = computed(() => {
   if (props.group) return props.group.label;
   if (!props.summary) return "";
@@ -56,6 +214,22 @@ const copiesLabel = computed(() => {
   const names = locs.map((p) => accounts.folderByPath(p)?.name ?? p);
   return { count: locs.length, names: names.join(", ") };
 });
+
+/* ---- WP 2.6: the drag payload — the row alone, or the whole checked
+ *  batch when the dragged row is itself checked (select mode). Carries
+ *  MessageRef pairs as application/x-talaria-rows with a text/plain
+ *  fallback; the rail's drop targets resolve and gate them. ---- */
+function onDragstart(event: DragEvent) {
+  if (!props.summary || ui.isPhone) return;
+  const draggedChecked = mail.checkedItems.some((item) => item.id === props.summary!.id);
+  const items = mail.selectMode && draggedChecked
+    ? mail.checkedItems
+    : [{ id: props.summary.id, folderPath: props.summary.folderPath }];
+  const payload = JSON.stringify({ items });
+  event.dataTransfer?.setData("application/x-talaria-rows", payload);
+  event.dataTransfer?.setData("text/plain", payload);
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+}
 
 function toggleRead() {
   if (!props.summary) return;
@@ -103,10 +277,32 @@ function toggleFlag() {
     role="option"
     :aria-selected="selected"
   >
+    <!-- the swipe reveal hint (WP 2.20): neutral tint, no red, on the
+         edge the gesture opens -->
+    <span
+      v-if="swipeHint"
+      class="swipe-hint"
+      :class="swipe.dx > 0 ? 'left-2' : 'right-2'"
+      aria-hidden="true"
+    >
+      <IconGlyph :name="swipeHint as IconName" :size="16" />
+    </span>
     <button
       class="register-row grid w-full gap-x-2 px-3 text-left"
       :class="mail.selectMode ? 'grid-cols-[16px_20px_1fr]' : 'grid-cols-[16px_1fr]'"
+      :data-row-id="summary.id"
+      :data-folder-path="summary.folderPath"
+      :data-sender-email="parseAddress(summary.author).email"
+      :draggable="!ui.isPhone"
+      :style="swipeStyle"
       @click="mail.selectMode ? mail.toggleChecked(summary.id) : emit('open')"
+      @contextmenu.prevent="onContextmenu"
+      @keydown="onRowKeydown"
+      @dragstart="onDragstart"
+      @touchstart.passive="onTouchStart"
+      @touchend.passive="onTouchEnd()"
+      @touchmove.passive="onTouchMove"
+      @touchcancel.passive="onTouchCancel()"
     >
       <!-- unread dot column -->
       <span class="flex justify-center pt-[6px]" aria-hidden="true">
@@ -125,18 +321,33 @@ function toggleFlag() {
           class="checkbox checkbox-primary checkbox-xs"
           :checked="mail.checkedIds.includes(summary.id)"
           :aria-label="mail.checkedIds.includes(summary.id) ? 'Remove from selection' : 'Add to selection'"
-          @change="mail.toggleChecked(summary.id)"
-          @click.stop
+          @click.stop="onCheckboxClick"
+          @change.stop="onCheckboxChange"
         />
       </span>
 
       <span class="min-w-0">
-        <!-- line 1: sender · date -->
+        <!-- line 1: [chip] sender [to-me] · date -->
         <span class="flex items-baseline gap-2">
+          <span
+            v-if="accountChip"
+            class="account-chip flex-none"
+            :style="{ background: `var(--acct-${accountChip.colorIndex})` }"
+            :title="`Filed under ${settings.accountLabel(accountChip)}`"
+          >
+            <span class="sr-only">Filed under {{ settings.accountLabel(accountChip) }}</span>
+          </span>
           <span
             class="min-w-0 flex-1 truncate text-[13px] leading-[1.45]"
             :class="summary.read ? 'font-normal text-base-content/70' : 'font-semibold'"
           >{{ line1 }}</span>
+          <span
+            v-if="selfBadge"
+            class="badge badge-ghost badge-sm agate flex-none !font-normal"
+            :title="selfBadge === 'to' ? 'Addressed to one of your addresses' : 'Your address is on the Cc line'"
+          >
+            {{ selfBadge === "to" ? "To me" : "Cc me" }}
+          </span>
           <span class="flex flex-none items-center gap-1.5">
             <IconGlyph
               v-if="summary.flagged"

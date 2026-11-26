@@ -1,0 +1,85 @@
+<script setup lang="ts">
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+import { ref } from "vue";
+import IconGlyph from "./IconGlyph.vue";
+
+/**
+ * WP 2.13: the search operator cheat-sheet — a quiet popover beside the
+ * search field (desktop and phone rows). No store, static copy: the five
+ * operators, AND-match, quoted phrases, and the agate pointer at the
+ * Search-scope setting. Escape closes and hands focus back to the trigger
+ * (the MoveMenu dropdown pattern).
+ */
+
+const root = ref<HTMLDetailsElement | null>(null);
+const trigger = ref<HTMLElement | null>(null);
+
+function close() {
+  root.value?.removeAttribute("open");
+  trigger.value?.focus();
+}
+
+function onKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && root.value?.open) {
+    event.preventDefault();
+    event.stopPropagation();
+    close();
+  }
+}
+
+const operators: Array<{ syntax: string; text: string }> = [
+  { syntax: "from:", text: "Filed by a sender — from:mareike or from:\"Full Name\"" },
+  { syntax: "to:", text: "Addressed to — to:vorstand@feldverein.org" },
+  { syntax: "cc:", text: "On the carbon copy — cc:ada@example.de" },
+  { syntax: "subject:", text: "In the subject line — subject:Rechnung" },
+  { syntax: "participant:@domain", text: "Anyone on the record from one domain" },
+];
+</script>
+
+<template>
+  <details
+    ref="root"
+    class="dropdown dropdown-end flex-none"
+    @keydown="onKeydown"
+  >
+    <summary
+      ref="trigger"
+      class="btn btn-ghost btn-xs btn-circle m-0.5 font-semibold"
+      title="Search operators"
+      aria-label="Search operators"
+      data-testid="operator-help-trigger"
+    >
+      ?
+    </summary>
+
+    <div
+      class="dropdown-content z-30 mt-1 w-[320px] rounded-field border border-base-300 bg-base-100 p-3 shadow-[0_8px_28px_var(--sheet-shadow)]"
+      role="dialog"
+      aria-label="Search operators"
+      data-testid="operator-help"
+    >
+      <p class="agate mb-2 font-semibold uppercase tracking-[0.08em]">Search operators</p>
+      <dl class="space-y-1.5">
+        <div v-for="op in operators" :key="op.syntax" class="flex items-baseline gap-2">
+          <dt class="w-[15ch] flex-none font-mono text-[11.5px] font-semibold text-primary">{{ op.syntax }}</dt>
+          <dd class="min-w-0 text-[12px] leading-snug text-base-content/75">{{ op.text }}</dd>
+        </div>
+        <div class="flex items-baseline gap-2">
+          <dt class="w-[15ch] flex-none font-mono text-[11.5px] font-semibold text-primary">words</dt>
+          <dd class="min-w-0 text-[12px] leading-snug text-base-content/75">Free text — every word must match (AND).</dd>
+        </div>
+        <div class="flex items-baseline gap-2">
+          <dt class="w-[15ch] flex-none font-mono text-[11.5px] font-semibold text-primary">"quoted"</dt>
+          <dd class="min-w-0 text-[12px] leading-snug text-base-content/75">Exact phrase — "Logo refresh".</dd>
+        </div>
+      </dl>
+      <p class="agate mt-2 border-t border-base-300 pt-1.5">
+        <IconGlyph name="folder" :size="11" class="mr-1 inline align-[-1px]" />
+        Typed queries are filed under the Search scope — Settings → Search.
+      </p>
+    </div>
+  </details>
+</template>

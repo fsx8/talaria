@@ -394,3 +394,115 @@ describe("newestNonDraft (WP 2.6)", () => {
     expect(newestNonDraft(rows)).toBeNull();
   });
 });
+
+/** WP 2.17 (Tier 2): the draft-conflict probe — the baseline is recorded on
+ *  open and after every save; a drifted server copy raises the conflict and
+ *  blocks the AUTOSAVE write (manual saves are explicit intent); both
+ *  answers reset honestly. Thunderbird's edit is simulated by a second
+ *  seam-level saveDraft on the same draftId. */
+describe("compose store — the draft-conflict probe (WP 2.17)", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    seedAccount();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function openDraftSheet() {
+    const backend = getBackend();
+    const compose = useComposeStore();
+    await compose.probeCapability();
+    const created = await backend.saveDraft!(
+      { from: "ada@wernerstudio.example", subject: "Conflict probe", body: "<p>first</p>", isHtml: true },
+      undefined,
+      false,
+    );
+    const id = created.messageId!;
+    const draftsPath = (await backend.listFolders(null)).find((f) => f.kind === "drafts")!.path;
+    const summary: MessageSummary = {
+      id,
+      folderPath: draftsPath,
+      subject: "Conflict probe",
+      author: "ada@wernerstudio.example",
+      recipients: "",
+      ccList: "",
+      date: new Date().toISOString(),
+      read: true,
+      flagged: false,
+      tags: [],
+      preview: "",
+    };
+    useMailStore().messages = [summary];
+    await compose.openDraft(id);
+    expect(compose.open).toBe(true);
+    expect(compose.draftId).toBe(id);
+    return { compose, backend, id, draftsPath };
+  }
+
+  it("openDraft records the server baseline; a successful save refreshes it", async () => {
+    const { compose, backend, id, draftsPath } = await openDraftSheet();
+    expect(compose.serverSnapshot?.subject).toBe("Conflict probe");
+    expect(compose.serverSnapshot?.body).toContain("first");
+    compose.setBody("<p>second</p>");
+    const wrote = await compose.save({ manual: true });
+    expect(wrote).toBe(true);
+    expect(compose.serverSnapshot?.body).toContain("second");
+    const stored = await backend.getMessage(id, draftsPath);
+    expect(stored.body).toContain("second");
+  });
+
+  it("a drifted server copy raises the conflict and blocks the autosave write", async () => {
+    const { compose, backend, id, draftsPath } = await openDraftSheet();
+    compose.draftOpenedAt = Date.now() - 6_000; // past the fresh-sheet guard
+    // Thunderbird rewrites the same draft under our feet:
+    await backend.saveDraft!({ subject: "Conflict probe — TB edit", body: "<p>theirs</p>" }, id, false);
+    const saveSpy = vi.spyOn(backend, "saveDraft"); // watches OUR autosave only
+    compose.subject = "my version wins";
+    compose.setBody("<p>mine</p>");
+    const wrote = await compose.save({ manual: false });
+    expect(wrote).toBe(false);
+    expect(compose.confirm).toBe("conflict");
+    expect(saveSpy).not.toHaveBeenCalled(); // the write never crossed the seam
+    // Overwrite: one bypass, the pending save lands.
+    const overwrote = await compose.overwriteConflict();
+    expect(overwrote).toBe(true);
+    expect(compose.confirm).toBeNull();
+    const stored = await backend.getMessage(id, draftsPath);
+    expect(stored.subject).toBe("my version wins");
+  });
+
+  it("Keep the Thunderbird version reloads the server copy, drops dirty, closes", async () => {
+    const { compose, backend, id, draftsPath } = await openDraftSheet();
+    compose.draftOpenedAt = Date.now() - 6_000;
+    await backend.saveDraft!({ subject: "Conflict probe — TB edit", body: "<p>theirs</p>" }, id, false);
+    compose.setBody("<p>mine</p>");
+    await compose.save({ manual: false });
+    expect(compose.confirm).toBe("conflict");
+    await compose.keepServerDraft();
+    expect(compose.open).toBe(false);
+    expect(compose.dirty).toBe(false);
+    // The stored copy is untouched — Thunderbird's version won.
+    const stored = await backend.getMessage(id, draftsPath);
+    expect(stored.subject).toBe("Conflict probe — TB edit");
+  });
+
+  it("manual saves skip the probe (explicit intent)", async () => {
+    const { compose, backend } = await openDraftSheet();
+    compose.draftOpenedAt = Date.now() - 6_000;
+    await backend.saveDraft!({ subject: "Conflict probe — TB edit" }, compose.draftId!, false);
+    compose.setBody("<p>mine, deliberately</p>");
+    const wrote = await compose.save({ manual: true });
+    expect(wrote).toBe(true);
+    expect(compose.confirm).toBeNull();
+  });
+
+  it("a freshly opened sheet (<5s) skips the probe", async () => {
+    const { compose, backend } = await openDraftSheet();
+    await backend.saveDraft!({ subject: "Conflict probe — TB edit" }, compose.draftId!, false);
+    compose.setBody("<p>mine, too</p>");
+    const wrote = await compose.save({ manual: false });
+    expect(wrote).toBe(true);
+    expect(compose.confirm).toBeNull();
+  });
+});

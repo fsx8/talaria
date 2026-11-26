@@ -188,3 +188,112 @@ describe("searches store — saved-search lifecycle (review finding 7)", () => {
     expect(store.sorted[1]!.id).toBe(a.id);
   });
 });
+
+/** WP 2.15 (Tier 2): the captured toggles + scope — old snapshots load
+ *  with fields defaulted (that IS the migration), the write-back
+ *  normalizes unknown fields away, and add() captures + re-captures. */
+describe("searches store — captured filters + scope (WP 2.15)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    setActivePinia(createPinia());
+  });
+
+  it("an OLD snapshot (4 fields) loads with the captured fields absent", () => {
+    localStorage.setItem(
+      "talaria.searches",
+      JSON.stringify([{ id: "s-1", name: "Old", query: "rechnung", createdAt: "2026-01-01T00:00:00Z" }]),
+    );
+    const fresh = useSearchesStore();
+    expect(fresh.items).toHaveLength(1);
+    expect(fresh.items[0]!.unreadOnly).toBeUndefined();
+    expect(fresh.items[0]!.flaggedOnly).toBeUndefined();
+    expect(fresh.items[0]!.scopeFolder).toBeUndefined();
+  });
+
+  it("a captured entry round-trips through storage", () => {
+    const store = useSearchesStore();
+    store.add("Scoped", "rechnung", { unreadOnly: true, flaggedOnly: false, scopeFolder: "imap://a@mail.example/INBOX" });
+    setActivePinia(createPinia());
+    const fresh = useSearchesStore();
+    expect(fresh.items[0]!.unreadOnly).toBe(true);
+    expect(fresh.items[0]!.flaggedOnly).toBe(false);
+    expect(fresh.items[0]!.scopeFolder).toBe("imap://a@mail.example/INBOX");
+  });
+
+  it("scopeFolder: null round-trips (All mail captured explicitly)", () => {
+    const store = useSearchesStore();
+    store.add("Everywhere", "logo", { scopeFolder: null });
+    setActivePinia(createPinia());
+    expect(useSearchesStore().items[0]!.scopeFolder).toBeNull();
+  });
+
+  it("unknown captured fields normalize away on load (write-back normalizes)", () => {
+    localStorage.setItem(
+      "talaria.searches",
+      JSON.stringify([
+        { id: "s-1", name: "Odd", query: "x", createdAt: "2026-01-01T00:00:00Z", unreadOnly: "yes", scopeFolder: 42, extra: true },
+      ]),
+    );
+    const fresh = useSearchesStore();
+    expect(fresh.items[0]!.unreadOnly).toBeUndefined();
+    expect(fresh.items[0]!.scopeFolder).toBeUndefined();
+    expect(fresh.items[0]!.query).toBe("x");
+    // The write-back persists exactly the normalized shape.
+    fresh.remove("s-1");
+    expect(useSearchesStore().items).toHaveLength(0);
+  });
+
+  it("add() captures; a same-query rename-overwrite re-captures", () => {
+    const store = useSearchesStore();
+    store.add("First", "q", { unreadOnly: true, scopeFolder: "imap://a@mail.example/INBOX" });
+    store.add("Second", "q", { unreadOnly: false, scopeFolder: null });
+    expect(store.items).toHaveLength(1);
+    expect(store.items[0]!.name).toBe("Second");
+    expect(store.items[0]!.unreadOnly).toBe(false);
+    expect(store.items[0]!.scopeFolder).toBeNull();
+  });
+
+  it("add() without a capture leaves old entries untouched", () => {
+    const store = useSearchesStore();
+    const saved = store.add("Plain", "q")!;
+    expect(saved.unreadOnly).toBeUndefined();
+    expect(saved.scopeFolder).toBeUndefined();
+  });
+});
+
+/** WP 2.14 (Tier 2): the recent-query ring — validated load, dedup
+ *  move-to-front, cap 8. */
+describe("searches store — recent queries (WP 2.14)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    setActivePinia(createPinia());
+  });
+
+  it("records, dedups to the front, and caps at 8", () => {
+    const store = useSearchesStore();
+    for (let i = 0; i < 10; i++) store.recordRecent(`query-${i}`);
+    expect(store.recentQueries).toHaveLength(8);
+    expect(store.recentQueries[0]).toBe("query-9");
+    store.recordRecent("query-5");
+    expect(store.recentQueries[0]).toBe("query-5");
+    expect(store.recentQueries.filter((q) => q === "query-5")).toHaveLength(1);
+  });
+
+  it("ignores empty/whitespace queries and persists across stores", () => {
+    const store = useSearchesStore();
+    store.recordRecent("  ");
+    expect(store.recentQueries).toHaveLength(0);
+    store.recordRecent(" from:ada ");
+    expect(store.recentQueries[0]).toBe("from:ada");
+    setActivePinia(createPinia());
+    expect(useSearchesStore().recentQueries).toEqual(["from:ada"]);
+  });
+
+  it("a corrupt ring loads as empty", () => {
+    localStorage.setItem("talaria.search-recents", "not json");
+    expect(useSearchesStore().recentQueries).toEqual([]);
+    localStorage.setItem("talaria.search-recents", JSON.stringify(["ok", 42, "fine"]));
+    setActivePinia(createPinia()); // a fresh store re-reads storage
+    expect(useSearchesStore().recentQueries).toEqual(["ok", "fine"]);
+  });
+});

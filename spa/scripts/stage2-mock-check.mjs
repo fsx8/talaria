@@ -31,8 +31,22 @@ const page = await context.newPage();
 const result = { steps: {}, errors: [] };
 process.on("uncaughtException", (err) => {
   result.steps.fatal = String(err).slice(0, 200);
-  console.log(JSON.stringify(result, null, 1));
-  process.exit(1);
+  page
+    .evaluate(() => ({
+      url: location.pathname + location.search,
+      registerRows: document.querySelectorAll('[aria-label="Messages"] [role=option]').length,
+      rowTexts: [...document.querySelectorAll('[aria-label="Messages"] [role=option]')].map((el) => (el.textContent ?? "").trim().slice(0, 40)),
+      sheet: !!document.querySelector("article.record-sheet"),
+      composer: !!document.querySelector('[aria-label="Drafts composer"]'),
+      panel: !!document.querySelector('[data-testid="search-suggest"]'),
+      focused: document.activeElement?.tagName + ":" + (document.activeElement?.getAttribute("data-testid") ?? ""),
+    }))
+    .then((state) => console.error("FATAL-CONTEXT:", JSON.stringify(state)))
+    .catch(() => {});
+  setTimeout(() => {
+    console.log(JSON.stringify(result, null, 1));
+    process.exit(1);
+  }, 1_200);
 });
 page.on("pageerror", (err) => result.errors.push(String(err).slice(0, 140)));
 page.on("console", (msg) => {
@@ -40,14 +54,14 @@ page.on("console", (msg) => {
 });
 
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
-result.steps.mockRows = await page.$$eval("[role=option]", (els) => els.length);
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+result.steps.mockRows = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 result.steps.demoLabel = await page.isVisible("text=Demo data");
 
 /* keyboard */
 await page.keyboard.press("j");
 await page.waitForTimeout(700);
-result.steps.kb_selected = await page.$eval('[role=option][aria-selected="true"]', (el) => el.textContent?.trim().slice(0, 40)).catch(() => null);
+result.steps.kb_selected = await page.$eval('[aria-label="Messages"] [role=option][aria-selected="true"]', (el) => el.textContent?.trim().slice(0, 40)).catch(() => null);
 await page.keyboard.press("Escape");
 await page.keyboard.press("?");
 await page.waitForTimeout(400);
@@ -83,7 +97,7 @@ try {
 }
 result.steps.savedListed = savedShown;
 await page.reload({ waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForSelector('button:has-text("Demo Rechnungen")', { timeout: 15_000 });
 result.steps.savedPersisted = await page.isVisible('button:has-text("Demo Rechnungen")');
 await page.click('button:has-text("Demo Rechnungen")', { button: "right" });
@@ -128,7 +142,7 @@ await page.waitForTimeout(600);
 
 /* export .eml (mock raw source). Row 1 may be a draft entry — clicking it
  * opens the composer, not the reader — so walk rows until a mail opens. */
-const rows = await page.$$("[role=option]");
+const rows = await page.$$('[aria-label="Messages"] [role=option]');
 for (let i = 0; i < Math.min(rows.length, 6); i++) {
   const label = ((await rows[i].textContent()) ?? "").trim();
   if (label.startsWith("To: ")) continue; // draft row
@@ -156,7 +170,7 @@ const hasAtt = (await page.$$eval(attButton, (els) => els.length)) > 0;
 if (!hasAtt) {
   // open further rows until one carries attachments (skip draft rows —
   // they open the composer; Escape closes it if one slipped through)
-  const candidates = await page.$$("[role=option]");
+  const candidates = await page.$$('[aria-label="Messages"] [role=option]');
   for (let i = 1; i < Math.min(candidates.length, 9); i++) {
     const label = ((await candidates[i].textContent()) ?? "").trim();
     if (label.startsWith("To: ")) continue;
@@ -176,9 +190,9 @@ result.steps.mockAtt = { filename: att.suggestedFilename(), bytes: attBytes.leng
 
 /* per-account visibility: hide the second account, rows must leave */
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(800);
-const rowsBefore = await page.evaluate(() => document.querySelectorAll("[role=option]").length);
+const rowsBefore = await page.evaluate(() => document.querySelectorAll('[aria-label="Messages"] [role=option]').length);
 await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
 await page.waitForTimeout(900);
 const labels = await page.$$eval('.card:has(h3:text("Accounts")) label span.font-medium', (els) => els.map((e) => e.textContent?.trim()));
@@ -187,9 +201,9 @@ result.steps.mockAccounts = labels;
 await page.$$eval('.card:has(h3:text("Accounts")) label input', (els) => els[0]?.click());
 await page.waitForTimeout(900);
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(900);
-const rowsAfter = await page.evaluate(() => document.querySelectorAll("[role=option]").length);
+const rowsAfter = await page.evaluate(() => document.querySelectorAll('[aria-label="Messages"] [role=option]').length);
 result.steps.mockVisibility = { firstLabel: labels[0], rowsBefore, rowsAfter, rowsLeft: rowsAfter < rowsBefore };
 result.steps.mockRailLacks = await page.evaluate((label) => {
   const rail = document.querySelector("aside");
@@ -218,7 +232,7 @@ result.steps.restored = await page.$$eval('.card:has(h3:text("Accounts")) label 
 /* ---- Tier 1 search group (WP 1.1–1.6): body search, attachment chips,
  * date ranges, tag chips, dedup badge, list modes ---- */
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(800);
 
 // WP 1.1: the Full text chip is disabled while the search field is empty…
@@ -228,14 +242,14 @@ result.steps.bodyChipDisabledWhenEmpty = await page.$eval(bodyChip, (el) => el.d
 // a body: no header/preview row matches without the chip, one matches with).
 await page.fill("#talaria-search", "umgewandelten");
 await page.waitForTimeout(900);
-const beforeBody = await page.$$eval("[role=option]", (els) => els.length);
+const beforeBody = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 await page.click(bodyChip);
 await page.waitForTimeout(900);
 result.steps.bodyChipPressed = await page.$eval(bodyChip, (el) => el.getAttribute("aria-pressed") === "true");
 result.steps.bodyChipHint = await page.$eval(bodyChip, (el) => (el.getAttribute("title") ?? "").includes("slower"));
-const afterBody = await page.$$eval("[role=option]", (els) => els.length);
+const afterBody = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 result.steps.bodySearchChanges = beforeBody === 0 && afterBody >= 1;
-result.steps.bodySearchRow = await page.$$eval("[role=option]", (els) =>
+result.steps.bodySearchRow = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.some((r) => (r.textContent ?? "").includes("Logo refresh")),
 ).catch(() => false);
 await page.click(bodyChip); // off again
@@ -248,7 +262,7 @@ await page.waitForTimeout(900);
 result.steps.pdfChipPressed = await page.$$eval('[aria-pressed="true"]', (els) =>
   els.some((b) => (b.textContent ?? "").trim() === "PDF"),
 );
-result.steps.pdfRowsNameFiles = await page.$$eval("[role=option]", (els) =>
+result.steps.pdfRowsNameFiles = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.some((r) => (r.textContent ?? "").includes("Matched:")),
 );
 result.steps.pdfFooterNote = await page.isVisible("text=Matched among the last 500 messages with attachments");
@@ -263,7 +277,7 @@ await page.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeou
 await page.click('div[role="menu"][aria-label="Date range"] button:has-text("All time")');
 await page.waitForTimeout(900);
 result.steps.rangeLabelAllTime = await page.$eval(rangeSummary, (el) => el.textContent?.trim());
-result.steps.rangeAllTimeRows = await page.$$eval("[role=option]", (els) => els.length);
+result.steps.rangeAllTimeRows = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 await page.click(rangeSummary);
 await page.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeout: 3_000 });
 await page.click('div[role="menu"][aria-label="Date range"] button:has-text("Today")');
@@ -276,10 +290,10 @@ await page.click('div[role="menu"][aria-label="Date range"] button:has-text("Rec
 await page.waitForTimeout(900);
 
 // WP 1.4: the Important tag chip narrows the register.
-const rowsBeforeTag = await page.$$eval("[role=option]", (els) => els.length);
+const rowsBeforeTag = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 await page.click('button[aria-pressed]:has-text("Important")');
 await page.waitForTimeout(900);
-const rowsAfterTag = await page.$$eval("[role=option]", (els) => els.length);
+const rowsAfterTag = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 result.steps.tagChipNarrows = rowsAfterTag < rowsBeforeTag;
 await page.click('button[aria-pressed="true"]:has-text("Important")');
 await page.waitForTimeout(600);
@@ -287,10 +301,10 @@ await page.waitForTimeout(600);
 // WP 1.6: the seeded duplicate pair shows the ×N copies affordance.
 await page.fill("#talaria-search", "Rechnung 24816");
 await page.waitForTimeout(900);
-result.steps.dupBadge = await page.$$eval("[role=option]", (els) =>
+result.steps.dupBadge = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.some((r) => (r.textContent ?? "").includes("copies")),
 );
-result.steps.dupBadgeTitle = await page.$$eval('[role=option] [title*="Also filed under"]', (els) => els.length > 0);
+result.steps.dupBadgeTitle = await page.$$eval('[aria-label="Messages"] [role=option] [title*="Also filed under"]', (els) => els.length > 0);
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
 
@@ -304,10 +318,10 @@ await page.waitForTimeout(900);
 // the menu closes itself; make sure no panel overlays the rows
 await page.keyboard.press("Escape").catch(() => {});
 await page.waitForTimeout(300);
-result.steps.groupRowsShown = await page.$$eval('[role=option] .badge', (els) => els.length > 0);
+result.steps.groupRowsShown = await page.$$eval('[aria-label="Messages"] [role=option] .badge', (els) => els.length > 0);
 result.steps.selectHiddenInGroups = (await page.$$eval('button[aria-label="Select entries for batch actions"]', (els) => els.length)) === 0;
 // click the first sender group → the search field carries from:
-await page.click("[role=option]");
+await page.click('[aria-label="Messages"] [role=option]');
 await page.waitForTimeout(900);
 result.steps.senderClickFillsSearch = (await page.$eval("#talaria-search", (el) => el.value)).startsWith("from:");
 await page.fill("#talaria-search", "");
@@ -316,7 +330,7 @@ await page.click('summary[aria-label="List mode"]');
 await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
 await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Conversations")');
 await page.waitForTimeout(900);
-await page.click("[role=option]");
+await page.click('[aria-label="Messages"] [role=option]');
 await page.waitForTimeout(900);
 result.steps.conversationOpensReader = await page.isVisible("article.record-sheet");
 await page.keyboard.press("Escape");
@@ -335,7 +349,7 @@ result.steps.selectBackInEntries = await page.isVisible('button[aria-label="Sele
 // open: the source/preview steps below reuse it.
 await page.fill("#talaria-search", "Counterfeit");
 await page.waitForTimeout(900);
-await page.locator('[role=option]', { hasText: "Counterfeit Coffee" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Counterfeit Coffee" }).first().click();
 await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
 await page.waitForTimeout(1_200);
 result.steps.cidImageSpliced = await page.$$eval('article.record-sheet img[src^="blob:"]', (els) => els.length > 0);
@@ -356,7 +370,7 @@ result.steps.sourceEscCloses = (await page.$$eval('[aria-label="Message source"]
 // every file with the aggregate toast.
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(900);
-const logoRow = page.locator('[role=option]', { hasText: "second round of variants" }).first();
+const logoRow = page.locator('[aria-label="Messages"] [role=option]', { hasText: "second round of variants" }).first();
 await logoRow.click();
 await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
 await page.waitForTimeout(600);
@@ -382,7 +396,7 @@ await page.waitForTimeout(300);
 // WP 2.7: the .ics invite card renders from the seeded VEVENT.
 await page.fill("#talaria-search", "Atelier-Termine");
 await page.waitForTimeout(900);
-await page.locator('[role=option]', { hasText: "Atelier-Termine" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Atelier-Termine" }).first().click();
 await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
 await page.waitForTimeout(1_500);
 result.steps.icsCard = await page.isVisible("text=Import into Thunderbird to respond.");
@@ -393,7 +407,7 @@ await page.keyboard.press("Escape");
 
 /* ---- Tier 1 WP 3.2: the Thunderbird virtual folders ---- */
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(900);
 result.steps.virtualSection = await page.isVisible("aside >> text=Virtual folders");
 result.steps.virtualSeeds = await page.$$eval("aside button", (els) =>
@@ -403,7 +417,7 @@ result.steps.virtualSeeds = await page.$$eval("aside button", (els) =>
 await page.locator("aside button", { hasText: "Invoices" }).first().click();
 await page.waitForTimeout(1_200);
 result.steps.virtualScopeHead = await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
-result.steps.virtualRowsMatch = await page.$$eval("[role=option]", (els) =>
+result.steps.virtualRowsMatch = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.length > 0 && els.every((r) => (r.textContent ?? "").toLowerCase().includes("rechnung") || (r.textContent ?? "").includes("Rechnung")),
 );
 result.steps.virtualNote = await page.isVisible("aside >> text=Created in Thunderbird");
@@ -426,6 +440,45 @@ if (await page.isVisible('aside input[aria-label="Virtual folder name"]')) {
 } else {
   result.steps.virtualCreated = "form did not open";
 }
+
+/* ---- Tier 2 WP 2.15: saved searches capture filters + scope ----
+ * Fresh state: scope to Inbox, turn Unread on, keep the search, run it from
+ * the rail, and read back what a run restores. */
+await page.evaluate(() => localStorage.clear());
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+await page.locator("aside button", { hasText: "Inbox" }).first().click();
+await page.waitForTimeout(1_000);
+const unreadBtn = page.locator('section[aria-label="Message list"] button', { hasText: "Unread" }).first();
+await unreadBtn.click();
+await page.waitForTimeout(900);
+await page.fill("#talaria-search", "Logo");
+await page.waitForTimeout(1_200); // commit + record
+await page.click('[aria-label="Keep this search"]');
+await page.waitForTimeout(300);
+result.steps["2.15.capturePreview"] = ((await page.$eval('[data-testid="capture-preview"]', (el) => el.textContent ?? "")) ?? "").trim();
+await page.fill('[aria-label="Name for the saved search"]', "Unread Logo in Inbox");
+await page.click('button:has-text("Keep")');
+await page.waitForTimeout(400);
+// reset the working state (filters off, All mail) — the run must restore the capture
+await page.click('section[aria-label="Message list"] button >> text=Unread').catch(() => {});
+await page.locator("aside button", { hasText: "All mail" }).first().click();
+await page.waitForTimeout(1_000);
+const headBefore = await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
+await page.locator("aside button", { hasText: "Unread Logo in Inbox" }).first().click();
+await page.waitForTimeout(1_500);
+result.steps["2.15.headBeforeRun"] = headBefore;
+result.steps["2.15.headAfterRun"] = await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
+result.steps["2.15.scopeRestored"] = result.steps["2.15.headAfterRun"] === "Inbox";
+result.steps["2.15.unreadFilterLit"] = await page.$$eval(
+  'section[aria-label="Message list"] button[aria-pressed]',
+  (els) => els.some((el) => el.getAttribute("aria-pressed") === "true" && (el.textContent ?? "").includes("Unread")),
+);
+result.steps["2.15.queryRestored"] = (await page.$eval("#talaria-search", (el) => el.value)) === "Logo";
+// the agate suffix names the capture
+result.steps["2.15.railSuffix"] = await page.$$eval("aside button", (els) =>
+  els.some((b) => (b.textContent ?? "").includes("Unread Logo in Inbox") && /(unread|Inbox)/.test(b.textContent ?? "")),
+);
 
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

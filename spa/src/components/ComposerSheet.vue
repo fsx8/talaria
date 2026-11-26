@@ -11,6 +11,7 @@ import { Placeholder } from "@tiptap/extensions";
 import IconGlyph from "./IconGlyph.vue";
 import RecipientField from "./RecipientField.vue";
 import { byteSize, clockTime } from "../composables/format";
+import { createFocusTrap } from "../composables/focusTrap";
 import { useAccountsStore } from "../stores/accounts";
 import { sanitizeComposerBody, useComposeStore } from "../stores/compose";
 import { useToastStore } from "../stores/toast";
@@ -46,20 +47,56 @@ const identities = computed(() =>
 const showCc = ref(false);
 const showBcc = ref(false);
 
+/* ---- WP 2.16: focus trap + restore ---- */
+
+const overlayRef = ref<HTMLElement | null>(null);
+const fromSelect = ref<HTMLSelectElement | null>(null);
+const trap = createFocusTrap();
+
 watch(
   () => compose.open,
   (open) => {
-    if (!open) return;
-    showCc.value = compose.cc.length > 0;
-    showBcc.value = compose.bcc.length > 0;
-    void nextTick(() => editor.value?.commands.focus("end"));
+    if (open) {
+      showCc.value = compose.cc.length > 0;
+      showBcc.value = compose.bcc.length > 0;
+      void nextTick(() => {
+        const overlay = overlayRef.value;
+        if (!overlay) return;
+        // new/draft sheets open on the From select; reply/forward keep the
+        // editor-end focus (the quote is where the eye continues reading).
+        const initial =
+          compose.mode === "new" || compose.mode === "draft" ? fromSelect.value : null;
+        trap.engage(overlay, initial);
+        if (!initial) editor.value?.commands.focus("end");
+      });
+    } else {
+      trap.release(); // hands focus back to the trigger (guarded)
+    }
+  },
+);
+
+// The nested confirm takes focus (its primary action) so Enter/Escape
+// answer the question instead of the sheet behind it.
+watch(
+  () => compose.confirm,
+  (confirm) => {
+    if (!confirm) return;
+    void nextTick(() => {
+      overlayRef.value?.querySelector<HTMLElement>("[data-confirm-primary]")?.focus();
+    });
   },
 );
 
 /** The sheet owns Escape and Ctrl+Enter even while the editor has focus —
  *  the app-level typing guard would otherwise swallow them. Escape closes
- *  (the draft saves first, or asks when the save failed); Ctrl+Enter saves. */
+ *  (the draft saves first, or asks when the save failed); Ctrl+Enter saves.
+ *  WP 2.16: Tab cycles inside the sheet (the handler sits on the overlay so
+ *  the nested confirm cycles too). */
 function onSheetKeydown(event: KeyboardEvent) {
+  if (event.key === "Tab") {
+    trap.cycle(event);
+    return;
+  }
   if (event.key === "Escape" && !compose.confirm) {
     event.preventDefault();
     event.stopPropagation();
@@ -311,16 +348,17 @@ function onSubjectInput(event: Event) {
 <template>
   <Teleport to="body">
     <div
+      ref="overlayRef"
       v-if="compose.open"
       class="compose-overlay fixed inset-0 z-50 flex flex-col items-center justify-center bg-[rgba(8,14,22,0.45)] md:p-6 print:hidden"
       role="dialog"
       aria-modal="true"
       aria-label="Drafts composer"
       @click.self="compose.attemptClose()"
+      @keydown="onSheetKeydown"
     >
       <div
         class="compose-sheet flex h-full w-full max-w-[760px] flex-col overflow-hidden border border-base-300 bg-base-100 md:h-auto md:max-h-[min(88vh,780px)] md:rounded-field md:shadow-[0_18px_56px_var(--sheet-shadow)]"
-        @keydown="onSheetKeydown"
       >
         <!-- head: what this sheet is, and where the last save stands -->
         <header class="flex flex-none items-center gap-2 border-b border-base-300 px-4 py-2.5">
@@ -351,6 +389,7 @@ function onSubjectInput(event: Event) {
             <label class="agate w-[52px] text-right" for="compose-from">From</label>
             <select
               id="compose-from"
+              ref="fromSelect"
               class="select h-8 w-full min-w-0 border-0 bg-transparent px-1 text-[12.5px] font-medium focus:outline-hidden"
               :value="compose.from"
               @change="onFromChange"
@@ -739,7 +778,7 @@ function onSubjectInput(event: Event) {
         class="fixed inset-0 z-[60] flex items-center justify-center bg-[rgba(8,14,22,0.35)] p-4"
         role="alertdialog"
         aria-modal="true"
-        :aria-label="compose.confirm === 'discard' ? 'Discard draft' : compose.closeReason === 'edits' ? 'Unsaved edits' : 'Draft not saved'"
+        :aria-label="compose.confirm === 'discard' ? 'Discard draft' : compose.confirm === 'conflict' ? 'Draft conflict' : compose.closeReason === 'edits' ? 'Unsaved edits' : 'Draft not saved'"
         @click.self="compose.cancelConfirm()"
       >
         <div class="w-full max-w-[380px] rounded-field border border-base-300 bg-base-100 p-4 shadow-[0_16px_48px_var(--sheet-shadow)]">
@@ -754,8 +793,35 @@ function onSubjectInput(event: Event) {
             </p>
             <div class="mt-3 flex justify-end gap-2">
               <button type="button" class="btn btn-ghost btn-sm" @click="compose.cancelConfirm()">Keep editing</button>
-              <button type="button" class="btn btn-error btn-sm" @click="compose.discard()">
+              <button type="button" class="btn btn-error btn-sm" data-confirm-primary @click="compose.discard()">
                 {{ compose.draftId ? "Move to Trash" : "Discard" }}
+              </button>
+            </div>
+          </template>
+          <template v-else-if="compose.confirm === 'conflict'">
+            <!-- WP 2.17: the autosave probe found a newer Thunderbird copy -->
+            <h3 class="text-[13px] font-semibold">This draft changed in Thunderbird</h3>
+            <p class="mt-1 text-[12.5px] leading-snug text-base-content/70">
+              The copy in Thunderbird is not the version this sheet opened with. Whose text wins?
+            </p>
+            <div class="mt-3 flex flex-wrap justify-end gap-2">
+              <button type="button" class="btn btn-ghost btn-sm" @click="compose.cancelConfirm()">Keep editing</button>
+              <button
+                type="button"
+                class="btn btn-neutral btn-sm"
+                data-testid="conflict-keep"
+                data-confirm-primary
+                @click="compose.keepServerDraft()"
+              >
+                Keep the Thunderbird version
+              </button>
+              <button
+                type="button"
+                class="btn btn-warning btn-sm"
+                data-testid="conflict-overwrite"
+                @click="compose.overwriteConflict()"
+              >
+                Overwrite with your version
               </button>
             </div>
           </template>
@@ -770,7 +836,7 @@ function onSubjectInput(event: Event) {
             </p>
             <div class="mt-3 flex justify-end gap-2">
               <button type="button" class="btn btn-ghost btn-sm" @click="compose.cancelConfirm()">Keep editing</button>
-              <button type="button" class="btn btn-neutral btn-sm" @click="compose.close()">Close without saving</button>
+              <button type="button" class="btn btn-neutral btn-sm" data-confirm-primary @click="compose.close()">Close without saving</button>
             </div>
           </template>
         </div>

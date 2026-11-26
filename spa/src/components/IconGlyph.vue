@@ -51,6 +51,7 @@ export type IconName =
   | "reply"
   | "reply-all"
   | "forward"
+  | "archive"
   | "trash";
 
 defineProps<{ name: IconName; size?: number }>();
@@ -252,6 +253,12 @@ defineProps<{ name: IconName; size?: number }>();
     <template v-else-if="name === 'forward'">
       <path d="m14.5 7.5 5 4.5-5 4.5" />
       <path d="M19.5 12h-9a6 6 0 0 0-6 6v.5" />
+    </template>
+    <template v-else-if="name === 'archive'">
+      <!-- WP 2.10: a box with a slot — filing, not deleting -->
+      <path d="M3.5 4.5h17v4h-17z" />
+      <path d="M5 8.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8.5" />
+      <path d="M10 12.5h4" />
     </template>
     <template v-else-if="name === 'trash'">
       <path d="M4.5 6.5h15" />

@@ -93,6 +93,45 @@ try {
   result.errors.push("digest probe failed: " + String(err).slice(0, 80));
 }
 
+/* ---- Tier 2 L3 smoke: 2.1 deep-link restore against real folder URIs,
+ * 2.11/2.12 happy-path banner absence, 2.18 addon accepts addressBookId.
+ * READ-ONLY: getMessage/searchContacts probes only, no writes. ---- */
+try {
+  // 2.12/2.11: the connection + arrival banners stay absent in the happy path
+  result["2.12.bannerAbsent"] = (await page.$$eval('[data-testid="connection-banner"]', (els) => els.length)) === 0;
+  result["2.11.bannerAbsent"] = (await page.$$eval('[data-testid="arrival-banner"]', (els) => els.length)) === 0;
+
+  // 2.1: open the first real row → /f/<token>/<id> → reload restores the reader
+  const firstRow = page.locator('[data-row-id]').first();
+  await firstRow.click();
+  await page.waitForSelector("article.record-sheet", { timeout: 15_000 });
+  result["2.1.messageUrlShape"] = /^\/f\/[0-9a-z]{8}\/.+/.test(new URL(page.url()).pathname);
+  const messageUrl = page.url();
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForSelector("article.record-sheet", { timeout: 20_000 });
+  result["2.1.reloadRestores"] = page.url() === messageUrl;
+  await page.goBack();
+  await page.waitForTimeout(800);
+  result["2.1.backClears"] = (await page.evaluate(() => document.querySelector('[aria-label="Messages"] [role=option][aria-selected="true"]'))) === null;
+
+  // 2.18: the addon answers searchContacts WITH the addressBookId arg —
+  // probed through the contacts view: pinning a book re-runs the search
+  // through the seam with the third argument (read-only).
+  await page.getByRole("tab", { name: "Contacts" }).first().click();
+  await page.waitForTimeout(1_500);
+  const chip = page.locator('button[aria-pressed]', { hasText: /Collected|Personal|Colleagues/i }).first();
+  if ((await chip.count()) > 0) {
+    await chip.click();
+    await page.waitForTimeout(1_500);
+    const rows = await page.$$eval('[aria-label="Contacts"] [role=option]', (els) => els.length);
+    result["2.18.addressBookIdAccepted"] = rows > 0;
+  } else {
+    result["2.18.addressBookIdAccepted"] = "single-book sidecar — chip row hidden (nothing to pin)";
+  }
+} catch (err) {
+  result.errors.push("tier2 smoke: " + String(err).slice(0, 120));
+}
+
 await page.screenshot({ path: "../docs/local/screenshots/real-desktop.png" });
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

@@ -17,6 +17,8 @@ export const useContactsStore = defineStore("contacts", {
   state: () => ({
     books: [] as AddressBook[],
     query: "",
+    /** WP 2.18: the pinned address book (null = All books). */
+    activeBook: null as string | null,
     contacts: [] as ContactSummary[],
     totalKnown: 0,
     hasMore: false,
@@ -66,7 +68,9 @@ export const useContactsStore = defineStore("contacts", {
         this.appending = true;
       }
       try {
-        const result = await getBackend().searchContacts(query, offset);
+        // WP 2.18: the pinned book threads through the seam (undefined =
+        // every book).
+        const result = await getBackend().searchContacts(query, offset, this.activeBook ?? undefined);
         if (offset === 0) {
           this.contacts = result.contacts;
         } else {
@@ -87,6 +91,14 @@ export const useContactsStore = defineStore("contacts", {
     async loadMore() {
       if (!this.hasMore || this.appending || this.loading) return;
       await this.search(this.query, this.nextOffset ?? this.contacts.length);
+    },
+
+    /** WP 2.18: pin (or unpin) an address book and re-run the current
+     *  query against it. */
+    async setBook(bookId: string | null) {
+      if (this.activeBook === bookId) return;
+      this.activeBook = bookId;
+      await this.search(this.query, 0);
     },
 
     async select(id: string) {

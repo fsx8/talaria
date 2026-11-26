@@ -8,7 +8,7 @@
  */
 
 import type { MailBackend } from "./backend-interface";
-import { createMockBackend } from "./mock-backend";
+import { createMockBackend, __talariaMockArrive } from "./mock-backend";
 import { createRealBackend } from "./real-backend";
 
 export type { MailBackend } from "./backend-interface";
@@ -45,4 +45,14 @@ export function getBackend(): MailBackend {
 
 export function backendKind(): "mock" | "real" {
   return getBackend().kind;
+}
+
+/** WP 2.11: fire a demo arrival into the register — surfaced ONLY when the
+ *  backend kind is mock. A real exported trigger (the harnesses import this
+ *  module through the dev-server URL), never a window shim. Returns false
+ *  (and does nothing) against the real backend. */
+export function fireMockArrival(): boolean {
+  if (backendKind() !== "mock") return false;
+  __talariaMockArrive();
+  return true;
 }

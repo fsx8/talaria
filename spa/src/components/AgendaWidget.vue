@@ -64,7 +64,10 @@ const lines = computed<Line[]>(() => {
 <template>
   <div class="border-t border-base-300 px-2 pb-2 pt-2">
     <div class="flex items-baseline gap-2 px-2 pb-1">
-      <h3 class="agate flex-none uppercase tracking-[0.04em]">Next 7 days</h3>
+      <!-- WP 2.19: the docked widget mirrors the paged week (label only) -->
+      <h3 class="agate flex-none uppercase tracking-[0.04em]">
+        {{ agenda.weekOffset === 0 ? "Next 7 days" : `Week ${agenda.weekOffset > 0 ? "+" : ""}${agenda.weekOffset}` }}
+      </h3>
       <span
         v-if="agenda.openTaskCount > 0"
         class="agate ml-auto flex-none tabular"

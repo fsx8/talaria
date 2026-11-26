@@ -3,9 +3,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { groupCount, initials } from "../composables/format";
+import { downloadVcard } from "../composables/vcard";
+import { useComposeStore } from "../stores/compose";
 import { useContactsStore } from "../stores/contacts";
 import { useMailStore } from "../stores/mail";
 import { useUiStore } from "../stores/ui";
@@ -13,6 +15,7 @@ import { useUiStore } from "../stores/ui";
 const contacts = useContactsStore();
 const mail = useMailStore();
 const ui = useUiStore();
+const compose = useComposeStore();
 
 const searchInput = ref<HTMLInputElement | null>(null);
 let debounce: ReturnType<typeof setTimeout> | null = null;
@@ -37,6 +40,31 @@ function clearSearch() {
   searchInput.value?.focus();
 }
 
+/* ---- WP 2.18: the A–Z jump — a client-side view over the LOADED page;
+ *  the honest note points at the search field for everything beyond it. ---- */
+
+const initialFilter = ref<string | null>(null);
+
+const availableInitials = computed(() => {
+  const set = new Set<string>();
+  for (const contact of contacts.contacts) {
+    const initial = contact.displayName.trim().charAt(0).toUpperCase();
+    if (initial) set.add(initial);
+  }
+  return [...set].sort((a, b) => a.localeCompare(b));
+});
+
+const visibleContacts = computed(() => {
+  if (!initialFilter.value) return contacts.contacts;
+  return contacts.contacts.filter((c) => c.displayName.trim().charAt(0).toUpperCase() === initialFilter.value);
+});
+
+function toggleInitial(initial: string) {
+  initialFilter.value = initialFilter.value === initial ? null : initial;
+}
+
+/* ---- WP 2.18: card actions ---- */
+
 function backToList() {
   contacts.selectedId = null;
 }
@@ -58,6 +86,35 @@ function showMail() {
   if (!email || !email.includes("@")) return;
   ui.openView("mail");
   mail.setSearchText(`from:"${email}"`);
+}
+
+/** WP 2.18: every record from this contact's domain. */
+function searchDomain() {
+  const detail = contacts.selectedDetail;
+  if (!detail) return;
+  const email = detail.emails[0]?.value || detail.email;
+  const domain = email.split("@")[1]?.trim();
+  if (!domain) return;
+  ui.openView("mail");
+  mail.setSearchText(`participant:@${domain}`);
+}
+
+/** The domain shortcut's label/target (null when there is none). */
+const domainOf = computed<string | null>(() => {
+  const detail = contacts.selectedDetail;
+  if (!detail) return null;
+  const email = detail.emails[0]?.value || detail.email;
+  const domain = email.split("@")[1]?.trim();
+  return domain || null;
+});
+
+/** WP 2.18: a new draft addressed to the contact (probe-gated Send as ever). */
+function composeTo() {
+  const detail = contacts.selectedDetail;
+  if (!detail) return;
+  const email = detail.emails[0]?.value || detail.email;
+  if (!email) return;
+  compose.openTo({ name: detail.displayName, email });
 }
 </script>
 
@@ -96,7 +153,60 @@ function showMail() {
       </div>
     </div>
 
-    <div class="flex min-h-0 flex-1">
+    <div class="flex min-h-0 flex-1 flex-col">
+      <!-- WP 2.18: address-book chips + the A–Z jump (client-side views
+           over the loaded page; the search field covers everything beyond) -->
+      <div
+        v-if="contacts.books.length > 1 || availableInitials.length > 0"
+        class="flex flex-none flex-wrap items-center gap-1 border-b border-base-300 px-3 py-1"
+      >
+        <button
+          v-if="contacts.books.length > 1"
+          type="button"
+          class="badge h-6 cursor-pointer px-2 agate"
+          :class="contacts.activeBook === null ? 'badge-primary !text-current' : 'badge-ghost text-base-content/60'"
+          :aria-pressed="contacts.activeBook === null"
+          @click="contacts.setBook(null)"
+        >
+          All books
+        </button>
+        <button
+          v-for="book in contacts.books"
+          v-show="contacts.books.length > 1"
+          :key="book.id"
+          type="button"
+          class="badge h-6 cursor-pointer px-2 agate"
+          :class="contacts.activeBook === book.id ? 'badge-primary !text-current' : 'badge-ghost text-base-content/60'"
+          :aria-pressed="contacts.activeBook === book.id"
+          :title="book.name"
+          @click="contacts.setBook(book.id)"
+        >
+          {{ book.name }}
+        </button>
+        <span v-if="contacts.books.length > 1 && availableInitials.length > 0" class="mx-1 h-4 w-px bg-base-300" aria-hidden="true" />
+        <button
+          v-for="initial in availableInitials"
+          :key="initial"
+          type="button"
+          class="badge badge-ghost h-6 min-w-6 cursor-pointer justify-center px-1.5 agate"
+          :class="initialFilter === initial ? 'badge-primary !text-current' : 'text-base-content/60'"
+          :aria-pressed="initialFilter === initial"
+          :aria-label="`Jump to names starting with ${initial}`"
+          @click="toggleInitial(initial)"
+        >
+          {{ initial }}
+        </button>
+        <span
+          v-if="initialFilter"
+          class="agate ml-auto flex-none text-base-content/55"
+          role="note"
+          data-testid="initial-note"
+        >
+          Jump filters the loaded page — type to search everything.
+        </span>
+      </div>
+
+      <div class="flex min-h-0 flex-1">
       <!-- the contacts register page -->
       <div
         class="min-h-0 flex-1 overflow-y-auto overscroll-contain"
@@ -141,9 +251,9 @@ function showMail() {
         </div>
 
         <!-- rows -->
-        <div v-else role="listbox" aria-label="Contacts">
+        <div v-else-if="visibleContacts.length > 0" role="listbox" aria-label="Contacts">
           <button
-            v-for="contact in contacts.contacts"
+            v-for="contact in visibleContacts"
             :key="contact.id"
             class="grid w-full grid-cols-[32px_1fr] items-center gap-x-2 border-b border-base-300 px-3 py-2 text-left"
             :class="contacts.selectedId === contact.id ? 'bg-base-300/70' : 'hover:bg-base-300/50'"
@@ -176,6 +286,15 @@ function showMail() {
               Load more
             </button>
           </div>
+        </div>
+
+        <!-- A–Z jump narrowed the page to nothing -->
+        <div v-else class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
+          <IconGlyph name="people" :size="26" class="text-base-content/55" />
+          <p class="text-[13px] font-semibold">No loaded contact starts with “{{ initialFilter }}”</p>
+          <button class="btn btn-outline btn-sm text-base-content/70" @click="initialFilter = null">
+            Clear the jump
+          </button>
         </div>
       </div>
 
@@ -251,8 +370,19 @@ function showMail() {
             {{ contacts.selectedDetail.note }}
           </p>
 
-          <div class="mt-4 flex items-center gap-2 border-t border-base-300 pt-3">
+          <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-base-300 pt-3">
             <span class="agate flex-1">Filed under {{ contacts.selectedDetail.addressBookName }}</span>
+            <!-- WP 2.18: compose-to (the sheet's Send stays probe-gated) -->
+            <button
+              v-if="compose.entryVisible && (contacts.selectedDetail.emails.length > 0 || contacts.selectedDetail.email)"
+              class="btn btn-outline btn-sm h-7 gap-1 px-2.5"
+              title="New draft addressed to this contact"
+              data-testid="compose-to"
+              @click="composeTo"
+            >
+              <IconGlyph name="compose" :size="13" />
+              Compose to
+            </button>
             <button
               v-if="contacts.selectedDetail.emails.length > 0"
               class="btn btn-outline btn-sm h-7 gap-1 px-2.5"
@@ -261,6 +391,25 @@ function showMail() {
             >
               <IconGlyph name="search" :size="13" />
               Show mail
+            </button>
+            <button
+              v-if="domainOf"
+              class="btn btn-ghost btn-sm h-7 gap-1 px-2.5 text-base-content/70"
+              :title="`Search every record from @${domainOf}`"
+              @click="searchDomain"
+            >
+              <IconGlyph name="people" :size="13" />
+              @{{ domainOf }}
+            </button>
+            <button
+              class="btn btn-ghost btn-sm h-7 gap-1 px-2.5 text-base-content/70"
+              title="Export the card as a vCard (.vcf)"
+              aria-label="Export as vCard"
+              data-testid="vcard-export"
+              @click="downloadVcard(contacts.selectedDetail)"
+            >
+              <IconGlyph name="download" :size="13" />
+              vCard
             </button>
             <span class="agate" title="The address book is managed in Thunderbird">read-only</span>
           </div>
@@ -274,6 +423,7 @@ function showMail() {
             The card opens here — addresses, phones and notes, exactly as Thunderbird files them.
           </p>
         </div>
+      </div>
       </div>
     </div>
   </section>

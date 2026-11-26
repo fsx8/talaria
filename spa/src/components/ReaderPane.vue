@@ -10,7 +10,7 @@ import IconGlyph from "./IconGlyph.vue";
 import MoveMenu from "./MoveMenu.vue";
 import TagPicker from "./TagPicker.vue";
 import ThreadSection from "./ThreadSection.vue";
-import { byteSize, fullDate, groupCount, initials, parseAddress } from "../composables/format";
+import { byteSize, fullDate, groupCount, initials, parseAddress, selfRecipientKind } from "../composables/format";
 import type { AttachmentInfo, MessageRef } from "../api";
 import { getBackend } from "../api";
 import { parseIcsSummary, type IcsSummary } from "../api/ics";
@@ -235,6 +235,13 @@ watch(bodyHtml, () => {
 
 const sender = computed(() => parseAddress(mail.selectedDetail?.author ?? ""));
 const recipients = computed(() => parseAddress(mail.selectedDetail?.recipients ?? "").name);
+
+/** WP 2.9: the "To me"/"Cc me" badge in the meta grid. */
+const selfBadge = computed(() => {
+  const detail = mail.selectedDetail;
+  if (!detail) return null;
+  return selfRecipientKind(detail.recipients, detail.ccList, accounts.selfAddresses);
+});
 
 const accountColor = computed(() => {
   const folderPath = mail.selectedDetail?.folderPath;
@@ -691,6 +698,19 @@ function printSheet() {
             <MoveMenu :items="currentRef" />
             <!-- WP 4.1: tag editing beside the filing picker -->
             <TagPicker :items="currentRef" :disabled="mail.writeBusy" />
+            <!-- WP 2.10: archive — files into the account's Archive via the
+                 move path; the toast says so when the account has none -->
+            <button
+              class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/70"
+              title="Archive — files into this account's Archive folder (E)"
+              aria-label="Archive this record"
+              data-testid="archive-button"
+              :disabled="mail.writeBusy"
+              @click="mail.archiveItems(currentRef)"
+            >
+              <IconGlyph name="archive" :size="14" />
+              <span class="hidden md:inline">Archive</span>
+            </button>
             <!-- WP 7.2: delete to Trash — reversible, undo from the slip;
                  hidden in the Discarded scopes (one semantics per surface) -->
             <button
@@ -799,7 +819,17 @@ function printSheet() {
           </span>
 
           <span class="w-10 text-right agate">To</span>
-          <span class="truncate text-[12.5px] text-base-content/70" :title="mail.selectedDetail.recipients">{{ recipients }}</span>
+          <span class="flex min-w-0 items-center gap-2">
+            <span class="truncate text-[12.5px] text-base-content/70" :title="mail.selectedDetail.recipients">{{ recipients }}</span>
+            <!-- WP 2.9: the self-address badge beside the meta row -->
+            <span
+              v-if="selfBadge"
+              class="badge badge-ghost badge-sm agate flex-none !font-normal"
+              :title="selfBadge === 'to' ? 'Addressed to one of your addresses' : 'Your address is on the Cc line'"
+            >
+              {{ selfBadge === "to" ? "To me" : "Cc me" }}
+            </span>
+          </span>
 
           <template v-if="mail.selectedDetail.ccList">
             <span class="w-10 text-right agate">Cc</span>

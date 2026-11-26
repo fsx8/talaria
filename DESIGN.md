@@ -50,7 +50,7 @@ together.
 | `.masthead-rule` | The 2px accent rule under the wordmark |
 | `.unread-dot` | The accent-colored mark — always paired with heavier ink, never color alone |
 | `.account-chip` | Per-account hue chip (6 stable hues mapped to semantic tokens) |
-| `.register-prose` | Reading typography (Golos Text, 15.5px/1.65, max 68ch) |
+| `.register-prose` | Reading typography (Golos Text, 15.5px/1.65 default — scaleable S/M/L via the `--register-prose-size` setting, WP 2.23; the register and agate never scale), max 68ch |
 | `.marginalia` | Toast slips (180ms rise) |
 | `.flip-step` / `.arrive-step` | Motion: ≤120 ms two-frame steps, no long eases |
 

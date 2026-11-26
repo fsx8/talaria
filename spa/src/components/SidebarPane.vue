@@ -10,12 +10,14 @@ import type { Folder } from "../api/types";
 import AgendaWidget from "./AgendaWidget.vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
+import { MOVABLE_KINDS } from "../composables/moveTargets";
 import { DISCARDED_KINDS, useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
 import { useToastStore } from "../stores/toast";
 import { useSettingsStore } from "../stores/settings";
 import { useUiStore, type ActiveView } from "../stores/ui";
+import type { MessageRef } from "../api";
 
 const ui = useUiStore();
 const accounts = useAccountsStore();
@@ -49,6 +51,10 @@ onMounted(() => {
   void accounts.load();
   void accounts.loadSavedSearches(); // WP 3.2 — feature-detected
   void checkHealth();
+  // A drag cancelled anywhere still clears the ring (dragend fires on the
+  // source element, which lives in the register pane).
+  window.addEventListener("dragend", clearDrag);
+  window.addEventListener("drop", clearDrag);
 });
 
 const folders = computed(() => accounts.visibleFolders);
@@ -98,6 +104,55 @@ function selectAccount(id: string) {
   ui.closeRailDrawer();
 }
 
+/* ---- WP 2.6: drop targets on the rail's folder rows (desktop HTML5 DnD;
+ *  touch has no emulation — the long-press menu and the Move picker stay).
+ *  Delete-ish ends and the register's current scope never highlight. ---- */
+
+const dragOverPath = ref<string | null>(null);
+
+function canDrop(folder: Folder): boolean {
+  return MOVABLE_KINDS.has(folder.kind) && !DISCARDED_KINDS.has(folder.kind) && folder.path !== accounts.scopeFolder;
+}
+
+function onDragOver(event: DragEvent, folder: Folder) {
+  if (!canDrop(folder)) return;
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+  dragOverPath.value = folder.path;
+}
+
+function clearDrag() {
+  dragOverPath.value = null;
+}
+
+function onDrop(event: DragEvent, folder: Folder) {
+  clearDrag();
+  if (!canDrop(folder)) return;
+  event.preventDefault();
+  const raw =
+    event.dataTransfer?.getData("application/x-talaria-rows") || event.dataTransfer?.getData("text/plain");
+  if (!raw) return;
+  let items: MessageRef[] = [];
+  try {
+    const parsed = JSON.parse(raw) as { items?: unknown };
+    items = Array.isArray(parsed.items)
+      ? parsed.items.filter(
+          (item): item is MessageRef =>
+            typeof item === "object" && item !== null && typeof (item as MessageRef).id === "string" && typeof (item as MessageRef).folderPath === "string",
+        )
+      : [];
+  } catch {
+    return; // a foreign payload is simply not ours
+  }
+  // Origins gate like the pickers do: movable kinds only, no self-drops.
+  const movable = items.filter((item) => {
+    const origin = accounts.folderByPath(item.folderPath);
+    return origin && MOVABLE_KINDS.has(origin.kind) && !DISCARDED_KINDS.has(origin.kind) && item.folderPath !== folder.path;
+  });
+  if (movable.length === 0) return;
+  void mail.moveTo(movable, folder);
+}
+
 /* ---- WP 3.3: collapse + rail-side create ---- */
 
 function toggleCollapse(folder: Folder) {
@@ -129,13 +184,30 @@ async function submitCreate() {
 
 /* ---- Stage 2: saved searches ---- */
 
-/** Re-run a saved search (typed-query scope rules apply, as when typing it). */
+/** WP 2.15: the agate suffix describing what a run restores — captured
+ *  toggles and the scope folder (a gone folder says so up front). */
+function searchSuffix(entry: { unreadOnly?: boolean; flaggedOnly?: boolean; scopeFolder?: string | null }): string {
+  const parts: string[] = [];
+  if (entry.unreadOnly) parts.push("unread");
+  if (entry.flaggedOnly) parts.push("flagged");
+  if (entry.scopeFolder) {
+    const folder = accounts.folderByPath(entry.scopeFolder);
+    parts.push(folder?.name ?? "gone folder");
+  }
+  return parts.join(" · ");
+}
+
+function searchSuffixTitle(entry: { scopeFolder?: string | null }): string | undefined {
+  if (entry.scopeFolder && !accounts.folderByPath(entry.scopeFolder)) {
+    return "The saved folder no longer resolves — the run falls back to All mail.";
+  }
+  return undefined;
+}
+
+/** Re-run a saved search — the store action (shared with the WP 2.21
+ *  palette) restores the capture and lands the query. */
 function runSearch(id: string) {
-  const entry = searches.items.find((item) => item.id === id);
-  if (!entry) return;
-  ui.openView("mail");
-  mail.setSearchText(entry.query);
-  ui.closeRailDrawer();
+  searches.run(id);
 }
 
 /** Right-click or long-press removes the bookmark (client-side, no confirm —
@@ -289,9 +361,12 @@ function pressCancel() {
 
         <button
           class="flex min-w-0 flex-1 items-center gap-2 rounded-field py-1.5 text-left text-[13px]"
-          :class="accounts.scopeFolder === folder.path ? 'font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
+          :class="[accounts.scopeFolder === folder.path ? 'font-semibold' : 'text-base-content/70 hover:bg-base-300/50', dragOverPath === folder.path ? 'drop-target arrive-step' : '']"
           :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
           @click="selectScope(folder.path)"
+          @dragover="onDragOver($event, folder)"
+          @dragleave="clearDrag"
+          @drop="onDrop($event, folder)"
         >
           <IconGlyph :name="folderIcon(folder.kind)" :size="14" class="text-base-content/55" />
           <span class="flex-1 truncate">{{ folder.name }}</span>
@@ -480,11 +555,12 @@ function pressCancel() {
           class="flex min-w-0 flex-1 items-center gap-2 rounded-field px-2 py-1.5 text-left text-[13px] text-base-content/70 hover:bg-base-300/50"
           :class="mail.searchText.trim() === entry.query ? 'font-semibold text-base-content' : ''"
           :aria-current="mail.searchText.trim() === entry.query ? 'true' : undefined"
-          :title="`${entry.query} — right-click or long-press to remove`"
+          :title="`${entry.query} — right-click or long-press to remove${searchSuffixTitle(entry) ? ` · ${searchSuffixTitle(entry)}` : ''}`"
           @click="runSearch(entry.id)"
         >
           <IconGlyph name="search" :size="14" class="text-base-content/55" />
           <span class="min-w-0 flex-1 truncate">{{ searches.displayName(entry) }}</span>
+          <span v-if="searchSuffix(entry)" class="agate max-w-[14ch] flex-none truncate text-[10.5px] text-base-content/55">{{ searchSuffix(entry) }}</span>
         </button>
         <button
           type="button"

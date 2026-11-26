@@ -13,6 +13,15 @@ const mail = useMailStore();
 
 const reading = computed(() => ui.phoneView === "reader");
 
+/** WP 2.1: Back walks history only when this entry was pushed by opening a
+ *  record — otherwise (first entry, external nav) the list is shown in
+ *  place, never a dead back. */
+function goBack() {
+  const state = window.history.state as { viaMessage?: boolean } | null;
+  if (state?.viaMessage) window.history.back();
+  else ui.backToList();
+}
+
 function focusSearch() {
   const id = window.matchMedia("(max-width: 767px)").matches ? "talaria-search-phone" : "talaria-search";
   const input = document.getElementById(id) as HTMLInputElement | null;
@@ -32,7 +41,7 @@ function focusSearch() {
       <button
         class="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium"
         :class="ui.phoneView === 'reader' ? '' : 'text-base-content/55'"
-        @click="ui.backToList()"
+        @click="goBack"
       >
         <IconGlyph name="arrow-left" :size="17" />
         Back

@@ -3,16 +3,29 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, onMounted } from "vue";
+import { computed, onMounted, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
-import { useAgendaStore } from "../stores/agenda";
+import { useAgendaStore, AGENDA_MAX_WEEK_OFFSET } from "../stores/agenda";
+import { useMailStore } from "../stores/mail";
 
 const agenda = useAgendaStore();
+const mail = useMailStore();
 
 onMounted(() => {
   void agenda.load(true);
 });
+
+// WP 2.19 freshness heuristic: SSE carries mail, not calendar changes —
+// when a mail event lands after the agenda was loaded, a quiet forced
+// reload keeps the page from going stale. Nothing in the UI claims the
+// calendar is live.
+watch(
+  () => mail.lastMailEventAt,
+  (at) => {
+    if (at > agenda.loadedAt) void agenda.load(true);
+  },
+);
 
 const dayHeading = new Intl.DateTimeFormat(undefined, {
   weekday: "long",
@@ -78,15 +91,57 @@ const rangeLabel = computed(() => {
       >
         · {{ groupCount(agenda.openTaskCount) }} open tasks
       </span>
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs btn-circle ml-auto"
-        :aria-label="agenda.loading ? 'Loading agenda' : 'Refresh agenda'"
-        :title="agenda.loading ? 'Loading…' : 'Refresh'"
-        @click="agenda.load(true)"
-      >
-        <IconGlyph name="refresh" :size="13" :class="agenda.loading ? 'animate-spin' : ''" />
-      </button>
+      <!-- WP 2.19: the week paging -->
+      <div class="ml-auto flex flex-none items-center gap-0.5">
+        <span
+          v-if="agenda.weekOffset !== 0"
+          class="agate flex-none text-base-content/55"
+          role="note"
+        >
+          {{ agenda.weekOffset > 0 ? `+${agenda.weekOffset}` : agenda.weekOffset }} wk
+        </span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs btn-circle"
+          aria-label="Previous week"
+          title="Previous week"
+          data-testid="agenda-prev"
+          @click="agenda.goPrevWeek()"
+        >
+          <IconGlyph name="chevron-left" :size="13" />
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs h-6 agate px-1.5"
+          :class="agenda.weekOffset === 0 ? 'text-base-content/55' : 'text-primary'"
+          aria-label="Jump to the current week"
+          title="Today"
+          data-testid="agenda-today"
+          @click="agenda.goToday()"
+        >
+          Today
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs btn-circle"
+          :disabled="!agenda.canGoNext"
+          :aria-label="agenda.canGoNext ? 'Next week' : 'Next week — the register pages at most 8 weeks ahead'"
+          :title="agenda.canGoNext ? 'Next week' : 'Paging caps at 8 weeks ahead'"
+          data-testid="agenda-next"
+          @click="agenda.goNextWeek()"
+        >
+          <IconGlyph name="chevron-right" :size="13" />
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs btn-circle"
+          :aria-label="agenda.loading ? 'Loading agenda' : 'Refresh agenda'"
+          :title="agenda.loading ? 'Loading…' : 'Refresh'"
+          @click="agenda.load(true)"
+        >
+          <IconGlyph name="refresh" :size="13" :class="agenda.loading ? 'animate-spin' : ''" />
+        </button>
+      </div>
     </div>
 
     <div class="min-h-0 flex-1 overflow-y-auto">
@@ -190,7 +245,10 @@ const rangeLabel = computed(() => {
           More than 100 entries this week — the list is cut; narrow the calendar in Thunderbird.
         </p>
         <p v-else-if="agenda.events.length === 0 && agenda.tasks.length === 0" class="agate">
-          No calendar entries in the next 7 days.
+          {{ agenda.weekOffset === 0 ? "No calendar entries in the next 7 days." : "No calendar entries in this week." }}
+        </p>
+        <p v-if="!agenda.canGoNext" class="agate mt-1 text-base-content/55">
+          The agenda pages at most {{ AGENDA_MAX_WEEK_OFFSET }} weeks ahead — further planning stays in Thunderbird.
         </p>
       </div>
     </div>

@@ -7,9 +7,9 @@ import { computed, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import type { MessageRef } from "../api";
 import type { Folder } from "../api/types";
+import { moveTargets, type FolderGroup } from "../composables/moveTargets";
 import { useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
-import { useSettingsStore } from "../stores/settings";
 
 /**
  * The filing menu (Round 3, W1 organize): a dropdown register of folders,
@@ -28,7 +28,6 @@ const props = defineProps<{
 
 const accounts = useAccountsStore();
 const mail = useMailStore();
-const settings = useSettingsStore();
 
 const root = ref<HTMLDetailsElement | null>(null);
 const creatingUnder = ref<string | null>(null);
@@ -60,33 +59,10 @@ function onPanelKeydown(event: KeyboardEvent) {
   }
 }
 
-/** Folders a move may target: real mail places only — no delete-ish ends. */
-const MOVABLE_KINDS = new Set(["inbox", "sent", "archive", "folder", "savedsearch"]);
-
-interface FolderGroup {
-  accountId: string;
-  label: string;
-  rootPath: string | null;
-  folders: Folder[];
-}
-
-const groups = computed<FolderGroup[]>(() => {
-  const out: FolderGroup[] = [];
-  // Hidden accounts (Stage 2) are not offered as move targets either.
-  for (const account of accounts.visibleAccounts) {
-    const folders = (accounts.foldersByAccount[account.id] ?? []).filter((f) => MOVABLE_KINDS.has(f.kind));
-    if (folders.length === 0) continue;
-    const top = folders.find((f) => f.depth === 0);
-    out.push({
-      accountId: account.id,
-      label: settings.accountLabel(account),
-      // The account root URI: a depth-0 path minus its last segment.
-      rootPath: top ? top.path.slice(0, top.path.lastIndexOf("/")) : null,
-      folders,
-    });
-  }
-  return out;
-});
+/** Folders a move may target: real mail places only — no delete-ish ends.
+ *  WP 2.5: the definition moved to composables/moveTargets.ts (shared with
+ *  the row context menu and the drop targets); behavior unchanged. */
+const groups = computed<FolderGroup[]>(() => moveTargets());
 
 /** The (uniform) current folder of the entries — marked, not clickable.
  *  A mixed-folder batch has no single origin: the header says so instead

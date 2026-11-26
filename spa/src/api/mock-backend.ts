@@ -1242,6 +1242,18 @@ export const MOCK_LIVE_TOOLS = [
  *  ONLY for the send/delete pair (Tier 3 flips them server-side). */
 const FORBIDDEN_TOOLS = new Set(["displayMessage", "deleteFolder", "renameFolder", "moveFolder"]);
 
+/** WP 2.11: the live backend's arrival trigger lives here so the harnesses
+ *  can fire a demo arrival deterministically (45 s/120 s timers are too
+ *  slow and too flaky). A real exported trigger — importable, testable —
+ *  never a window shim. */
+const mockArrivalTriggers: Array<() => void> = [];
+
+/** Fire one demo arrival on the current mock backend. No-op when no mock
+ *  backend has been created yet. */
+export function __talariaMockArrive(): void {
+  for (const trigger of mockArrivalTriggers) trigger();
+}
+
 export interface MockBackendOptions {
   /** Overrides the probe fixture (tests/harnesses). Filtered against the
    *  seam's hard-forbidden list; the default stays the live mirror. */
@@ -1331,6 +1343,59 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
   const syncArrivals = new Set<string>();
 
   let lastUnread = countUnread();
+
+  /** The demo mail-event listeners (WP 2.11: backend-level set so both the
+   *  scheduled and the harness-triggered arrivals reach every listener). */
+  const mailListeners = new Set<MailEventCallback>();
+
+  /** Inject one demo arrival into the register and announce it. */
+  function fireArrival(seed: { subject: string; author: string; accountId: string }) {
+    const account = compiled.accounts.find((a) => a.id === seed.accountId);
+    const inbox = compiled.folders.find((f) => f.accountId === seed.accountId && f.kind === "inbox");
+    if (!account || !inbox) return;
+    const id = `demo-${Date.now()}`;
+    const row: CompiledMessage = {
+      summary: {
+        id,
+        folderPath: inbox.path,
+        subject: seed.subject,
+        author: seed.author,
+        recipients: account.email,
+        ccList: "",
+        date: new Date().toISOString(),
+        read: false,
+        flagged: false,
+        tags: [],
+        preview: "Arrived during this demo session — injected by the mock backend.",
+        hasAttachments: undefined,
+      },
+      detail: {
+        body: `**Demo arrival.** This message was injected by the mock backend to demonstrate the SSE folio flip.\n\nThe real sidecar sends the same \`mail\` event over \`GET /events\` whenever the unread count changes.`,
+        bodyFormat: "markdown",
+        attachments: [],
+        authentication: undefined,
+        bodyTruncated: false,
+      },
+    };
+    compiled.messages.set(id, row);
+    inbox.total += 1;
+    inbox.unread += 1;
+    const unread = countUnread();
+    const event: MailEvent = { unread, previous: lastUnread, ts: new Date().toISOString() };
+    lastUnread = unread;
+    for (const listener of mailListeners) listener(event);
+  }
+
+  /** WP 2.11: the harness trigger registry — last backend wins (one app
+   *  instance per run). */
+  mockArrivalTriggers.length = 0;
+  mockArrivalTriggers.push(() => {
+    fireArrival({
+      subject: "[wernerstudio/atelier-api] Zeynep merged PR #412 into main",
+      author: "GitHub <notifications@github.com>",
+      accountId: "account1",
+    });
+  });
 
   function countUnread(): number {
     let unread = 0;
@@ -2180,9 +2245,12 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
       return CONTACT_BOOKS.map((b) => ({ id: b.addressBookId, name: b.name, readOnly: b.readOnly, isDefault: b.default }));
     },
 
-    async searchContacts(query, offset = 0): Promise<ContactSearchResult> {
+    async searchContacts(query, offset = 0, addressBookId?: string): Promise<ContactSearchResult> {
       const q = (query ?? "").trim().toLowerCase();
       const matched = CONTACT_SEEDS.filter((c) => {
+        // WP 2.18: an explicit book scopes the demo search (honest seam
+        // parity with the addon's addressBookId arg).
+        if (addressBookId && c.book !== addressBookId) return false;
         if (!q) return true;
         const hay = `${c.displayName} ${c.emails.join(" ")} ${c.organization ?? ""} ${c.lastName ?? ""}`.toLowerCase();
         return q.split(/\s+/).every((word) => hay.includes(word));
@@ -2284,65 +2352,37 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
     },
 
     onMailEvent(callback: MailEventCallback) {
+      // WP 2.11: the listeners live in a set at the backend level so the
+      // demo arrivals (scheduled AND harness-triggered) reach them all.
+      mailListeners.add(callback);
       // Two scheduled demo arrivals make the folio flip observable in dev.
-      const timers: ReturnType<typeof setTimeout>[] = [];
-      const arrival = (seed: { subject: string; author: string; accountId: string }) => {
-        const account = compiled.accounts.find((a) => a.id === seed.accountId);
-        const inbox = compiled.folders.find((f) => f.accountId === seed.accountId && f.kind === "inbox");
-        if (!account || !inbox) return;
-        const id = `demo-${Date.now()}`;
-        const row: CompiledMessage = {
-          summary: {
-            id,
-            folderPath: inbox.path,
-            subject: seed.subject,
-            author: seed.author,
-            recipients: account.email,
-            ccList: "",
-            date: new Date().toISOString(),
-            read: false,
-            flagged: false,
-            tags: [],
-            preview: "Arrived during this demo session — injected by the mock backend.",
-            hasAttachments: undefined,
-          },
-          detail: {
-            body: `**Demo arrival.** This message was injected by the mock backend to demonstrate the SSE folio flip.\n\nThe real sidecar sends the same \`mail\` event over \`GET /events\` whenever the unread count changes.`,
-            bodyFormat: "markdown",
-            attachments: [],
-            authentication: undefined,
-            bodyTruncated: false,
-          },
-        };
-        compiled.messages.set(id, row);
-        inbox.total += 1;
-        inbox.unread += 1;
-        const unread = countUnread();
-        const event: MailEvent = { unread, previous: lastUnread, ts: new Date().toISOString() };
-        lastUnread = unread;
-        callback(event);
-      };
-      timers.push(
+      const timers: ReturnType<typeof setTimeout>[] = [
         setTimeout(() => {
-          arrival({
+          fireArrival({
             subject: "Druckfreigabe für die Banner — können wir starten?",
             author: "Zeynep Aydın <zeynep@druckwerk-nk.de>",
             accountId: "account1",
           });
         }, 45_000),
-      );
-      timers.push(
         setTimeout(() => {
-          arrival({
+          fireArrival({
             subject: "[wernerstudio/atelier-api] Zeynep merged PR #412 into main",
             author: "GitHub <notifications@github.com>",
             accountId: "account1",
           });
         }, 120_000),
-      );
+      ];
       return () => {
+        mailListeners.delete(callback);
         for (const timer of timers) clearTimeout(timer);
       };
+    },
+
+    /** WP 2.12: the demo stream never drops — an honest no-op (required by
+     *  the optional-seam pattern; the banner leans on the failed-call
+     *  counter alone in mock mode). */
+    onConnectionChange(_cb: (up: boolean) => void) {
+      return () => {};
     },
   };
 }

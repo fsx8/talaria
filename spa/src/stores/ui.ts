@@ -4,9 +4,47 @@
 
 import { defineStore } from "pinia";
 import { backendKind } from "../api";
+import {
+  normalizeRouteState,
+  parseUrl,
+  resolveFolderToken,
+  urlForState,
+  type RouteState,
+  type RouteView,
+} from "../composables/links";
+import { useAccountsStore } from "./accounts";
+import { useMailStore } from "./mail";
+import type { MessageSummary } from "../api/types";
+
+/**
+ * Top-level view state + the WP 2.1 URL routing glue. Hand-rolled history
+ * wiring (no vue-router): every store mutation that represents navigation
+ * pushes or replaces an entry through `syncRoute`, and `popstate` applies
+ * history entries back onto the stores. `history.state` always carries the
+ * RESOLVED route — tokens are parsed exactly once, at boot.
+ */
 
 /** Top-level view behind the rail switcher: mail register, contacts, agenda, settings. */
-export type ActiveView = "mail" | "contacts" | "agenda" | "settings";
+export type ActiveView = RouteView;
+
+/** A minimal stand-in summary for a deep-linked record that is not on the
+ *  loaded page — enough for `mail.select` to run `getMessage`; a stale id
+ *  then lands in the reader's honest error state. */
+function minimalSummary(id: string, folderPath: string): MessageSummary {
+  return {
+    id,
+    folderPath,
+    subject: "",
+    author: "",
+    recipients: "",
+    ccList: "",
+    date: "",
+    read: false,
+    flagged: false,
+    tags: [],
+    preview: "",
+  };
+}
 
 export const useUiStore = defineStore("ui", {
   state: () => ({
@@ -19,6 +57,8 @@ export const useUiStore = defineStore("ui", {
     railDrawerOpen: false,
     /** Stage 2: the keyboard-shortcuts help overlay. */
     shortcutsOpen: false,
+    /** WP 2.21: the command palette (Ctrl/Cmd+K). */
+    paletteOpen: false,
   }),
   getters: {
     isPhone(state): boolean {
@@ -27,15 +67,135 @@ export const useUiStore = defineStore("ui", {
     },
   },
   actions: {
-    /** Deep-link + back/forward support for the one routed view (/settings).
-     *  The sidecar's SPA fallback serves index.html for extension-less paths. */
+    /* ---- WP 2.1: URL routing & deep links ---- */
+
+    /** The resolved route the stores currently describe. */
+    routeState(): RouteState {
+      const accounts = useAccountsStore();
+      const mail = useMailStore();
+      const messageId = mail.selectedId ?? undefined;
+      let folderPath: string | null | undefined =
+        this.activeView === "mail" ? accounts.scopeFolder : undefined;
+      if (messageId) {
+        // The open record's own folder wins over the register scope — the
+        // URL token must resolve to where the record is filed.
+        folderPath =
+          mail.selectedSummary?.folderPath
+          ?? mail.detailById.get(messageId)?.folderPath
+          ?? folderPath;
+      }
+      return {
+        view: this.activeView,
+        folderPath,
+        messageId,
+        q: mail.searchText || undefined,
+      };
+    },
+
+    /** Write the URL for the current store state. No-op when the URL already
+     *  matches. `extra` overrides individual fields (e.g. a scope switch
+     *  drops the messageId; an open record sets its own folder). viaMessage
+     *  carries over from the current entry unless overridden — a prev/next
+     *  replace must not break PhoneNav's Back. */
+    syncRoute(mode: "push" | "replace", extra: RouteState = {}) {
+      const current = normalizeRouteState(window.history.state);
+      const state: RouteState = {
+        ...this.routeState(),
+        ...(current?.viaMessage ? { viaMessage: true } : {}),
+        ...extra,
+      };
+      const url = urlForState(state);
+      if (window.location.pathname + window.location.search === url) return;
+      if (mode === "push") window.history.pushState(state, "", url);
+      else window.history.replaceState(state, "", url);
+    },
+
+    /** Deep-link + back/forward support. The sidecar's SPA fallback serves
+     *  index.html for extension-less paths. `popstate` reads the RESOLVED
+     *  route from history.state; only entries without one (external nav)
+     *  fall back to parsing the URL. */
     initViewRouting() {
-      if (window.location.pathname === "/settings") this.activeView = "settings";
       window.addEventListener("popstate", () => {
-        this.activeView = window.location.pathname === "/settings" ? "settings" : "mail";
-        this.railDrawerOpen = false;
+        const state = normalizeRouteState(window.history.state);
+        if (state) {
+          void this.applyRouteState(state);
+          return;
+        }
+        const accounts = useAccountsStore();
+        const parsed = parseUrl(window.location.pathname, window.location.search);
+        const folderPath = parsed.folderToken
+          ? resolveFolderToken(accounts.folderTokenMap, parsed.folderToken)
+          : null;
+        void this.applyRouteState({
+          view: parsed.view,
+          folderPath,
+          messageId: parsed.messageId ?? undefined,
+          q: parsed.q ?? undefined,
+        });
       });
     },
+
+    /** Apply a route onto the stores — popstate and boot restore share this
+     *  path. Writes NO history: the entry is already current. */
+    async applyRouteState(state: RouteState) {
+      const accounts = useAccountsStore();
+      const mail = useMailStore();
+      this.activeView = state.view ?? "mail";
+      this.railDrawerOpen = false;
+      if (this.activeView !== "mail") return;
+      // Folder scope: the token was already resolved upstream (a miss
+      // arrived as null = All mail, silently — never an error).
+      const targetScope = state.folderPath === undefined ? accounts.scopeFolder : state.folderPath;
+      const targetQ = state.q ?? "";
+      const scopeChanged = targetScope !== accounts.scopeFolder;
+      const qChanged = targetQ !== mail.searchText;
+      if (scopeChanged) accounts.scopeFolder = targetScope;
+      if (qChanged) mail.searchText = targetQ;
+      const targetMessage = state.messageId ?? null;
+      if (!targetMessage && mail.selectedId) mail.clearSelection();
+      this.phoneView = targetMessage ? "reader" : "list";
+      if (scopeChanged || qChanged) {
+        const expected = mail.refreshSeq + 1;
+        await mail.refresh();
+        if (mail.refreshSeq !== expected) return; // a newer query won — stale restore
+      }
+      if (targetMessage && targetMessage !== mail.selectedId) {
+        const summary =
+          mail.messages.find((m) => m.id === targetMessage)
+          ?? (targetScope ? minimalSummary(targetMessage, targetScope) : null);
+        if (summary) void mail.select(targetMessage, summary, { route: "none" });
+      }
+    },
+
+    /** Boot restore: parse the location ONCE, resolve the folder token,
+     *  apply without pushing, and stamp history.state so popstate never
+     *  re-parses. Returns true when the restore ran the register refresh
+     *  itself (the caller skips its own first fetch then). */
+    async restoreFromLocation(): Promise<boolean> {
+      const accounts = useAccountsStore();
+      const parsed = parseUrl(window.location.pathname, window.location.search);
+      const folderPath = parsed.folderToken
+        ? resolveFolderToken(accounts.folderTokenMap, parsed.folderToken)
+        : parsed.view === "mail"
+          ? null
+          : undefined;
+      const state: RouteState = {
+        view: parsed.view,
+        folderPath,
+        messageId: parsed.messageId ?? undefined,
+        q: parsed.q ?? undefined,
+      };
+      window.history.replaceState(state, "", window.location.pathname + window.location.search);
+      const mail = useMailStore();
+      const willRefresh =
+        state.view === "mail"
+        && ((state.folderPath !== undefined && state.folderPath !== accounts.scopeFolder)
+          || (state.q ?? "") !== mail.searchText
+          || state.messageId !== undefined);
+      await this.applyRouteState(state);
+      return willRefresh;
+    },
+
     openReader() {
       this.phoneView = "reader";
       this.railDrawerOpen = false;
@@ -46,10 +206,7 @@ export const useUiStore = defineStore("ui", {
     openView(view: ActiveView) {
       if (this.activeView !== view) {
         this.activeView = view;
-        const target = view === "settings" ? "/settings" : "/";
-        if (window.location.pathname !== target) {
-          window.history.pushState({ view }, "", target);
-        }
+        this.syncRoute("push");
       }
       this.railDrawerOpen = false;
     },
@@ -64,6 +221,13 @@ export const useUiStore = defineStore("ui", {
     },
     closeShortcuts() {
       this.shortcutsOpen = false;
+    },
+    openPalette() {
+      this.paletteOpen = true;
+      this.railDrawerOpen = false;
+    },
+    closePalette() {
+      this.paletteOpen = false;
     },
   },
 });

@@ -5,10 +5,12 @@
 import { defineStore } from "pinia";
 import { getBackend } from "../api";
 import type { Account, BootstrapData, Folder } from "../api/types";
+import { tokenMapFromFolders } from "../composables/links";
 import { useMailStore } from "./mail";
 import { useSettingsStore } from "./settings";
 import { useToastStore } from "./toast";
 import { scheduleBootSnapshotPersist } from "./boot";
+import { useUiStore } from "./ui";
 
 /**
  * The register rail: accounts with their color chips, folders with their
@@ -117,6 +119,15 @@ export const useAccountsStore = defineStore("accounts", {
         return (this.foldersByAccount[accountId] ?? []).find((f) => f.kind === "trash") ?? null;
       };
     },
+    /** WP 2.10: the Archive folder of the account a folder URI belongs to
+     *  (or null — the archive action then says so honestly). */
+    archiveOfFolderPath(): ((folderPath: string) => Folder | null) {
+      return (folderPath: string): Folder | null => {
+        const accountId = this.accountOfFolder(folderPath);
+        if (!accountId) return null;
+        return (this.foldersByAccount[accountId] ?? []).find((f) => f.kind === "archive") ?? null;
+      };
+    },
     /** Every identity address of every visible account — "self" for reply-all. */
     selfAddresses(): Set<string> {
       const addresses = new Set<string>();
@@ -174,6 +185,13 @@ export const useAccountsStore = defineStore("accounts", {
         }
         return true;
       });
+    },
+    /** WP 2.1: token → folder URI over every known folder. Reactive —
+     *  rebuilt on boot and after every loadFolders without extra wiring. */
+    folderTokenMap(state): Map<string, string> {
+      const all: Folder[] = [];
+      for (const folders of Object.values(state.foldersByAccount)) all.push(...folders);
+      return tokenMapFromFolders(all);
     },
     /** True when a folder has at least one direct child (the rail shows a
      *  collapse chevron only then). */
@@ -251,11 +269,16 @@ export const useAccountsStore = defineStore("accounts", {
       if (this.selectedAccountId === id) return;
       this.selectedAccountId = id;
       this.scopeFolder = null;
+      // WP 2.1: account selection clears the scope — the URL follows (the
+      // scheme has no account segment; All mail is what the register shows).
+      useUiStore().syncRoute("push", { messageId: undefined, viaMessage: undefined });
       await useMailStore().refresh();
     },
 
     async selectScope(scope: "all" | string) {
       this.scopeFolder = scope === "all" ? null : scope;
+      // WP 2.1: the scope rides the URL as a folder token.
+      useUiStore().syncRoute("push", { messageId: undefined, viaMessage: undefined });
       await useMailStore().refresh();
     },
 

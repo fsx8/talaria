@@ -56,6 +56,33 @@ describe("demo register via the MailBackend seam", () => {
   });
 });
 
+/** WP 2.18 (Tier 2): the seam pins the searchContacts signature — the
+ *  third parameter is the optional addressBookId (the addon tool arg,
+ *  confirmed against the live tools/list). The mock implements the honest
+ *  equivalent: pinning scopes the demo search. */
+describe("searchContacts — the addressBookId seam extension (WP 2.18)", () => {
+  beforeEach(() => {
+    setActivePinia(createPinia());
+  });
+
+  it("carries the optional third parameter (offset, addressBookId)", async () => {
+    const backend = getBackend();
+    // The signature (query, offset?, addressBookId?) is enforced by the
+    // seam's TypeScript contract; here we pin the BEHAVIOR: a pinned book
+    // scopes the answer, an unpinned one searches everything.
+    const books = await backend.listAddressBooks();
+    expect(books.length).toBeGreaterThan(0);
+    const all = await backend.searchContacts("", 0);
+    const scoped = await backend.searchContacts("", 0, books[0]!.id);
+    expect(scoped.contacts.length).toBeGreaterThan(0);
+    expect(scoped.contacts.every((c) => c.addressBookId === books[0]!.id)).toBe(true);
+    expect(scoped.contacts.length).toBeLessThan(all.contacts.length);
+    // An unknown book scopes to nothing — honest, never a silent widen.
+    const empty = await backend.searchContacts("", 0, "no-such-book");
+    expect(empty.contacts).toEqual([]);
+  });
+});
+
 /** WP 1.9 (Tier 1): the recents digest — mock envelope parity, the
  *  daysBack cap, and the last-visit bookkeeping round-trip. */
 describe("the recents digest (WP 1.9)", () => {

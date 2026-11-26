@@ -787,7 +787,54 @@ async function forwardDraftCall(target: ComposeTarget, fields: DraftFields): Pro
 
 export function createRealBackend(): MailBackend {
   const listeners = new Set<MailEventCallback>();
+  /** WP 2.12: connection-state registry — shares the mail stream with a
+   *  JOINT close condition (the source closes only when both registries
+   *  are empty), so the second registry can neither leak the stream nor
+   *  close it under live subscribers. */
+  const connectionListeners = new Set<(up: boolean) => void>();
   let source: EventSource | null = null;
+
+  /** One shared EventSource for both registries. */
+  function ensureSource() {
+    if (source) return;
+    source = new EventSource("/events");
+    source.addEventListener("hello", (event) => {
+      // The sidecar's authoritative global unread seeds the folio at
+      // connect time (folder tallies alone would undercount until the
+      // first mail event). `isHello` lets the store skip the refresh
+      // burst — a hello is not a change (Round-2 perf).
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
+        for (const listener of listeners) {
+          listener({
+            unread: payload.unread,
+            previous: payload.unread,
+            ts: payload.ts,
+            isHello: true,
+          });
+        }
+      } catch {
+        /* malformed hello — the next mail event re-syncs us */
+      }
+    });
+    source.addEventListener("mail", (event) => {
+      try {
+        const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
+        for (const listener of listeners) listener(payload);
+      } catch {
+        /* a malformed event is dropped; the next one re-syncs us */
+      }
+    });
+    // WP 2.12: the browser owns reconnects (the server sends `retry:`);
+    // the banner only says what is true — down on error, up on every
+    // (re)open.
+    source.onopen = () => {
+      for (const cb of connectionListeners) cb(true);
+    };
+    source.onerror = () => {
+      for (const cb of connectionListeners) cb(false);
+    };
+  }
 
   /* ---- Stage 2: read-for-export (.eml source, attachment bytes) ---- */
 
@@ -1428,9 +1475,12 @@ export function createRealBackend(): MailBackend {
       return list.map(mapAddressBook);
     },
 
-    async searchContacts(query, offset = 0): Promise<ContactSearchResult> {
+    async searchContacts(query, offset = 0, addressBookId?: string): Promise<ContactSearchResult> {
       const args: Record<string, unknown> = { query: query ?? "", maxResults: 50 };
       if (offset > 0) args.offset = offset;
+      // WP 2.18: scope to one address book when the caller pins one (the
+      // addon arg is `addressBookId`; the generic proxy passes it through).
+      if (addressBookId) args.addressBookId = addressBookId;
       const data = await call<Record<string, unknown>>("searchContacts", args);
       const rows = Array.isArray(data.contacts)
         ? data.contacts.filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null)
@@ -1485,40 +1535,27 @@ export function createRealBackend(): MailBackend {
 
     onMailEvent(callback: MailEventCallback) {
       listeners.add(callback);
-      if (!source) {
-        source = new EventSource("/events");
-        source.addEventListener("hello", (event) => {
-          // The sidecar's authoritative global unread seeds the folio at
-          // connect time (folder tallies alone would undercount until the
-          // first mail event). `isHello` lets the store skip the refresh
-          // burst — a hello is not a change (Round-2 perf).
-          try {
-            const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
-            for (const listener of listeners) {
-              listener({
-                unread: payload.unread,
-                previous: payload.unread,
-                ts: payload.ts,
-                isHello: true,
-              });
-            }
-          } catch {
-            /* malformed hello — the next mail event re-syncs us */
-          }
-        });
-        source.addEventListener("mail", (event) => {
-          try {
-            const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
-            for (const listener of listeners) listener(payload);
-          } catch {
-            /* a malformed event is dropped; the next one re-syncs us */
-          }
-        });
-        // The server sends `retry:` and reconnects automatically.
-      }
+      ensureSource();
       return () => {
         listeners.delete(callback);
-        if (listeners.size === 0 && source) {
+        // WP 2.12: the stream closes only when BOTH registries are empty —
+        // a live connection listener must neither leak the source nor see
+        // it closed under its feet.
+        if (listeners.size === 0 && connectionListeners.size === 0 && source) {
+          source.close();
+          source = null;
+        }
+      };
+    },
+
+    /** WP 2.12: honest connection state. Shares the mail EventSource (one
+     *  stream, two registries, joint close condition above). */
+    onConnectionChange(cb: (up: boolean) => void) {
+      connectionListeners.add(cb);
+      ensureSource();
+      return () => {
+        connectionListeners.delete(cb);
+        if (listeners.size === 0 && connectionListeners.size === 0 && source) {
           source.close();
           source = null;
         }
@@ -1531,6 +1568,7 @@ export function createRealBackend(): MailBackend {
       source?.close();
       source = null;
       listeners.clear();
+      connectionListeners.clear();
     },
   };
 }

@@ -29,14 +29,14 @@ async function newPage(width, height) {
   const p = await ctx.newPage();
   p.on("pageerror", (e) => result.errors.push(`w${width}: ${String(e).slice(0, 120)}`));
   await p.goto(BASE, { waitUntil: "domcontentloaded" });
-  await p.waitForSelector("[role=option]", { timeout: 20_000 });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
   return { ctx, p };
 }
 
 /** Click the first row that is a mail (rows may lead with a draft entry —
  *  "To: " prefix — which opens the composer, not the reader). */
 async function clickMailRow(p) {
-  const rows = await p.$$("[role=option]");
+  const rows = await p.$$('[aria-label="Messages"] [role=option]');
   for (let i = 0; i < Math.min(rows.length, 6); i++) {
     const label = ((await rows[i].textContent()) ?? "").trim();
     if (label.startsWith("To: ")) continue; // draft row → composer
@@ -71,7 +71,7 @@ const batchButtonsInsidePane = (p) =>
 /* ---- desktop 1440×900: reader, move picker, batch bar, folio ---- */
 {
   const { ctx, p } = await newPage(1440, 900);
-  result.steps.rows = await p.$$eval("[role=option]", (els) => els.length);
+  result.steps.rows = await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
   result.steps.selectVisible = await p.isVisible('button:has-text("Select")');
 
   // open a demo message and use the reader Move picker — NOT the seeded demo
@@ -134,7 +134,7 @@ const batchButtonsInsidePane = (p) =>
       return btn?.querySelector("span.tabular")?.textContent?.trim() ?? "0";
     });
   result.folioUnread = { start: await folioText(), rail: await railText() };
-  const unreadRow = p.locator('[role=option]:has(.unread-dot)').filter({ hasNotText: "To: " }).first();
+  const unreadRow = p.locator('[aria-label="Messages"] [role=option]:has(.unread-dot)').filter({ hasNotText: "To: " }).first();
   await unreadRow.hover();
   await unreadRow.locator('button[title="Mark read"], button[aria-label="Mark read"]').first().click();
   await p.waitForFunction(
@@ -236,7 +236,7 @@ const batchButtonsInsidePane = (p) =>
   result.steps.discardedScopeHead = await p.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
   // the scope renders rows (the demo Trash seeds junk mail via discard flows —
   // honest empty is also acceptable, but Select must stay hidden either way)
-  result.steps.discardedRows = await p.$$eval("[role=option]", (els) => els.length);
+  result.steps.discardedRows = await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
   // back to All mail → Select returns
   await p.locator("aside button", { hasText: "All mail" }).first().click();
   await p.waitForTimeout(1_200);
@@ -249,7 +249,7 @@ const batchButtonsInsidePane = (p) =>
   const { ctx, p } = await newPage(1440, 900);
   await p.fill("#talaria-search", "second round of variants");
   await p.waitForTimeout(900);
-  await p.locator('[role=option]', { hasText: "second round" }).first().click();
+  await p.locator('[aria-label="Messages"] [role=option]', { hasText: "second round" }).first().click();
   await p.waitForSelector("article.record-sheet", { timeout: 10_000 });
   await p.waitForSelector('section[aria-label="Conversation"]', { timeout: 15_000 });
   // reply-to-newest opens the composer prefilled as a reply draft
@@ -330,7 +330,7 @@ const batchButtonsInsidePane = (p) =>
   result.steps.syncToast = await p.$$eval(".toast", (els) =>
     els.some((t) => (t.textContent ?? "").includes("Checked Inbox for new mail")),
   );
-  result.steps.syncArrival = await p.$$eval("[role=option]", (els) =>
+  result.steps.syncArrival = await p.$$eval('[aria-label="Messages"] [role=option]', (els) =>
     els.some((r) => (r.textContent ?? "").includes("Sync-now arrival")),
   );
   result.steps.syncSpinnerCleared = !(await p.$$eval('aside button[aria-label^="Sync now: Inbox"]', (els) =>
@@ -397,7 +397,7 @@ const batchButtonsInsidePane = (p) =>
   await undoSlip.locator('button:has-text("Undo")').click();
   await p.waitForTimeout(3_000);
   result.steps.undoRestored = await p.$$eval(
-    "[role=option]",
+    '[aria-label="Messages"] [role=option]',
     (els, subject) => els.some((r) => (r.textContent ?? "").includes(subject)),
     movedSubject,
   );
@@ -414,7 +414,7 @@ const batchButtonsInsidePane = (p) =>
   result.steps.runFiltersSkipToast = await p.$$eval(".toast", (els) =>
     els.some((t) => (t.textContent ?? "").includes("Weekly digest (not Manually Run)")),
   );
-  result.steps.filterDemoMoved = !(await p.$$eval("[role=option]", (els) =>
+  result.steps.filterDemoMoved = !(await p.$$eval('[aria-label="Messages"] [role=option]', (els) =>
     els.some((r) => (r.textContent ?? "").includes("filter demo")),
   ));
 
@@ -440,14 +440,14 @@ const batchButtonsInsidePane = (p) =>
   // single-row delete: hover → trash → gone from the register, undo returns it
   await p.fill("#talaria-search", "");
   await p.waitForTimeout(600);
-  const victim = p.locator("[role=option]").filter({ hasNotText: "To: " }).first();
+  const victim = p.locator('[aria-label="Messages"] [role=option]').filter({ hasNotText: "To: " }).first();
   const victimSubject = ((await victim.textContent()) ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
   await victim.hover();
   await victim.locator('button[aria-label^="Delete entry"]').first().click();
   await p.waitForTimeout(900);
   result.steps.deleteSlipShown = await p.isVisible(".toast >> text=Deleted");
   result.steps.deleteRowGone = !await p.$$eval(
-    "[role=option]",
+    '[aria-label="Messages"] [role=option]',
     (els, label) => els.some((r) => (r.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60) === label),
     victimSubject,
   );
@@ -455,7 +455,7 @@ const batchButtonsInsidePane = (p) =>
   await undoSlip.locator('button:has-text("Undo")').click();
   await p.waitForTimeout(2_500);
   result.steps.deleteUndoRestores = await p.$$eval(
-    "[role=option]",
+    '[aria-label="Messages"] [role=option]',
     (els, label) => els.some((r) => (r.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60) === label),
     victimSubject,
   );
@@ -509,7 +509,7 @@ const batchButtonsInsidePane = (p) =>
   });
   const p2 = await ctx2.newPage();
   await p2.goto(BASE, { waitUntil: "domcontentloaded" });
-  await p2.waitForSelector("[role=option]", { timeout: 20_000 });
+  await p2.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
   const trashBtn2 = p2.locator("aside button", { hasText: "Trash" }).first();
   // put a row into Trash first (move via the reader picker)
   await clickMailRow(p2);
@@ -545,12 +545,151 @@ const batchButtonsInsidePane = (p) =>
   result.steps.emptyToast = await p2.$$eval(".toast", (els) =>
     els.some((t) => /Emptied Trash/.test(t.textContent ?? "")),
   );
-  result.steps.emptyRowsGone = (await p2.$$eval("[role=option]", (els) => els.length)) === 0;
+  result.steps.emptyRowsGone = (await p2.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length)) === 0;
   // the dialog is refused unscoped (no Empty button on All mail)
   await p2.locator("aside button", { hasText: "All mail" }).first().click();
   await p2.waitForTimeout(1_200);
   result.steps.emptyRefusedUnscoped = (await p2.$$eval('button:has-text("Empty Trash")', (els) => els.length)) === 0;
   await ctx2.close();
+}
+
+result.steps.errorsCount = result.errors.length;
+
+/* ---- Tier 2 WP 2.5 row context menu · 2.8 select-all-from-sender ·
+ * 2.10 archive quick action (E key + reader button + honest fallback).
+ * Register rows are scoped via [data-row-id]; the suggestion panel's
+ * role=option rows never collide with them. ---- */
+{
+  const { ctx, p } = await newPage(1440, 900);
+
+  // 2.5: right-click a movable (non-draft) row → the menu opens with the
+  // probe-gated items; "Search from this sender" lands from:"<email>"
+  const movableIdx = await p.evaluate(() => {
+    const els = [...document.querySelectorAll("[data-row-id]")];
+    for (let i = 0; i < els.length; i++) {
+      const path = els[i]?.getAttribute("data-folder-path") ?? "";
+      if (!/\/(Drafts|Trash|Junk|Archive)$/.test(path)) return i;
+    }
+    return -1;
+  });
+  const row = p.locator("[data-row-id]").nth(movableIdx);
+  const rowId = await row.getAttribute("data-row-id");
+  await row.click({ button: "right" });
+  await p.waitForSelector('[data-testid="row-context-menu"]', { timeout: 5_000 });
+  result.steps["2.5.menuOpens"] = true;
+  result.steps["2.5.deletePresent"] = await p.isVisible('[data-testid="ctx-delete"]');
+  result.steps["2.5.copyAndSearch"] =
+    (await p.isVisible('[data-testid="ctx-copy"]')) && (await p.isVisible('[data-testid="ctx-search-sender"]'));
+  await p.click('[data-testid="ctx-search-sender"]');
+  await p.waitForTimeout(1_400);
+  const senderQuery = await p.$eval("#talaria-search", (el) => el.value);
+  result.steps["2.5.searchSender"] = /^from:"/.test(senderQuery) && new URL(p.url()).pathname === "/search";
+  await p.fill("#talaria-search", "");
+  await p.waitForTimeout(1_000);
+  // Escape closes and focus restores to the row
+  await row.click({ button: "right" });
+  await p.waitForSelector('[data-testid="row-context-menu"]', { timeout: 5_000 });
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(400);
+  result.steps["2.5.escapeCloses"] = (await p.$$eval('[data-testid="row-context-menu"]', (els) => els.length)) === 0;
+  result.steps["2.5.focusRestoredToRow"] = await p.evaluate((id) =>
+    document.activeElement?.getAttribute("data-row-id") === id, rowId);
+
+  // 2.8: "Select all from this sender (on this page)" — a from:-search
+  // gives a multi-row page (the honest "on this page" scenario)
+  const senderPick = await p.evaluate(() => {
+    const counts = new Map();
+    for (const el of document.querySelectorAll("[data-row-id]")) {
+      const email = el.getAttribute("data-sender-email") ?? "";
+      if (email) counts.set(email, (counts.get(email) ?? 0) + 1);
+    }
+    let best = null;
+    for (const [email] of counts) {
+      if (email.includes("mareike")) best = email;
+    }
+    return best;
+  });
+  if (senderPick) {
+    await p.fill("#talaria-search", `from:${senderPick}`);
+    await p.waitForTimeout(1_500);
+    const pageRows = await p.$$eval("[data-row-id]", (els) => els.length);
+    if (pageRows >= 2) {
+      const senderRow = p.locator("[data-row-id]").first();
+      await senderRow.click({ button: "right" });
+      await p.waitForSelector('[data-testid="row-context-menu"]', { timeout: 5_000 });
+      await p.click('[data-testid="ctx-select-sender"]');
+      await p.waitForTimeout(600);
+      result.steps["2.8.senderChecked"] =
+        (await p.$$eval('[aria-label="Messages"] [role=option] input[type="checkbox"]:checked', (els) => els.length)) === pageRows;
+      result.steps["2.8.batchBarNamesIt"] = await p.getByText(`${pageRows} selected`).first().isVisible();
+      await p.click('button[aria-label="Leave selection mode"]');
+    } else {
+      result.steps["2.8.senderChecked"] = `from: search yielded ${pageRows} rows`;
+    }
+    await p.fill("#talaria-search", "");
+    await p.waitForTimeout(1_000);
+  } else {
+    result.steps["2.8.senderChecked"] = "no mareike row on the page";
+  }
+
+  // 2.10: E on an open record files it into the account's Archive
+  await p.waitForTimeout(600);
+  const archivableIdx = await p.evaluate(() => {
+    const els = [...document.querySelectorAll("[data-row-id]")];
+    for (let i = 0; i < els.length; i++) {
+      if (/\/Inbox$/.test(els[i]?.getAttribute("data-folder-path") ?? "")) return i;
+    }
+    return -1;
+  });
+  const archRow = p.locator("[data-row-id]").nth(archivableIdx);
+  const archRowId = await archRow.getAttribute("data-row-id");
+  await archRow.click();
+  await p.waitForSelector("article.record-sheet", { timeout: 6_000 });
+  result.steps["2.10.readerArchiveButton"] = await p.isVisible('[data-testid="archive-button"]');
+  await p.keyboard.press("e");
+  await p.waitForTimeout(2_600);
+  result.steps["2.10.archiveToast"] = await p.$$eval(".toast", (els) =>
+    els.some((t) => /Filed entry under Archive/.test(t.textContent ?? "")),
+  );
+  result.steps["2.10.rowRefiled"] = await p
+    .waitForFunction(
+      (id) => (document.querySelector(`[data-row-id="${id}"]`)?.getAttribute("data-folder-path") ?? "").endsWith("/Archive"),
+      archRowId,
+      { timeout: 10_000 },
+    )
+    .then(() => true)
+    .catch(() => false);
+
+  // 2.10: the honest error toast on an Archive-less account (account3 /
+  // Feldverein has none)
+  await p.locator("aside button", { hasText: "All mail" }).first().click();
+  await p.waitForTimeout(800);
+  const feldvereinRow = p.locator("aside button", { hasText: "Feldverein" }).first();
+  if ((await feldvereinRow.count()) > 0) {
+    await feldvereinRow.click();
+    await p.waitForTimeout(1_200);
+    const noArchiveIdx = await p.evaluate(() => {
+      const els = [...document.querySelectorAll("[data-row-id]")];
+      for (let i = 0; i < els.length; i++) {
+        const path = els[i]?.getAttribute("data-folder-path") ?? "";
+        if (/feldverein/.test(path) && /\/(Inbox|Protokolle)$/.test(path)) return i;
+      }
+      return -1;
+    });
+    if (noArchiveIdx >= 0) {
+      const noArchRow = p.locator("[data-row-id]").nth(noArchiveIdx);
+      await noArchRow.click();
+      await p.waitForSelector("article.record-sheet", { timeout: 6_000 });
+      await p.keyboard.press("e");
+      await p.waitForTimeout(1_200);
+      result.steps["2.10.honestFallbackToast"] = await p.$$eval(".toast", (els) =>
+        els.some((t) => /No Archive folder in this account/.test(t.textContent ?? "")),
+      );
+    } else {
+      result.steps["2.10.honestFallbackToast"] = "no feldverein row rendered";
+    }
+  }
+  await ctx.close();
 }
 
 result.steps.errorsCount = result.errors.length;

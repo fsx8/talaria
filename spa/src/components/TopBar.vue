@@ -3,16 +3,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import PushControl from "./PushControl.vue";
 import SaveSearchControl from "./SaveSearchControl.vue";
+import SearchOperatorHelp from "./SearchOperatorHelp.vue";
 import ThemeMenu from "./ThemeMenu.vue";
 import { clockTime, groupCount, listDate, senderName } from "../composables/format";
+import { getBackend } from "../api";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { loadRecentDigest, trackLastVisit } from "../stores/boot";
 import { useMailStore } from "../stores/mail";
+import { useSearchesStore } from "../stores/searches";
 import { useUiStore } from "../stores/ui";
 import type { MessageSummary } from "../api/types";
 
@@ -20,6 +23,178 @@ const ui = useUiStore();
 const mail = useMailStore();
 const accounts = useAccountsStore();
 const compose = useComposeStore();
+const searches = useSearchesStore();
+
+/* ---- WP 2.14: the search suggestions (combobox behavior on both the
+ *  desktop and the phone input; the two rows never render together, so one
+ *  shared state serves both). Order: saved searches, recents, then contact
+ *  completions for from:/to:/cc: prefixes (RecipientField's debounced,
+ *  seq-guarded pattern). ---- */
+
+interface Suggestion {
+  kind: "saved" | "recent" | "contact";
+  label: string;
+  detail: string;
+  insert: string;
+}
+
+const suggestOpen = ref(false);
+const suggestIndex = ref(-1);
+const suggestContacts = ref<Suggestion[]>([]);
+/** Which input owns the panel — null when focus is elsewhere. */
+const activeField = ref<"desktop" | "phone" | null>(null);
+
+const suggestions = computed<Suggestion[]>(() => {
+  const query = mail.searchText.trim();
+  if (!query) return [];
+  const needle = query.toLowerCase();
+  const out: Suggestion[] = [];
+  for (const entry of searches.sorted) {
+    if (out.length >= 8) break;
+    const name = searches.displayName(entry).toLowerCase();
+    if (name.includes(needle) || entry.query.toLowerCase().includes(needle)) {
+      out.push({ kind: "saved", label: searches.displayName(entry), detail: "saved search", insert: entry.query });
+    }
+  }
+  for (const recent of searches.recentQueries) {
+    if (out.length >= 8) break;
+    if (recent.toLowerCase().includes(needle) && !out.some((s) => s.insert === recent)) {
+      out.push({ kind: "recent", label: recent, detail: "recent", insert: recent });
+    }
+  }
+  for (const contact of suggestContacts.value) {
+    if (out.length >= 8) break;
+    if (!out.some((s) => s.insert === contact.insert)) out.push(contact);
+  }
+  return out;
+});
+
+/* contact completions — only while the user is typing in a field; external
+ * text changes (context menu, saved search run) never fetch */
+const OPERATOR_PREFIX = /^(from|to|cc):(.*)$/i;
+let suggestTimer: ReturnType<typeof setTimeout> | null = null;
+let suggestSeq = 0;
+
+watch(
+  () => mail.searchText,
+  (text) => {
+    if (!activeField.value) {
+      suggestOpen.value = false;
+      suggestContacts.value = [];
+      return;
+    }
+    const match = text.match(OPERATOR_PREFIX);
+    if (!match || match[2]!.trim().length < 2) {
+      suggestContacts.value = [];
+      return;
+    }
+    const operator = match[1]!.toLowerCase();
+    const rest = match[2]!.trim();
+    if (suggestTimer) clearTimeout(suggestTimer);
+    const seq = ++suggestSeq;
+    suggestTimer = setTimeout(async () => {
+      try {
+        const result = await getBackend().searchContacts(rest, 0);
+        if (seq !== suggestSeq || !activeField.value) return;
+        suggestContacts.value = result.contacts.slice(0, 5).map((c) => ({
+          kind: "contact" as const,
+          label: c.displayName,
+          detail: c.email,
+          insert: `${operator}:"${c.email}"`,
+        }));
+        suggestOpen.value = true;
+      } catch {
+        if (seq === suggestSeq) suggestContacts.value = [];
+      }
+    }, 300);
+  },
+);
+
+function onSearchInput(event: Event, field: "desktop" | "phone") {
+  activeField.value = field;
+  mail.setSearchText((event.target as HTMLInputElement).value);
+  suggestOpen.value = ((event.target as HTMLInputElement).value ?? "").trim().length > 0;
+  suggestIndex.value = -1;
+}
+
+function onFocusSearchField(field: "desktop" | "phone") {
+  activeField.value = field;
+  if (mail.searchText.trim()) {
+    suggestOpen.value = true;
+    suggestIndex.value = -1;
+  }
+}
+
+function onBlurSearchField() {
+  // Picks use @mousedown.prevent, so a click lands before the blur closes.
+  suggestOpen.value = false;
+  activeField.value = null;
+  suggestContacts.value = [];
+  suggestIndex.value = -1;
+}
+
+/** WP 2.14: any pointerdown outside the search field closes the panel —
+ *  it unmounts BEFORE the click lands, so it never eats a click meant for
+ *  the register underneath (the panel overlays the list's first rows). */
+function onDocumentPointerdown(event: PointerEvent) {
+  if (!activeField.value) return;
+  const target = event.target as HTMLElement | null;
+  if (target?.closest('[aria-label="Search mail"], [data-testid="search-suggest"]')) return;
+  closeSuggest();
+  activeField.value = null;
+}
+
+onMounted(() => {
+  trackLastVisit();
+  void loadRecentDigest().then((d) => {
+    digest.value = d;
+    if (d.rows.length > 0) digestOpen.value = true;
+  });
+  document.addEventListener("pointerdown", onDocumentPointerdown, true);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener("pointerdown", onDocumentPointerdown, true);
+});
+
+function closeSuggest() {
+  suggestOpen.value = false;
+  suggestIndex.value = -1;
+  suggestContacts.value = [];
+}
+
+function pickSuggestion(suggestion: Suggestion) {
+  activeField.value = null;
+  closeSuggest();
+  mail.setSearchText(suggestion.insert);
+}
+
+/** Combobox keys — Arrow/Enter walk and pick, Escape closes the panel
+ *  first and only then clears the search. */
+function onSearchKeydown(event: KeyboardEvent) {
+  if (suggestOpen.value && suggestions.value.length > 0) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      suggestIndex.value = Math.min(suggestIndex.value + 1, suggestions.value.length - 1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      suggestIndex.value = Math.max(suggestIndex.value - 1, 0);
+      return;
+    }
+    if (event.key === "Enter" && suggestIndex.value >= 0) {
+      event.preventDefault();
+      pickSuggestion(suggestions.value[suggestIndex.value]!);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSuggest();
+      return;
+    }
+  }
+  if (event.key === "Escape") clearSearch();
+}
 
 /* ---- WP 1.9: the "new since last visit" digest (marginalia popover) ---- */
 
@@ -82,10 +257,6 @@ const lateDelta = computed(() => {
   if (!event) return 0;
   return Math.max(0, event.unread - event.previous);
 });
-
-function onSearchInput(event: Event) {
-  mail.setSearchText((event.target as HTMLInputElement).value);
-}
 
 function clearSearch() {
   mail.setSearchText("");
@@ -156,7 +327,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
 
       <!-- search: operators pass through to the sidecar; own row on phones -->
       <div class="hidden min-w-[110px] flex-1 md:block md:max-w-[460px]">
-        <div class="flex w-full items-center">
+        <div class="relative flex w-full items-center">
           <label class="input input-sm h-8 min-w-0 flex-1 items-center gap-0 pl-2 pr-1">
             <IconGlyph
               name="search"
@@ -170,9 +341,14 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
               class="grow bg-transparent px-2 text-[13px]"
               placeholder="Search — from:, subject:, participant:@domain…"
               aria-label="Search mail"
+              role="combobox"
+              aria-autocomplete="list"
+              :aria-expanded="activeField === 'desktop' && suggestOpen && suggestions.length > 0"
               :value="mail.searchText"
-              @input="onSearchInput"
-              @keydown.escape="clearSearch"
+              @input="onSearchInput($event, 'desktop')"
+              @focus="onFocusSearchField('desktop')"
+              @blur="onBlurSearchField"
+              @keydown="onSearchKeydown"
             />
             <button
               v-if="mail.searchText"
@@ -183,6 +359,34 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
               <IconGlyph name="close" :size="13" />
             </button>
           </label>
+          <!-- WP 2.14: the suggestion panel (combobox listbox) -->
+          <div
+            v-if="activeField === 'desktop' && suggestOpen && suggestions.length > 0"
+            class="absolute left-0 right-14 top-9 z-30 overflow-hidden rounded-field border border-base-300 bg-base-100 py-1 shadow-[0_8px_28px_var(--sheet-shadow)]"
+            role="listbox"
+            aria-label="Search suggestions"
+            data-testid="search-suggest"
+          >
+            <button
+              v-for="(suggestion, index) in suggestions"
+              :key="suggestion.kind + suggestion.insert"
+              type="button"
+              role="option"
+              :aria-selected="index === suggestIndex"
+              class="flex w-full items-center gap-2 px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+              :class="index === suggestIndex ? 'bg-base-300/60' : ''"
+              @mousedown.prevent="pickSuggestion(suggestion)"
+              @mousemove="suggestIndex = index"
+            >
+              <IconGlyph
+                :name="suggestion.kind === 'contact' ? 'people' : suggestion.kind === 'saved' ? 'bookmark' : 'search'"
+                :size="12"
+                class="flex-none text-base-content/55"
+              />
+              <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
+              <span class="agate max-w-[16ch] flex-none truncate text-base-content/55">{{ suggestion.detail }}</span>
+            </button>
+          </div>
           <button
             type="button"
             class="btn btn-sm ml-1 h-7 flex-none px-2 agate"
@@ -195,6 +399,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             Full text
           </button>
           <SaveSearchControl />
+          <SearchOperatorHelp />
         </div>
       </div>
 
@@ -268,7 +473,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
 
     <!-- phone: full-width search row -->
     <div class="relative border-t border-base-300 px-3 py-2 md:hidden">
-      <div class="flex w-full items-center">
+      <div class="relative flex w-full items-center">
         <label class="input input-sm h-9 min-w-0 flex-1 items-center gap-0 pl-2 pr-1">
           <IconGlyph
             name="search"
@@ -281,9 +486,14 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             class="grow bg-transparent px-2 text-[13px]"
             placeholder="Search — from:, subject:, participant:@domain…"
             aria-label="Search mail"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="activeField === 'phone' && suggestOpen && suggestions.length > 0"
             :value="mail.searchText"
-            @input="onSearchInput"
-            @keydown.escape="clearSearch"
+            @input="onSearchInput($event, 'phone')"
+            @focus="onFocusSearchField('phone')"
+            @blur="onBlurSearchField"
+            @keydown="onSearchKeydown"
           />
           <button
             v-if="mail.searchText"
@@ -294,6 +504,34 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             <IconGlyph name="close" :size="13" />
           </button>
         </label>
+        <!-- WP 2.14: the suggestion panel (phone row) -->
+        <div
+          v-if="activeField === 'phone' && suggestOpen && suggestions.length > 0"
+          class="absolute left-0 right-12 top-11 z-30 overflow-hidden rounded-field border border-base-300 bg-base-100 py-1 shadow-[0_8px_28px_var(--sheet-shadow)]"
+          role="listbox"
+          aria-label="Search suggestions"
+          data-testid="search-suggest"
+        >
+          <button
+            v-for="(suggestion, index) in suggestions"
+            :key="suggestion.kind + suggestion.insert"
+            type="button"
+            role="option"
+            :aria-selected="index === suggestIndex"
+            class="flex w-full items-center gap-2 px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+            :class="index === suggestIndex ? 'bg-base-300/60' : ''"
+            @mousedown.prevent="pickSuggestion(suggestion)"
+            @mousemove="suggestIndex = index"
+          >
+            <IconGlyph
+              :name="suggestion.kind === 'contact' ? 'people' : suggestion.kind === 'saved' ? 'bookmark' : 'search'"
+              :size="12"
+              class="flex-none text-base-content/55"
+            />
+            <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
+            <span class="agate max-w-[16ch] flex-none truncate text-base-content/55">{{ suggestion.detail }}</span>
+          </button>
+        </div>
         <button
           type="button"
           class="btn btn-sm ml-1 h-8 flex-none px-2 agate"
@@ -306,6 +544,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
           Full text
         </button>
         <SaveSearchControl />
+        <SearchOperatorHelp />
       </div>
     </div>
   </header>

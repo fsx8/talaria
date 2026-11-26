@@ -310,7 +310,11 @@ export interface MailBackend {
    *  (WP 2.1). Optional; the reader splices blob URLs post-sanitize. */
   getMessageInlineImages?(id: string, folderPath: string): Promise<InlineImages["images"]>;
   listAddressBooks(): Promise<AddressBook[]>;
-  searchContacts(query: string, offset?: number): Promise<ContactSearchResult>;
+  /** Search the address books. `addressBookId` (WP 2.18, optional) scopes
+   *  the search to one book — the addon tool arg is `addressBookId`
+   *  (confirmed against the live tools/list); backends pass it through
+   *  when present and search every book when absent. */
+  searchContacts(query: string, offset?: number, addressBookId?: string): Promise<ContactSearchResult>;
   getContact(id: string): Promise<ContactDetail>;
   listCalendars(): Promise<CalendarInfo[]>;
   /** Events in a start/end ISO range (inclusive), recurring already expanded. */
@@ -387,6 +391,12 @@ export interface MailBackend {
   getHealth(): Promise<HealthInfo>;
   /** Subscribe to new-mail events; returns an unsubscribe function. */
   onMailEvent(callback: MailEventCallback): () => void;
+  /** WP 2.12: honest connection state for the live-update stream —
+   *  `false` when the stream is down, `true` when it (re)opened. Optional:
+   *  backends without a stream omit it and the banner leans on the
+   *  failed-call counter alone. The browser owns reconnects; this only
+   *  says what is true. */
+  onConnectionChange?(cb: (up: boolean) => void): () => void;
   /** Present only when the backend can actually deliver browser push. */
   push?: PushBackend;
   dispose?(): void;

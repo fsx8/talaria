@@ -7,6 +7,8 @@ import { defineAsyncComponent, onBeforeUnmount, onMounted } from "vue";
 import { getBackend } from "./api";
 import AgendaView from "./components/AgendaView.vue";
 import ContactsView from "./components/ContactsView.vue";
+import CommandPalette from "./components/CommandPalette.vue";
+import ConnectionBanner from "./components/ConnectionBanner.vue";
 import MessageListPane from "./components/MessageListPane.vue";
 import PhoneNav from "./components/PhoneNav.vue";
 import ReaderPane from "./components/ReaderPane.vue";
@@ -15,9 +17,11 @@ import ShortcutsHelp from "./components/ShortcutsHelp.vue";
 import SidebarPane from "./components/SidebarPane.vue";
 import ToastOutlet from "./components/ToastOutlet.vue";
 import TopBar from "./components/TopBar.vue";
+import { useAppBadge } from "./composables/useAppBadge";
 import { loadBootSnapshot, persistBootSnapshot } from "./stores/boot";
 import { useAccountsStore } from "./stores/accounts";
 import { useComposeStore } from "./stores/compose";
+import { useConnectionStore } from "./stores/connection";
 import { useMailStore } from "./stores/mail";
 import { useUiStore } from "./stores/ui";
 
@@ -30,7 +34,12 @@ const mail = useMailStore();
 const accounts = useAccountsStore();
 const compose = useComposeStore();
 
+// WP 2.22: the PWA unread badge (feature-detected, opt-out, cosmetic).
+useAppBadge();
+
 let unsubscribe: (() => void) | null = null;
+/** WP 2.12: the connection-stream subscription (unsubscribed on unmount). */
+let unsubscribeConnection: (() => void) | null = null;
 
 /* ---- Stage 2: the keyboard map (see ShortcutsHelp.vue) ---- */
 
@@ -107,6 +116,20 @@ function deleteShortcut() {
   void mail.deleteItems([{ id: summary.id, folderPath: summary.folderPath }]);
 }
 
+/** WP 2.10: archive the open record — or the checked batch in select mode
+ *  (consistent with `m`). The honest error toast covers Archive-less
+ *  accounts. */
+function archiveShortcut() {
+  if (!mail.actionsVisible) return;
+  if (mail.selectMode && mail.checkedCount > 0) {
+    void mail.archiveItems(mail.checkedItems);
+    return;
+  }
+  const summary = mail.selectedSummary;
+  if (!summary) return;
+  void mail.archiveItems([{ id: summary.id, folderPath: summary.folderPath }]);
+}
+
 function focusSearch() {
   const field =
     document.getElementById("talaria-search") ??
@@ -138,6 +161,14 @@ function forwardShortcut() {
 }
 
 function onKeydown(event: KeyboardEvent) {
+  // WP 2.21: the palette chord answers BEFORE the typing guard — a palette
+  // is exactly the thing you summon while typing elsewhere.
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+    event.preventDefault();
+    if (ui.paletteOpen) ui.closePalette();
+    else ui.openPalette();
+    return;
+  }
   const target = event.target as HTMLElement | null;
   if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
     return;
@@ -164,7 +195,9 @@ function onKeydown(event: KeyboardEvent) {
       }
       return;
     }
-    if (ui.shortcutsOpen) {
+    if (ui.paletteOpen) {
+      ui.closePalette();
+    } else if (ui.shortcutsOpen) {
       ui.closeShortcuts();
     } else if (ui.railDrawerOpen) {
       ui.closeRailDrawer();
@@ -179,7 +212,8 @@ function onKeydown(event: KeyboardEvent) {
   // The composer owns the keyboard while open (its fields are guarded above;
   // anything reaching here is a body-level key) — no hijacks behind the sheet.
   if (compose.open) return;
-  // The overlay owns the keyboard while open.
+  // The overlays own the keyboard while open.
+  if (ui.paletteOpen) return;
   if (ui.shortcutsOpen) return;
   // Don't hijack text selection inside the record sheet.
   if (isSelectingText()) return;
@@ -282,6 +316,10 @@ function onKeydown(event: KeyboardEvent) {
   } else if (event.key.toLowerCase() === "m") {
     event.preventDefault();
     openMoveMenu();
+  } else if (event.key.toLowerCase() === "e") {
+    // WP 2.10: archive the open record / the checked batch.
+    event.preventDefault();
+    archiveShortcut();
   } else if (event.key === "#" || event.key === "Delete") {
     // WP 7.2: Trash-semantics delete — reversible via the undo slip.
     event.preventDefault();
@@ -293,9 +331,15 @@ onMounted(async () => {
   window.addEventListener("keydown", onKeydown);
   const backend = getBackend();
   unsubscribe = backend.onMailEvent((event) => mail.onMailEvent(event));
+  // WP 2.12: the honest connection state feeds the banner (real backend
+  // only — the mock's stream never drops).
+  unsubscribeConnection = useConnectionStore().init();
   // The composer entry points need to know whether the add-on serves the
   // draft tier — one lazy probe, refreshed on the next full reload.
   compose.ensureProbed();
+  // WP 2.1: history wiring first — popstate applies entries onto the
+  // stores from here on; the URL itself is restored once folders exist.
+  ui.initViewRouting();
 
   // Round-2 perf boot: paint instantly from the persisted snapshot, then
   // re-validate with ONE bootstrap call. The snapshot is hand-rolled (not
@@ -310,9 +354,12 @@ onMounted(async () => {
 
   if (typeof backend.getBootstrap !== "function") {
     // Mock backend (or a pre-bootstrap sidecar): boot through the classic
-    // per-call path.
+    // per-call path. The WP 2.1 restore needs the folder map, so it runs
+    // after load(); when it refreshed the register itself (deep link), the
+    // plain first fetch is skipped.
     await accounts.load();
-    await mail.refresh();
+    const restored = await ui.restoreFromLocation();
+    if (!restored) await mail.refresh();
     return;
   }
   try {
@@ -320,6 +367,9 @@ onMounted(async () => {
     accounts.applyBoot(boot);
     mail.applyBoot(boot);
     persistBootSnapshot();
+    // WP 2.1: apply the URL onto the boot page — refreshes only when the
+    // deep link differs from the default recent page.
+    await ui.restoreFromLocation();
     // The bootstrap answer is built from the sidecar's cache — if its
     // oldest ingredient predates what we just rendered (multi-client
     // skew, sidecar restart), quietly refetch the live data.
@@ -330,7 +380,9 @@ onMounted(async () => {
   } catch {
     // No bootstrap (transient 502, old sidecar): fall back to the classic
     // boot burst — the snapshot, if any, is already on screen.
-    await Promise.allSettled([accounts.load(), mail.refresh()]);
+    await accounts.load().catch(() => {});
+    const restored = await ui.restoreFromLocation();
+    if (!restored) await mail.refresh();
     persistBootSnapshot();
   }
 });
@@ -339,11 +391,16 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeydown);
   disarmChord();
   unsubscribe?.();
+  unsubscribeConnection?.();
 });
 </script>
 
 <template>
   <TopBar />
+
+  <!-- WP 2.12: the honest connection strip (only when the stream is down
+       or calls keep failing) -->
+  <ConnectionBanner />
 
   <div class="app-shell">
     <!-- Register rail: persistent pane on desktop, drawer below 1024px -->
@@ -393,6 +450,9 @@ onBeforeUnmount(() => {
 
   <!-- the drafts composer (W2, Stage 3) -->
   <ComposerSheet />
+
+  <!-- the command palette (WP 2.21, Ctrl/Cmd+K) -->
+  <CommandPalette />
 
   <!-- the keyboard map (? key, Stage 2) -->
   <ShortcutsHelp />

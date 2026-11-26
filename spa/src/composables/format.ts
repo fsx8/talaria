@@ -26,6 +26,27 @@ export function senderName(raw: string): string {
   return parseAddress(raw).name;
 }
 
+/** WP 2.9: is this record addressed to one of the user's own addresses?
+ *  Same recipient-splitting shape as compose.openReply's recipientsOf:
+ *  `split(/[,;]+/)` + parseAddress, lowercased. "to" wins over "cc".
+ *  Pure + exported for the self-match tests. */
+export type SelfRecipientKind = "to" | "cc" | null;
+
+export function selfRecipientKind(
+  recipients: string,
+  ccList: string,
+  selfAddresses: ReadonlySet<string>,
+): SelfRecipientKind {
+  const hits = (raw: string): boolean =>
+    raw
+      .split(/[,;]+/)
+      .map((piece) => parseAddress(piece.trim()).email.toLowerCase())
+      .some((email) => email !== "" && selfAddresses.has(email));
+  if (hits(recipients)) return "to";
+  if (hits(ccList)) return "cc";
+  return null;
+}
+
 export function initials(name: string): string {
   const parts = name
     .replace(/[^\p{L}\p{N} @.-]/gu, "")

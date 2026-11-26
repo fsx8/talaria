@@ -5,6 +5,7 @@
 
 import { nextTick, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import { useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
 import { useToastStore } from "../stores/toast";
@@ -13,10 +14,13 @@ import { useToastStore } from "../stores/toast";
  * "Keep this search" (Stage 2): a bookmark control inside the search bar.
  * Appears only when a query is typed; the popover asks for a display name
  * (pre-filled from the query), saves into the searches store, and the rail
- * gains an entry under "Searches".
+ * gains an entry under "Searches". WP 2.15: the save CAPTURES the current
+ * filter toggles and the rail scope — a run restores exactly what was
+ * captured (agate line says what that is).
  */
 
 const mail = useMailStore();
+const accounts = useAccountsStore();
 const searches = useSearchesStore();
 const toast = useToastStore();
 
@@ -30,8 +34,21 @@ function onToggle() {
   void nextTick(() => nameInput.value?.focus());
 }
 
+/** WP 2.15: the capture — toggles + the current rail scope (null = All mail). */
+const capturePreview = () => {
+  const parts: string[] = [];
+  if (mail.unreadOnly) parts.push("unread");
+  if (mail.flaggedOnly) parts.push("flagged");
+  if (accounts.scopeFolder) parts.push(accounts.folderByPath(accounts.scopeFolder)?.name ?? "folder");
+  return parts.length > 0 ? parts.join(" · ") : "query only";
+};
+
 async function save() {
-  const saved = searches.add(draftName.value || mail.searchText.trim(), mail.searchText.trim());
+  const saved = searches.add(draftName.value || mail.searchText.trim(), mail.searchText.trim(), {
+    unreadOnly: mail.unreadOnly,
+    flaggedOnly: mail.flaggedOnly,
+    scopeFolder: accounts.scopeFolder,
+  });
   if (saved) {
     toast.ok(`Search kept as “${saved.name}”`);
     close();
@@ -66,6 +83,7 @@ function close() {
     >
       <label class="agate mb-1 block font-semibold uppercase tracking-[0.08em]">Keep this search</label>
       <p class="agate mb-2 truncate" :title="mail.searchText">“{{ mail.searchText }}”</p>
+      <p class="agate mb-2 text-base-content/70" data-testid="capture-preview">Runs restore: {{ capturePreview() }}</p>
       <input
         ref="nameInput"
         v-model="draftName"

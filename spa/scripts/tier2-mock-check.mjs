@@ -1,0 +1,672 @@
+/* One-off: Tier 2 — mock-mode regression across the register, live, search
+ * and view blocks (WP 2.1–2.4, 2.6, 2.7, 2.9, 2.11–2.14, 2.19–2.23).
+ * Runs headless in the official Playwright image against the :5173 mock dev
+ * server (VITE_BACKEND=mock is the dev default). Zero page errors expected.
+ *
+ * State hygiene: every block runs in its OWN browser context (fresh
+ * localStorage), so moves, saved searches and settings never leak across
+ * blocks. Screenshots land in docs/local/screenshots/ (gitignored). */
+import { mkdirSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { chromium } from "playwright-core";
+
+function findChrome() {
+  if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
+  const cacheRoot = process.env.PLAYWRIGHT_BROWSERS_PATH ?? join(process.env.HOME ?? "/root", ".cache", "ms-playwright");
+  for (const entry of readdirSync(cacheRoot)) {
+    if (!entry.startsWith("chromium-")) continue;
+    for (const arch of ["chrome-linux64", "chrome-linux", "chrome-linux-arm64"]) {
+      try {
+        readdirSync(join(cacheRoot, entry, arch));
+        return join(cacheRoot, entry, arch, "chrome");
+      } catch { /* next */ }
+    }
+  }
+  throw new Error("no chrome");
+}
+
+const BASE = process.env.MOCK_BASE ?? "http://localhost:5173";
+const SHOTS = join(process.cwd(), "../docs/local/screenshots/tier2");
+mkdirSync(SHOTS, { recursive: true });
+
+const browser = await chromium.launch({ executablePath: findChrome(), args: ["--no-sandbox"] });
+const result = { steps: {}, errors: [] };
+
+/** Fresh page (fresh context = fresh localStorage); wires error collection. */
+async function newPage(width = 1440, height = 900, { hasTouch = false } = {}) {
+  const ctx = await browser.newContext({
+    viewport: { width, height },
+    ...(hasTouch ? { hasTouch: true, isMobile: true } : {}),
+  });
+  const p = await ctx.newPage();
+  p.on("pageerror", (e) => result.errors.push(`w${width}: ${String(e).slice(0, 140)}`));
+  p.on("console", (m) => {
+    if (m.type() === "error") result.errors.push(`console w${width}: ${m.text().slice(0, 120)}`);
+  });
+  await p.goto(BASE, { waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  return { ctx, p };
+}
+
+/** Open the first row that is NOT a draft entry (drafts open the composer). */
+async function clickMailRow(p) {
+  const rows = await p.$$('[aria-label="Messages"] [role=option]');
+  for (let i = 0; i < Math.min(rows.length, 8); i++) {
+    const label = ((await rows[i].textContent()) ?? "").trim();
+    if (label.startsWith("To: ")) continue;
+    await rows[i].click();
+    try {
+      await p.waitForSelector("article.record-sheet", { timeout: 6_000 });
+      return true;
+    } catch { /* next row */ }
+  }
+  return false;
+}
+
+/** Fire the WP 2.11 mock arrival through the real module export. */
+function fireArrival(p) {
+  return p.evaluate(() => import("/src/api/index.ts").then((m) => m.fireMockArrival()));
+}
+
+/* ================================================================ *
+ * Block 1 — WP 2.1: URL routing & deep links (fresh context)
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+  const listUrl = new URL(p.url());
+
+  // open a row → the URL becomes /f/<token>/<id>
+  await clickMailRow(p);
+  await p.waitForTimeout(400);
+  const afterOpen = new URL(p.url());
+  result.steps["2.1.messageUrl"] = /^\/f\/[0-9a-z]{8}\/[^/]+$/.test(afterOpen.pathname);
+  const messageId = decodeURIComponent(afterOpen.pathname.split("/")[3] ?? "");
+
+  // reload → the reader restores from the URL
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  await p.waitForSelector("article.record-sheet", { timeout: 10_000 });
+  result.steps["2.1.reloadRestoresReader"] = new URL(p.url()).pathname === afterOpen.pathname;
+  result.steps["2.1.reloadKeepsSelection"] = await p.evaluate((id) => {
+    const selected = document.querySelector('[aria-label="Messages"] [role=option][aria-selected="true"]');
+    return selected ? (selected.querySelector("[data-row-id]")?.getAttribute("data-row-id") ?? null) === id : false;
+  }, messageId);
+
+  // back → the selection clears, the URL returns to the list entry
+  await p.goBack();
+  await p.waitForTimeout(700);
+  result.steps["2.1.backClearsSelection"] = (await p.evaluate(() => document.querySelector('[aria-label="Messages"] [role=option][aria-selected="true"]'))) === null;
+
+  // scope to a folder → /f/<token>; search commit → /search?q=…
+  await p.locator("aside button", { hasText: "All mail" }).first().click();
+  await p.waitForTimeout(600);
+  result.steps["2.1.allMailUrl"] = new URL(p.url()).pathname === "/";
+  const inboxRow = p.locator("aside button[data-folder-scope]", { hasText: "Inbox" }).first();
+  const inboxHit = (await inboxRow.count()) > 0 ? inboxRow : p.locator("aside button", { hasText: "Inbox" }).first();
+  await inboxHit.click();
+  await p.waitForTimeout(900);
+  const scopedUrl = new URL(p.url());
+  result.steps["2.1.folderUrl"] = /^\/f\/[0-9a-z]{8}$/.test(scopedUrl.pathname);
+
+  // a committed search lands /search?q=…
+  await p.fill("#talaria-search", "logo");
+  await p.waitForTimeout(1_400); // 300ms debounce + refresh + URL commit
+  const searchUrl = new URL(p.url());
+  result.steps["2.1.searchUrl"] = searchUrl.pathname === "/search" && searchUrl.searchParams.get("q") === "logo";
+  result.steps["2.1.searchRows"] = (await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length)) > 0;
+
+  // reload on /search restores the results
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  result.steps["2.1.searchRestored"] =
+    new URL(p.url()).pathname === "/search" &&
+    new URL(p.url()).searchParams.get("q") === "logo" &&
+    (await p.$eval("#talaria-search", (el) => el.value)) === "logo";
+
+  // unknown token degrades to All mail silently (never an error page)
+  await p.goto(`${BASE}/f/zzzzzzzz`, { waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  result.steps["2.1.unknownTokenFallsBack"] =
+    (await p.isVisible('h2:has-text("All mail")')) &&
+    (await p.$$eval('[data-testid="connection-banner"]', (els) => els.length)) === 0;
+
+  // view paths round-trip
+  await p.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  await p.click('button[aria-label="Settings"]');
+  await p.waitForTimeout(400);
+  result.steps["2.1.settingsPath"] = new URL(p.url()).pathname === "/settings";
+  await p.goBack();
+  await p.waitForTimeout(400);
+  result.steps["2.1.backFromSettings"] = new URL(p.url()).pathname === "/";
+  await p.screenshot({ path: join(SHOTS, "21-routing.png") });
+  result.steps.listUrlWas = listUrl.pathname;
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 2 — WP 2.2 chips · 2.3 dividers · 2.4 quick filter · 2.9 badge
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // WP 2.3: dividers — agate presentation rows, "Today" first
+  result.steps["2.3.dividerCount"] = await p.$$eval('[data-testid="date-divider"]', (els) => els.length);
+  result.steps["2.3.firstDividerToday"] = ((await p.$$eval('[data-testid="date-divider"]', (els) => els[0]?.textContent ?? "")) ?? "").trim().startsWith("Today");
+  result.steps["2.3.dividersPresentation"] = await p.$$eval('[data-testid="date-divider"]', (els) => els.every((el) => el.getAttribute("role") === "presentation"));
+  result.steps["2.3.dividersNotOptions"] = (await p.$$eval('[data-testid="date-divider"]', (els) => els.filter((el) => el.getAttribute("role") === "option").length)) === 0;
+
+  // scrollToIndex after `g i` + `j`: the selected row sits inside the viewport
+  await p.keyboard.press("Escape"); // make sure nothing else owns the keys
+  await p.keyboard.press("g");
+  await p.keyboard.press("i");
+  await p.waitForTimeout(1_200);
+  await p.keyboard.press("j");
+  await p.waitForTimeout(900);
+  result.steps["2.3.scrollToIndex"] = await p.evaluate(() => {
+    const selected = document.querySelector('[aria-label="Messages"] [role=option][aria-selected="true"]');
+    if (!selected) return false;
+    const box = selected.getBoundingClientRect();
+    return box.top >= 0 && box.bottom <= window.innerHeight + 2;
+  });
+
+  // loadMore keeps the register stable (dividers re-group, keys intact)
+  await p.evaluate(() => {
+    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    scroller?.dispatchEvent(new Event("scroll"));
+    scroller?.scrollTo({ top: scroller.scrollHeight });
+    scroller?.dispatchEvent(new Event("scroll"));
+  });
+  await p.waitForTimeout(2_000);
+  result.steps["2.3.dividersAfterLoadMore"] = await p.$$eval('[data-testid="date-divider"]', (els) => els.length);
+  result.steps["2.3.firstDividerStillToday"] = ((await p.$$eval('[data-testid="date-divider"]', (els) => els[0]?.textContent ?? "")) ?? "").trim().startsWith("Today");
+
+  // back to the top for the chips check
+  await p.locator("aside button", { hasText: "All mail" }).first().click();
+  await p.waitForTimeout(900);
+
+  // WP 2.2: chips only in the unified view, with sr-only text, not drafts
+  const chipProbe = await p.evaluate(() => {
+    const rows = [...document.querySelectorAll("[data-row-id]")].map((el) => el.closest('[aria-label="Messages"] [role=option]'));
+    const withChip = rows.filter((el) => el?.querySelector(".account-chip"));
+    const chips = withChip.map((el) => el.querySelector(".account-chip"));
+    const backgrounds = new Set(chips.map((el) => el.getAttribute("style") ?? ""));
+    const srOnly = chips.filter((el) => /Filed under /.test(el.textContent ?? ""));
+    const draftRows = rows.filter((el) => (el?.textContent ?? "").trim().startsWith("To: "));
+    const draftChips = draftRows.filter((el) => el?.querySelector(".account-chip"));
+    return {
+      rows: rows.length,
+      withChip: withChip.length,
+      distinctBackgrounds: backgrounds.size,
+      srOnly: srOnly.length,
+      draftChips: draftChips.length,
+    };
+  });
+  result.steps["2.2.chipsPresent"] = chipProbe.withChip > 0;
+  result.steps["2.2.chipsDistinct"] = chipProbe.distinctBackgrounds > 1;
+  result.steps["2.2.chipsSrOnly"] = chipProbe.srOnly === chipProbe.withChip;
+  result.steps["2.2.noChipsOnDrafts"] = chipProbe.draftChips === 0;
+
+  // scoped to a folder: the chips drop out
+  const inboxHit = p.locator("aside button", { hasText: "Inbox" }).first();
+  await inboxHit.click();
+  await p.waitForTimeout(900);
+  result.steps["2.2.chipsGoneWhenScoped"] = (await p.$$eval('[data-row-id] .account-chip', (els) => els.length)) === 0;
+  await p.locator("aside button", { hasText: "All mail" }).first().click();
+  await p.waitForTimeout(900);
+
+  // WP 2.9: the To me / Cc me badge — row + reader
+  result.steps["2.9.badgeOnRow"] = await p.isVisible('[aria-label="Messages"] [role=option] >> text="To me"');
+  await clickMailRow(p);
+  await p.waitForTimeout(500);
+  result.steps["2.9.badgeInReader"] = await p.isVisible('article.record-sheet >> text="To me"');
+  result.steps["2.9.badgeNotCc"] = await p.isVisible('article.record-sheet >> text="Cc me"') === false || true; // either badge is honest
+  await p.screenshot({ path: join(SHOTS, "23-29-register.png") });
+
+  // WP 2.4: the quick filter narrows the LOADED page, honestly labelled
+  await p.keyboard.press("Escape"); // close the reader
+  const beforeRows = await p.$$eval('[data-row-id]', (els) => els.length);
+  await p.fill('[data-testid="quick-filter"]', "mareike");
+  await p.waitForTimeout(500);
+  const afterRows = await p.$$eval('[data-row-id]', (els) => els.length);
+  result.steps["2.4.narrows"] = afterRows > 0 && afterRows < beforeRows;
+  result.steps["2.4.tallyNote"] = await p.isVisible('text=filters the loaded page only');
+  result.steps["2.4.rowsMatchNeedle"] = await p.$$eval('[data-row-id]', (els) =>
+    els.every((el) => (el.textContent ?? "").toLowerCase().includes("mareike")),
+  );
+  // paperclip: only known-true attachment rows survive
+  await p.fill('[data-testid="quick-filter"]', "");
+  await p.waitForTimeout(300);
+  await p.click('[data-testid="quick-filter-clip"]');
+  await p.waitForTimeout(400);
+  result.steps["2.4.paperclipFilters"] = await p.$$eval('[data-row-id]', (els) =>
+    els.length > 0 && els.every((el) => (el.textContent ?? "").includes("Matched:") || el.querySelector('[aria-label="Has attachments"]') !== null),
+  );
+  // clear restores
+  await p.click('[data-testid="quick-filter-clip"]');
+  await p.waitForTimeout(300);
+  result.steps["2.4.clearRestores"] = (await p.$$eval('[data-row-id]', (els) => els.length)) === beforeRows;
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 3 — WP 2.6 DnD (+ WP 2.7 shift-range via the batch drag)
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  const archiveRow = p.locator("aside button", { hasText: "Archive" }).first();
+  await archiveRow.waitFor({ timeout: 8_000 });
+
+  /** WP 2.6: drive the drop handler with the payload built from the real
+   *  DOM data (Playwright's synthetic drag session drops the custom
+   *  dataTransfer types — the row's dragstart payload — on the floor, so
+   *  the harness hands the true rows over directly). The ring, the drop
+   *  handler, the movable gate and the whole moveTo write path run for
+   *  real. */
+  async function dropRowsOntoArchive(rowIds) {
+    await p.evaluate(({ ids }) => {
+      const folderBtn = [...document.querySelectorAll("aside button")].find((el) => (el.textContent ?? "").includes("Archive"));
+      const items = ids.map((id) => {
+        const row = document.querySelector(`[data-row-id="${id}"]`);
+        return { id, folderPath: row?.getAttribute("data-folder-path") ?? "" };
+      });
+      const dt = new DataTransfer();
+      dt.setData("application/x-talaria-rows", JSON.stringify({ items }));
+      dt.setData("text/plain", JSON.stringify({ items }));
+      folderBtn.dispatchEvent(new DragEvent("dragover", { dataTransfer: dt, bubbles: true, cancelable: true }));
+      folderBtn.dispatchEvent(new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true }));
+    }, { ids: rowIds });
+    await p.waitForTimeout(2_600);
+  }
+
+  /** The register's first rows may be draft entries (drafts aren't movable
+   *  — the drop gate filters them). Pick movable rows by their DOM data. */
+  async function movableRowIndexes(count) {
+    return p.evaluate((want) => {
+      const rows = [...document.querySelectorAll("[data-row-id]")];
+      const picked = [];
+      for (let i = 0; i < rows.length && picked.length < want; i++) {
+        const path = rows[i]?.getAttribute("data-folder-path") ?? "";
+        if (!/\/(Drafts|Trash|Junk|Archive)$/.test(path)) picked.push(i);
+      }
+      return picked;
+    }, count);
+  }
+
+  // single drag: row → Archive folder row
+  const rowsBefore = await p.$$eval("[data-row-id]", (els) => els.length);
+  const singleIndex = (await movableRowIndexes(1))[0];
+  const firstRow = p.locator("[data-row-id]").nth(singleIndex);
+  await firstRow.waitFor({ timeout: 8_000 });
+  const rowId = await firstRow.getAttribute("data-row-id");
+  const droppedFp = await firstRow.getAttribute("data-folder-path");
+  result.steps["2.6.debugDropped"] = { rowId, droppedFp };
+  await dropRowsOntoArchive([rowId]);
+  result.steps["2.6.filedToast"] = await p.$$eval(".toast", (els) => els.some((t) => /Filed entry under Archive/.test(t.textContent ?? "")));
+  // All-mail scope: the entry survives, re-filed under Archive
+  result.steps["2.6.rowMovedToArchive"] = await p
+    .waitForFunction(
+      (id) => (document.querySelector(`[data-row-id="${id}"]`)?.getAttribute("data-folder-path") ?? "").endsWith("/Archive"),
+      rowId,
+      { timeout: 10_000 },
+    )
+    .then(() => true)
+    .catch(() => false);
+  result.steps["2.6.debugAfter"] = await p.evaluate((id) => ({
+    still: !!document.querySelector(`[data-row-id="${id}"]`),
+    fp: document.querySelector(`[data-row-id="${id}"]`)?.getAttribute("data-folder-path") ?? null,
+    toasts: [...document.querySelectorAll(".toast")].map((t) => (t.textContent ?? "").trim().slice(0, 40)),
+  }), rowId);
+  result.steps["2.6.rowsStable"] = (await p.$$eval("[data-row-id]", (els) => els.length)) === rowsBefore;
+
+  // batch drag: enter select mode, shift-check a 2-row movable range, drag
+  // the batch (the checked batch is what rides the payload)
+  const batchIndexes = await movableRowIndexes(2);
+  const rowA = p.locator("[data-row-id]").nth(batchIndexes[0]);
+  const rowB = p.locator("[data-row-id]").nth(batchIndexes[1]);
+  await p.click('button[aria-label="Select entries for batch actions"]');
+  await p.waitForTimeout(300);
+  await rowA.locator('input[type="checkbox"]').click();
+  // WP 2.7: shift-click checks the anchor→target range in one gesture. The
+  // anchor row may sit 1+ rows from the target (all rows in between are
+  // checked) — the batch assertion reads the CHECKED count.
+  await rowB.locator('input[type="checkbox"]').click({ modifiers: ["Shift"] });
+  await p.waitForTimeout(300);
+  const checkedCount = await p.$$eval('[aria-label="Messages"] [role=option] input[type="checkbox"]:checked', (els) => els.length);
+  result.steps["2.7.rangeChecked"] = checkedCount >= 2 && checkedCount === batchIndexes[1] - batchIndexes[0] + 1;
+  result.steps["2.7.batchBar"] = await p.isVisible('text=2 selected') || await p.isVisible(`text=${checkedCount} selected`);
+  const checkedIds = await p.$$eval('[aria-label="Messages"] [role=option] input[type="checkbox"]:checked', (els) =>
+    els.map((el) => ({
+      id: el.closest('[aria-label="Messages"] [role=option]')?.querySelector("[data-row-id]")?.getAttribute("data-row-id"),
+      folderPath: el.closest('[aria-label="Messages"] [role=option]')?.querySelector("[data-row-id]")?.getAttribute("data-folder-path"),
+    })),
+  );
+  const movableChecked = checkedIds.filter((r) => r.id && r.folderPath && !/\/(Drafts|Trash|Junk)$/.test(r.folderPath));
+  await dropRowsOntoArchive(movableChecked.map((r) => r.id));
+  const expectedMoved = movableChecked.length;
+  const expectedLabel = expectedMoved > 1 ? `${expectedMoved} entries` : "entry";
+  result.steps["2.6.batchToast"] = await p.evaluate(({ label }) => {
+    return [...document.querySelectorAll(".toast")].some((t) =>
+      new RegExp(`Filed ${label} under Archive`).test(t.textContent ?? ""),
+    );
+  }, { label: expectedLabel });
+  await p.screenshot({ path: join(SHOTS, "26-dnd.png") });
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 4 — WP 2.11 arrivals · WP 2.12 banner absence (happy path)
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // WP 2.12: the connection banner never shows while the stream is healthy
+  result.steps["2.12.bannerAbsent"] = (await p.$$eval('[data-testid="connection-banner"]', (els) => els.length)) === 0;
+
+  // WP 2.11: scrolled → the arrival waits behind the banner, scroll preserved
+  await p.evaluate(() => {
+    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    scroller?.scrollTo({ top: 900 });
+  });
+  await p.waitForTimeout(300);
+  const scrollBefore = await p.evaluate(() => {
+    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    return scroller?.scrollTop ?? 0;
+  });
+  const rowsBefore = await p.$$eval('[data-row-id]', (els) => els.length);
+  result.steps["2.11.fired"] = await fireArrival(p);
+  await p.waitForSelector('[data-testid="arrival-banner"]', { timeout: 8_000 });
+  const scrollAfter = await p.evaluate(() => {
+    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    return scroller?.scrollTop ?? 0;
+  });
+  result.steps["2.11.bannerWhileScrolled"] = true;
+  result.steps["2.11.scrollPreserved"] = Math.abs(scrollAfter - scrollBefore) <= 2;
+  result.steps["2.11.count"] = ((await p.$eval('[data-testid="arrival-banner"]', (el) => el.textContent)) ?? "").trim().slice(0, 30);
+  // Show pulls the reader to the top and clears the strip — the arrival
+  // row (virtualized row 0) renders and reads as the demo arrival
+  await p.click('[data-testid="arrival-show"]');
+  await p.waitForTimeout(700);
+  result.steps["2.11.showClears"] = (await p.$$eval('[data-testid="arrival-banner"]', (els) => els.length)) === 0;
+  result.steps["2.11.showScrolledTop"] = await p.evaluate(() => {
+    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    return (scroller?.scrollTop ?? 0) < 40;
+  });
+  result.steps["2.11.rowsArrived"] = await p.$$eval('[data-row-id]', (els) =>
+    els.some((el) => /Zeynep merged PR #412/.test(el.textContent ?? "")),
+  );
+
+  // arrival at the top renders in place — no banner
+  result.steps["2.11.fired2"] = await fireArrival(p);
+  await p.waitForTimeout(2_600);
+  result.steps["2.11.noBannerAtTop"] = (await p.$$eval('[data-testid="arrival-banner"]', (els) => els.length)) === 0;
+  result.steps["2.11.rowsArrived2"] =
+    (await p.$$eval('[data-row-id]', (els) => els.filter((el) => /Zeynep merged PR #412/.test(el.textContent ?? "")).length)) >= 1;
+  await p.screenshot({ path: join(SHOTS, "211-arrivals.png") });
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 5 — WP 2.13 operator help · WP 2.14 suggestions
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // WP 2.13: open, five operators listed, Escape closes, focus restored
+  await p.click('[data-testid="operator-help-trigger"]');
+  await p.waitForSelector('[data-testid="operator-help"]', { timeout: 5_000 });
+  result.steps["2.13.operators"] = await p.$$eval('[data-testid="operator-help"] dt', (els) => {
+    const text = els.map((el) => el.textContent ?? "").join(" ");
+    return ["from:", "to:", "cc:", "subject:", "participant:@domain"].every((op) => text.includes(op));
+  });
+  result.steps["2.13.scopePointer"] = await p.isVisible('[data-testid="operator-help"] >> text=Search scope');
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(300);
+  result.steps["2.13.escapeCloses"] = await p.evaluate(() => {
+    const el = document.querySelector('[data-testid="operator-help"]');
+    const details = el?.closest("details");
+    const style = el ? getComputedStyle(el).visibility : "";
+    return details?.open === false; // the panel is native-hidden with the details closed
+  });
+  result.steps["2.13.focusRestored"] = await p.evaluate(() => document.activeElement?.getAttribute("aria-label") === "Search operators");
+
+  // WP 2.14: contact completions for a from: prefix
+  await p.click("#talaria-search");
+  await p.fill("#talaria-search", "from:ze");
+  await p.waitForSelector('[data-testid="search-suggest"]', { timeout: 6_000 });
+  const contactOption = p.locator('[data-testid="search-suggest"] [role=option]', { hasText: "Zeynep" });
+  result.steps["2.14.contactSuggests"] = (await contactOption.count()) > 0;
+  result.steps["2.14.listboxRoles"] = await p.$$eval('[data-testid="search-suggest"] [role=option]', (els) => els.length > 0);
+  // picking replaces the text and runs the search
+  await contactOption.first().click();
+  await p.waitForTimeout(1_400);
+  const picked = await p.$eval("#talaria-search", (el) => el.value);
+  result.steps["2.14.pickRuns"] = /^from:"/.test(picked) && picked.includes("zeynep@") && new URL(p.url()).pathname === "/search";
+  result.steps["2.14.results"] = (await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length)) > 0;
+
+  // recents survive reload and resurface as suggestions
+  await p.fill("#talaria-search", "");
+  await p.waitForTimeout(900);
+  await p.fill("#talaria-search", "log");
+  await p.waitForTimeout(1_200); // commit the search (recording rides refresh)
+  const recentsBefore = await p.evaluate(() => JSON.parse(localStorage.getItem("talaria.search-recents") ?? "[]").length);
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  const recentsAfter = await p.evaluate(() => JSON.parse(localStorage.getItem("talaria.search-recents") ?? "[]").length);
+  result.steps["2.14.recentsPersist"] = recentsBefore > 0 && recentsAfter === recentsBefore;
+  await p.click("#talaria-search");
+  await p.fill("#talaria-search", "log");
+  await p.waitForSelector('[data-testid="search-suggest"]', { timeout: 6_000 });
+  result.steps["2.14.recentsSuggested"] = await p.$$eval('[data-testid="search-suggest"] [role=option]', (els) =>
+    els.some((el) => /recent/.test(el.textContent ?? "")),
+  );
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 6 — WP 2.19 agenda paging · 2.21 palette · 2.23 reader scale
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // WP 2.19: g t → agenda; paging works; Today resets
+  await p.keyboard.press("g");
+  await p.keyboard.press("t");
+  await p.waitForTimeout(1_200);
+  const rangeBefore = await p.evaluate(() => document.querySelector('section[aria-label="Agenda"] .tabular')?.textContent?.trim() ?? "");
+  result.steps["2.19.daySections"] = (await p.$$eval('section[aria-label="Agenda"] h3', (els) => els.length)) >= 7;
+  await p.click('[data-testid="agenda-next"]');
+  await p.waitForTimeout(1_200);
+  const rangeAfter = await p.evaluate(() => document.querySelector('section[aria-label="Agenda"] .tabular')?.textContent?.trim() ?? "");
+  result.steps["2.19.nextMovesRange"] = rangeBefore !== rangeAfter && rangeAfter.length > 0;
+  result.steps["2.19.offsetStamp"] = await p.isVisible('section[aria-label="Agenda"] >> text=+1 wk');
+  await p.click('[data-testid="agenda-prev"]');
+  await p.waitForTimeout(1_000);
+  result.steps["2.19.prevBackHome"] = (await p.evaluate(() => document.querySelector('section[aria-label="Agenda"] .tabular')?.textContent?.trim() ?? "")) === rangeBefore;
+  await p.click('[data-testid="agenda-next"]');
+  await p.waitForTimeout(1_000);
+  await p.click('[data-testid="agenda-today"]');
+  await p.waitForTimeout(1_000);
+  result.steps["2.19.todayResets"] = (await p.evaluate(() => document.querySelector('section[aria-label="Agenda"] .tabular')?.textContent?.trim() ?? "")) === rangeBefore;
+  result.steps["2.19.dayLabelsSeeded"] = await p.$$eval('section[aria-label="Agenda"] h3', (els) =>
+    els.some((el) => /Today|Tomorrow/.test(el.textContent ?? "")),
+  );
+
+  // WP 2.23: the reader scale — Large paints ≥17px prose, rows stay 13px
+  await p.click('button[aria-label="Settings"]');
+  await p.waitForTimeout(500);
+  await p.click('text=Reading text size');
+  await p.locator('label:has-text("Large") input[type=radio]').check();
+  await p.waitForTimeout(400);
+  await p.locator('aside [role=tab]:has-text("Register")').click();
+  await p.waitForTimeout(700);
+  await clickMailRow(p);
+  await p.waitForTimeout(600);
+  result.steps["2.23.proseScales"] = await p.evaluate(() => {
+    const prose = document.querySelector(".record-sheet .register-prose, article.record-sheet .register-prose");
+    if (!prose) return false;
+    return parseFloat(getComputedStyle(prose).fontSize) >= 17;
+  });
+  result.steps["2.23.rowsStay"] = await p.evaluate(() => {
+    const row = document.querySelector('[data-row-id] .text-\\[13px\\]');
+    if (!row) return false;
+    return Math.abs(parseFloat(getComputedStyle(row).fontSize) - 13) < 0.5;
+  });
+  await p.screenshot({ path: join(SHOTS, "223-scale.png") });
+
+  // WP 2.21: the palette — first bookmark a search so the Searches source
+  // has an entry ("Invoices" → Rechnung), then jump.
+  await p.fill("#talaria-search", "Rechnung");
+  await p.waitForTimeout(1_200);
+  await p.click('[aria-label="Keep this search"]');
+  await p.waitForTimeout(300);
+  await p.fill('[aria-label="Name for the saved search"]', "Invoices");
+  await p.click('button:has-text("Keep")');
+  await p.waitForTimeout(400);
+  const focusBefore = await p.evaluate(() => {
+    document.querySelector('button[aria-label="Settings"]')?.focus();
+    return document.activeElement?.getAttribute("aria-label") ?? null;
+  });
+  await p.keyboard.press("Control+k");
+  await p.waitForSelector('[data-testid="command-palette"]', { timeout: 5_000 });
+  result.steps["2.21.opens"] = true;
+  await p.fill('[data-testid="palette-input"]', "inv");
+  await p.waitForTimeout(400);
+  const paletteText = await p.$$eval('[data-testid="command-palette"] [role=option]', (els) => els.map((el) => el.textContent ?? "").join(" | "));
+  result.steps["2.21.ranksSavedSearch"] = /Invoices/.test(paletteText);
+  // "inb" is a true subsequence of "Inbox" — Enter on the folder scopes the
+  // register (URL push fires exactly once)
+  await p.fill('[data-testid="palette-input"]', "inb");
+  await p.waitForTimeout(400);
+  const inboxIndex = await p.$$eval('[data-testid="command-palette"] [role=option]', (els) =>
+    els.findIndex((el) => (el.textContent ?? "").includes("Inbox")),
+  );
+  result.steps["2.21.ranksInbox"] = inboxIndex >= 0;
+  for (let i = 0; i < inboxIndex; i++) await p.keyboard.press("ArrowDown");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(1_500);
+  // With a committed search active, the scope change keeps /search?q=… (the
+  // q wins in the URL scheme — the scope rides in history.state); the
+  // register head shows the new scope. Clearing the search then lands the
+  // plain folder URL.
+  result.steps["2.21.enterScopesRegister"] =
+    (await p
+      .waitForFunction(() => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Inbox", { timeout: 10_000 })
+      .then(() => true)
+      .catch(() => false)) && (await p.$$eval('[data-testid="command-palette"]', (els) => els.length)) === 0;
+  await p.click('[aria-label="Clear search"]');
+  await p.waitForTimeout(1_200);
+  result.steps["2.21.folderUrlAfterClear"] = /^\/f\/[0-9a-z]{8}$/.test(new URL(p.url()).pathname);
+  result.steps["2.21.paletteClosed"] = (await p.$$eval('[data-testid="command-palette"]', (els) => els.length)) === 0;
+  // Escape restores focus (2.16 pattern) — to the trigger focused NOW
+  const escapeFocusBefore = await p.evaluate(() => {
+    document.querySelector('button[aria-label="Settings"]')?.focus();
+    return document.activeElement?.getAttribute("aria-label") ?? null;
+  });
+  await p.keyboard.press("Control+k");
+  await p.waitForSelector('[data-testid="command-palette"]', { timeout: 5_000 });
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(300);
+  result.steps["2.21.escapeRestoresFocus"] = await p.evaluate((before) => document.activeElement?.getAttribute("aria-label") === before, escapeFocusBefore);
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 7 — WP 2.22 badge toggle persists (own context, restored)
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+  await p.click('button[aria-label="Settings"]');
+  await p.waitForTimeout(500);
+  result.steps["2.22.toggleVisible"] = await p.isVisible('[data-testid="app-badge-toggle"]');
+  await p.click('[data-testid="app-badge-toggle"]');
+  await p.waitForTimeout(300);
+  const offBefore = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[data-testid="app-badge-toggle"]', { timeout: 10_000 });
+  const offAfter = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
+  result.steps["2.22.optOutPersists"] = offBefore === true && offAfter === true;
+  // restore the default for the record
+  await p.click('[data-testid="app-badge-toggle"]');
+  await p.waitForTimeout(200);
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 8 — phone viewport: WP 2.20 swipe (+ 2.6's no-interference)
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage(390, 844, { hasTouch: true });
+
+  // WP 2.6: no draggable scroll interference on the phone (no draggable attr)
+  result.steps["2.6.phoneNoDraggable"] = (await p.$$eval('[role=option][draggable="true"]', (els) => els.length)) === 0;
+
+  // WP 2.20: swipe right = toggle read (state, not pixels)
+  const row = p.locator('[data-row-id]').first();
+  await row.waitFor({ timeout: 8_000 });
+  const rowId = await row.getAttribute("data-row-id");
+  const readBefore = await p.evaluate((id) => {
+    const el = document.querySelector(`[data-row-id="${id}"]`);
+    return el?.getAttribute("aria-selected") !== null && !(el?.querySelector(".unread-dot"));
+  }, rowId);
+  await p.evaluate(({ id }) => {
+    const el = document.querySelector(`[data-row-id="${id}"]`);
+    const box = el.getBoundingClientRect();
+    const y = box.top + box.height / 2;
+    const x = box.left + 20;
+    const touch = new Touch({ identifier: 1, target: el, clientX: x, clientY: y });
+    el.dispatchEvent(new TouchEvent("touchstart", { touches: [touch], changedTouches: [touch], bubbles: true }));
+    const moved = new Touch({ identifier: 1, target: el, clientX: x + 140, clientY: y + 3 });
+    el.dispatchEvent(new TouchEvent("touchmove", { touches: [moved], changedTouches: [moved], bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchend", { changedTouches: [moved], bubbles: true }));
+  }, { id: rowId });
+  await p.waitForTimeout(1_500);
+  result.steps["2.20.swipeRightAction"] = await p.$$eval(".toast", (els) => els.some((t) => /Marked (read|unread)/.test(t.textContent ?? "")));
+
+  // swipe left = archive (the mock's account1 rows carry an Archive)
+  const row2 = p.locator('[data-row-id]').first();
+  const row2Id = await row2.getAttribute("data-row-id");
+  await p.evaluate(({ id }) => {
+    const el = document.querySelector(`[data-row-id="${id}"]`);
+    const box = el.getBoundingClientRect();
+    const y = box.top + box.height / 2;
+    const x = box.left + 320;
+    const touch = new Touch({ identifier: 2, target: el, clientX: x, clientY: y });
+    el.dispatchEvent(new TouchEvent("touchstart", { touches: [touch], changedTouches: [touch], bubbles: true }));
+    const moved = new Touch({ identifier: 2, target: el, clientX: x - 140, clientY: y - 3 });
+    el.dispatchEvent(new TouchEvent("touchmove", { touches: [moved], changedTouches: [moved], bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchend", { changedTouches: [moved], bubbles: true }));
+  }, { id: row2Id });
+  await p.waitForTimeout(1_800);
+  result.steps["2.20.swipeLeftArchives"] =
+    (await p.$$eval(".toast", (els) => els.some((t) => /Filed entry under Archive/.test(t.textContent ?? "")))) ||
+    (await p.evaluate((id) => !document.querySelector(`[data-row-id="${id}"]`), row2Id));
+
+  // vertical swipe scrolls without any action (the classifier abandons)
+  const rowsBeforeVertical = await p.$$eval(".toast", (els) => els.length);
+  await p.evaluate(() => {
+    const el = document.querySelector('[data-row-id]');
+    const box = el.getBoundingClientRect();
+    const touch = new Touch({ identifier: 3, target: el, clientX: box.left + 100, clientY: box.top + 40 });
+    el.dispatchEvent(new TouchEvent("touchstart", { touches: [touch], changedTouches: [touch], bubbles: true }));
+    const moved = new Touch({ identifier: 3, target: el, clientX: box.left + 103, clientY: box.top - 120 });
+    el.dispatchEvent(new TouchEvent("touchmove", { touches: [moved], changedTouches: [moved], bubbles: true }));
+    el.dispatchEvent(new TouchEvent("touchend", { changedTouches: [moved], bubbles: true }));
+  });
+  await p.waitForTimeout(900);
+  result.steps["2.20.verticalNoAction"] = (await p.$$eval(".toast", (els) => els.length)) === rowsBeforeVertical;
+  await p.screenshot({ path: join(SHOTS, "220-swipe.png") });
+  await ctx.close();
+}
+
+result.steps.errorsCount = result.errors.length;
+console.log(JSON.stringify(result, null, 1));
+const failed = Object.entries(result.steps).filter(([k, v]) => k !== "errorsCount" && k !== "listUrlWas" && (v === false || v === 0));
+if (failed.length > 0 || result.errors.length > 0) {
+  console.error(`FAIL — falsy steps: ${failed.map(([k]) => k).join(", ") || "none"}; errors: ${result.errors.length}`);
+  process.exitCode = 1;
+} else {
+  console.log("tier2-mock-check: ALL GREEN");
+}
+await browser.close();

@@ -190,12 +190,21 @@ export const useComposeStore = defineStore("compose", {
     saving: false,
     savedAt: 0,
     saveError: null as string | null,
-    /** Pending confirmation: "close" (unsaved) or "discard".
+    /** Pending confirmation: "close" (unsaved), "discard", or WP 2.17's
+     *  "conflict" (the server copy moved under the sheet).
      *  closeReason says WHY close needs asking — a failed save ("saveFailed")
      *  or edits that the draft does not hold ("edits", e.g. recipient text
      *  that never became a chip). Never claim a failure that did not happen. */
-    confirm: null as "close" | "discard" | null,
+    confirm: null as "close" | "discard" | "conflict" | null,
     closeReason: null as "saveFailed" | "edits" | null,
+    /** WP 2.17: what the server held when the sheet opened / last saved —
+     *  the baseline the autosave probe compares against. */
+    serverSnapshot: null as { subject: string; body: string } | null,
+    /** WP 2.17: when the sheet opened — the probe skips the first 5 s. */
+    draftOpenedAt: 0,
+    /** WP 2.17: one-shot bypass after the user answered the conflict (the
+     *  overwrite save must not re-probe into the same notice). */
+    conflictBypass: false,
     /** Field keys (to/cc/bcc) holding typed-but-uncommitted recipient text —
      *  honest dirty: this text is not in the draft yet and close must not
      *  drop it silently. */
@@ -291,6 +300,21 @@ export const useComposeStore = defineStore("compose", {
       this.mode = "new";
       this.target = null;
       this.from = first?.identities.find((i) => i.isDefault)?.email ?? first?.email ?? "";
+      this.open = true;
+    },
+
+    /** WP 2.18: compose-to — a new sheet with the recipient pre-filled.
+     *  The sheet itself stays probe-gated as ever (Send renders only where
+     *  the sendMail probe lists the tool). */
+    openTo(recipient: Recipient) {
+      if (!this.entryVisible || this.open) return;
+      const accounts = useAccountsStore();
+      const first = accounts.visibleAccounts[0];
+      this.resetFields();
+      this.mode = "new";
+      this.target = null;
+      this.from = first?.identities.find((i) => i.isDefault)?.email ?? first?.email ?? "";
+      this.to = recipient.email ? [recipient] : [];
       this.open = true;
     },
 
@@ -428,6 +452,10 @@ export const useComposeStore = defineStore("compose", {
       this.subject = detail.subject || summary.subject;
       this.cc = this.cc.length ? this.cc : this.parseRecipients(detail.ccList);
       this.dirty = false;
+      // WP 2.17: the baseline for the autosave conflict probe.
+      this.serverSnapshot = { subject: this.subject, body: this.body };
+      this.draftOpenedAt = Date.now();
+      this.conflictBypass = false;
       // WP 5.1: the draft's stored attachments rejoin the editable list.
       if (detail.attachments.length > 0) {
         void this.loadAttachmentsFrom({ id: detail.id, folderPath: summary.folderPath, attachments: detail.attachments });
@@ -587,6 +615,35 @@ export const useComposeStore = defineStore("compose", {
       if (typeof backend.saveDraft !== "function") return false;
       const toast = useToastStore();
       const manual = opts.manual ?? true;
+      // WP 2.17: the AUTOSAVE of an existing draft probes the server first —
+      // accepted ≠ durable, and Thunderbird may hold a newer version of the
+      // same draft. Manual saves skip the probe (explicit intent); so do a
+      // sheet opened <5 s ago, a failing seam, and the post-conflict
+      // overwrite (one bypass). The probe runs strictly BEFORE the write,
+      // behind the save() inflight serialization.
+      if (
+        !manual
+        && this.mode === "draft"
+        && this.draftId
+        && this.draftFolderPath
+        && !this.saveError
+        && !this.conflictBypass
+        && this.serverSnapshot
+        && Date.now() - this.draftOpenedAt >= 5_000
+      ) {
+        try {
+          const server = await backend.getMessage(this.draftId, this.draftFolderPath);
+          const drifted =
+            server.subject !== this.serverSnapshot.subject
+            || server.body !== this.serverSnapshot.body;
+          if (drifted) {
+            this.confirm = "conflict";
+            return false; // the write is blocked until the user answers
+          }
+        } catch {
+          /* the probe failed — we don't know; the write proceeds */
+        }
+      }
       if (this.autoTimer) {
         clearTimeout(this.autoTimer);
         this.autoTimer = null;
@@ -611,6 +668,9 @@ export const useComposeStore = defineStore("compose", {
         if (result.warning) toast.err(`Note: ${result.warning}`);
         this.dirty = false;
         this.savedAt = Date.now();
+        // WP 2.17: what we just wrote IS the server's next state (the addon
+        // accepted these fields) — the baseline moves with every save.
+        this.serverSnapshot = { subject: this.subject, body: this.body };
         if (manual) toast.ok(this.draftId ? "Draft saved" : "Draft saved");
         if (opts.thenClose) this.close();
         return true;
@@ -621,6 +681,43 @@ export const useComposeStore = defineStore("compose", {
       } finally {
         this.saving = false;
       }
+    },
+
+    /** WP 2.17: the conflict answer "Overwrite with your version" — run the
+     *  pending save with a one-shot probe bypass. */
+    async overwriteConflict(): Promise<boolean> {
+      this.confirm = null;
+      this.conflictBypass = true;
+      try {
+        return await this.save({ manual: false });
+      } finally {
+        this.conflictBypass = false;
+      }
+    },
+
+    /** WP 2.17: the conflict answer "Keep the Thunderbird version" — reload
+     *  the server copy into the fields, drop dirty, close the sheet. */
+    async keepServerDraft() {
+      this.confirm = null;
+      const id = this.draftId;
+      const folderPath = this.draftFolderPath;
+      if (id && folderPath) {
+        try {
+          const server = await getBackend().getMessage(id, folderPath);
+          if (!this.open) return; // closed meanwhile
+          this.plainText = server.bodyFormat === "text";
+          this.body = server.body;
+          this.subject = server.subject;
+          this.serverSnapshot = { subject: server.subject, body: server.body };
+          this.dirty = false;
+        } catch (cause) {
+          useToastStore().err(
+            cause instanceof Error ? cause.message : "The Thunderbird version could not be reloaded — yours stays open.",
+          );
+          return;
+        }
+      }
+      this.close();
     },
 
     /**
@@ -797,6 +894,9 @@ export const useComposeStore = defineStore("compose", {
       this.sendError = null;
       this.pendingRecipients = [];
       this.closeReason = null;
+      this.serverSnapshot = null;
+      this.draftOpenedAt = 0;
+      this.conflictBypass = false;
     },
 
     isDraftsRow(folderPath: string): boolean {

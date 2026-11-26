@@ -82,7 +82,7 @@ if (MODE === "mock") {
   /* ---------- mock: deterministic demo register ---------- */
   const { context, page } = await newPage(1440, 900);
   await page.goto(BASE, { waitUntil: "networkidle" });
-  await page.waitForSelector("[role=option]", { timeout: 20_000 });
+  await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 
   // threaded reader: open the logo-refresh thread member
   await page.getByText("Re: Logo refresh — second round of variants").first().click();
@@ -112,11 +112,61 @@ if (MODE === "mock") {
   await page.getByRole("tab", { name: "Contacts" }).first().click();
   await page.waitForSelector("[role=option][aria-label='Contacts'] >> nth=2", { timeout: 10_000 }).catch(() => {});
   await page.waitForFunction(
-    () => document.querySelectorAll("[role=option]").length > 3,
+    () => document.querySelectorAll('[aria-label="Contacts"] [role=option]').length > 3,
     { timeout: 10_000 },
   );
   await page.getByText("Zeynep Aydın").first().click();
   await page.waitForFunction(() => document.body.innerText.includes("Druckwerk Neukölln"), { timeout: 8000 });
+
+  // WP 2.18: address-book chips, Compose-to, vCard download, domain shortcut
+  const contactsSteps = {};
+  contactsSteps.chips = (await page.$$eval('button[aria-pressed]', (els) =>
+    els.filter((b) => /All books|Collected|Personal|Colleagues/i.test(b.textContent ?? "")).length,
+  )) >= 1;
+  contactsSteps.composeTo = await page.isVisible('[data-testid="compose-to"]');
+  contactsSteps.vcardButton = await page.isVisible('[data-testid="vcard-export"]');
+  contactsSteps.domainChip = await page.isVisible('button:has-text("@druckwerk-nk.de")');
+  // vCard download: capture the blob the same way the .eml assertion does
+  contactsSteps.vcardDownload = await page.evaluate(() => {
+    return new Promise((resolve) => {
+      const anchorClick = HTMLAnchorElement.prototype.click;
+      let caught = false;
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.download?.endsWith(".vcf")) caught = true;
+        return anchorClick.call(this);
+      };
+      document.querySelector('[data-testid="vcard-export"]')?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      setTimeout(() => {
+        HTMLAnchorElement.prototype.click = anchorClick;
+        resolve(caught);
+      }, 600);
+    });
+  });
+  // Compose-to opens the sheet prefilled — and (pre-flip) with NO Send button
+  await page.click('[data-testid="compose-to"]');
+  await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+  contactsSteps.composeToPrefilled = await page.evaluate(() => {
+    const sheet = document.querySelector('[aria-label="Drafts composer"]');
+    return sheet !== null && (sheet.textContent ?? "").toLowerCase().includes("zeynep");
+  });
+  contactsSteps.noSendPreFlip = (await page.$$eval(".compose-sheet button", (els) =>
+    els.filter((b) => /^send\b/i.test(b.textContent?.trim() ?? "")).length)) === 0;
+  await page.keyboard.press("Escape");
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+  result.checks["2.18"] = contactsSteps;
+
+  // A–Z jump: the client-side initial filter appears and narrows honestly
+  result.checks["2.18"].initialJump = await page.evaluate(async () => {
+    const buttons = [...document.querySelectorAll('button[aria-pressed]')].filter((b) => /^[A-ZÄÖÜ]$/.test((b.textContent ?? "").trim()));
+    if (buttons.length === 0) return false;
+    const initial = buttons[0].textContent.trim();
+    buttons[0].click();
+    await new Promise((r) => setTimeout(r, 400));
+    const rows = [...document.querySelectorAll('[aria-label="Contacts"] [role=option]')];
+    const ok = rows.length > 0 && rows.every((r) => (r.textContent ?? "").trim().toUpperCase().startsWith(initial));
+    buttons[0].click(); // restore
+    return ok;
+  });
   await shot(page, "mock-contacts-desktop");
 
   // agenda page
@@ -162,7 +212,7 @@ if (MODE === "mock") {
     localStorage.setItem("talaria.lastVisit", new Date(Date.now() - 2 * 86_400_000).toISOString());
   });
   await page.reload({ waitUntil: "networkidle" });
-  await page.waitForSelector("[role=option]", { timeout: 20_000 });
+  await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
   await page.waitForTimeout(1_000);
   result.checks.mockDigestBadge = await page.isVisible('[aria-label*="messages arrived since your last visit"]');
   result.checks.mockDigestHeading = await page
@@ -183,7 +233,7 @@ if (MODE === "mock") {
   // mobile: stacked reader with thread + contacts + agenda
   const m = await newPage(390, 844, true);
   await m.page.goto(BASE, { waitUntil: "networkidle" });
-  await m.page.waitForSelector("[role=option]", { timeout: 20_000 });
+  await m.page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
   await m.page.getByText("Re: Logo refresh — second round of variants").first().click();
   await m.page.waitForFunction(
     () => {
@@ -204,7 +254,7 @@ if (MODE === "mock") {
   await m.page.getByRole("button", { name: "Back" }).click();
   await m.page.getByRole("button", { name: "Open folders" }).click();
   await m.page.getByRole("tab", { name: "Contacts" }).first().click();
-  await m.page.waitForFunction(() => document.querySelectorAll("[role=option]").length > 3, { timeout: 10_000 });
+  await m.page.waitForFunction(() => document.querySelectorAll('[aria-label="Contacts"] [role=option]').length > 3, { timeout: 10_000 });
   await shot(m.page, "mock-contacts-mobile");
   await m.page.getByRole("button", { name: "Open folders" }).click();
   await m.page.getByRole("tab", { name: "Agenda" }).first().click();
@@ -233,13 +283,13 @@ if (MODE === "mock") {
 
   const page = await realPage(1440, 900);
   await page.goto(BASE, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector("[role=option]", { timeout: 60_000 });
+  await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 60_000 });
 
   // real thread: open register rows until the conversation panel appears
   // (cross-folder threadOf — real mailbox subjects never enter a published
   // harness). Records honestly when no threaded mail is among the rows.
   const openRealThread = async (p) => {
-    const rows = await p.$$("[role=option]");
+    const rows = await p.$$('[aria-label="Messages"] [role=option]');
     for (let i = 0; i < Math.min(rows.length, 12); i++) {
       await rows[i].click({ timeout: 20_000 }).catch(() => {});
       await p.waitForSelector("article.record-sheet", { timeout: 20_000 }).catch(() => {});
@@ -284,9 +334,9 @@ if (MODE === "mock") {
 
   // real contacts
   await page.getByRole("tab", { name: "Contacts" }).first().click();
-  await page.waitForFunction(() => document.querySelectorAll("[role=option]").length > 3, { timeout: 40_000 });
+  await page.waitForFunction(() => document.querySelectorAll('[aria-label="Contacts"] [role=option]').length > 3, { timeout: 40_000 });
   result.checks.realContactRows = await page.evaluate(
-    () => document.querySelectorAll("[role=option]").length,
+    () => document.querySelectorAll('[aria-label="Contacts"] [role=option]').length,
   );
   await shot(page, "real-contacts-desktop");
 
@@ -309,7 +359,7 @@ if (MODE === "mock") {
   const m = { page: mPage, context };
   mPage.on("console", (msg) => { if (msg.type() === "error") result.errors.push("mobile console: " + msg.text().slice(0, 120)); });
   await m.page.goto(BASE, { waitUntil: "domcontentloaded" });
-  await m.page.waitForSelector("[role=option]", { timeout: 60_000 });
+  await m.page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 60_000 });
   result.checks.realThreadMobileOpened = await openRealThread(m.page);
   await m.page.evaluate(() => {
     const btn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("Expand all"));
@@ -331,7 +381,7 @@ if (MODE === "mock") {
   await m2.page.waitForSelector("header", { timeout: 60_000 });
   await m2.page.getByRole("button", { name: "Open folders" }).click();
   await m2.page.getByRole("tab", { name: "Contacts" }).first().click();
-  await m2.page.waitForFunction(() => document.querySelectorAll("[role=option]").length > 3, { timeout: 60_000 });
+  await m2.page.waitForFunction(() => document.querySelectorAll('[aria-label="Messages"] [role=option]').length > 3, { timeout: 60_000 });
   await shot(m2.page, "real-contacts-mobile");
   await m2.page.getByRole("button", { name: "Open folders" }).click();
   await m2.page.getByRole("tab", { name: "Agenda" }).first().click();

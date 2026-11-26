@@ -6,10 +6,14 @@ import { defineStore } from "pinia";
 import { BackendError, getBackend } from "../api";
 import type { BodyChunk, MessageHeaders, MessageRef } from "../api/backend-interface";
 import type { BootstrapData, DateRange, Folder, GroupRow, MailEvent, MessageDetail, MessageSummary, SearchResult } from "../api/types";
+import { parseAddress } from "../composables/format";
 import { useAccountsStore } from "./accounts";
 import { scheduleBootSnapshotPersist } from "./boot";
+import { isRetryableError, useConnectionStore } from "./connection";
+import { useSearchesStore } from "./searches";
 import { useSettingsStore } from "./settings";
 import { useToastStore } from "./toast";
+import { useUiStore } from "./ui";
 
 /**
  * The register page (message list) and the record sheet (reader).
@@ -22,6 +26,27 @@ import { useToastStore } from "./toast";
  */
 
 const PAGE_SIZE = 50;
+
+/**
+ * WP 2.11: the arrival diff — ids absent before AND unread accumulate
+ * behind the in-list banner. Runs AFTER the move-echo filter (a moved
+ * row's new id is not an arrival) and dedups across refreshes. Read
+ * arrivals and the connect-time hello never count (the hello never
+ * reaches a refresh at all). Pure + exported for the tests.
+ */
+export function diffArrivals(
+  before: MessageSummary[],
+  after: MessageSummary[],
+  pending: string[],
+): string[] {
+  const beforeIds = new Set(before.map((m) => m.id));
+  const arrivals = new Set(pending);
+  for (const row of after) {
+    if (!beforeIds.has(row.id) && row.read === false) arrivals.add(row.id);
+  }
+  return [...arrivals];
+}
+
 const DETAIL_CACHE_MAX = 24;
 /** Mark a record as read this long after opening it (settings-gated). */
 const MARK_READ_DELAY_MS = 900;
@@ -30,6 +55,18 @@ const MOVE_ECHO_MS = 20_000;
 /** Talaria's own per-call chunk (the addon has no schema cap; 50 keeps
  *  each round-trip snappy on slow links). */
 const UPDATE_CHUNK_SIZE = 50;
+
+/** WP 2.7: the inclusive anchor→target window over the loaded page, in
+ *  page order. Pure + exported for the range-select tests. Missing ids
+ *  degrade to the target alone (or nothing). */
+export function rangeIds(messages: MessageSummary[], anchorId: string, targetId: string): string[] {
+  const anchorIndex = messages.findIndex((m) => m.id === anchorId);
+  const targetIndex = messages.findIndex((m) => m.id === targetId);
+  if (targetIndex < 0) return [];
+  if (anchorIndex < 0) return [targetId];
+  const [from, to] = anchorIndex <= targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
+  return messages.slice(from, to + 1).map((m) => m.id);
+}
 
 export const useMailStore = defineStore("mail", {
   state: () => ({
@@ -99,11 +136,24 @@ export const useMailStore = defineStore("mail", {
     refreshSeq: 0,
 
     refreshTimer: null as ReturnType<typeof setTimeout> | null,
+    /** WP 2.1/2.11: the pending refresh's deadline — a later nudge never
+     *  postpones an earlier scheduled refresh (scheduleRefresh). */
+    refreshDeadline: 0,
+    /** WP 2.1: set by setSearchText — the debounced refresh that lands it
+     *  also commits the URL (/search?q=… or the folder path). SSE/move
+     *  refreshes never set this, so history only gains search commits. */
+    urlCommitPending: false,
+    /** WP 2.11: arrived-but-not-yet-shown unread ids (the banner's count).
+     *  Cleared by Show, by scrolling back to the top, or by j from the top. */
+    pendingNewIds: [] as string[],
 
     /* ---- W1 organize (Round 3) ---- */
     /** Batch-selection mode: the register shows checkboxes, the head a bar. */
     selectMode: false,
     checkedIds: [] as string[],
+    /** WP 2.7: the shift-range anchor — the last PLAIN check. Shift-clicks
+     *  never move it (continuation semantics); exitSelectMode clears it. */
+    selectAnchorId: null as string | null,
     /** Any write round-trip in flight (drives button spinners, re-entry guards). */
     writeBusy: false,
     /** The open-then-mark-read timer for the current selection. */
@@ -268,7 +318,11 @@ export const useMailStore = defineStore("mail", {
         this.groupRows = append ? [...this.groupRows, ...result.groups] : result.groups;
         if (!append) this.messages = [];
       } else {
-        this.messages = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages));
+        const incoming = this.filterHiddenAccounts(this.filterMoveEchoes(result.messages));
+        // WP 2.11: diff AFTER the echo filter — a moved row's new id is
+        // not an arrival; only new UNREAD rows accumulate behind the banner.
+        this.pendingNewIds = diffArrivals(this.messages, incoming, this.pendingNewIds);
+        this.messages = incoming;
         this.groupRows = [];
       }
       this.totalMatches = result.totalMatches;
@@ -277,9 +331,24 @@ export const useMailStore = defineStore("mail", {
       if (result.warning) useToastStore().err(`Note: ${result.warning}`);
     },
 
+    /** WP 2.11: the register is consulted, never moved — Show (or reaching
+     *  the top) is how arrivals present themselves. */
+    clearPendingArrivals() {
+      this.pendingNewIds = [];
+    },
+
     async refresh() {
       const seq = ++this.refreshSeq;
       this.refreshTimer && clearTimeout(this.refreshTimer);
+      // WP 2.1: a search commit lands its URL with the debounced refresh —
+      // not per keystroke, and never from SSE/move/settle refreshes.
+      if (this.urlCommitPending) {
+        this.urlCommitPending = false;
+        useUiStore().syncRoute("push", { messageId: undefined, viaMessage: undefined });
+      }
+      // WP 2.14: committed queries feed the suggestion ring (debounce
+      // ghosts never persist — recording rides the committed refresh).
+      if (this.searchText.trim()) useSearchesStore().recordRecent(this.searchText);
       this.listLoading = true;
       this.listError = null;
       try {
@@ -294,11 +363,15 @@ export const useMailStore = defineStore("mail", {
         if (this.selectedId && !this.messages.some((m) => m.id === this.selectedId) && !result.groups) {
           this.clearSelection();
         }
+        // WP 2.12: a successful query decays the banner's failure count.
+        useConnectionStore().noteSuccess();
         scheduleBootSnapshotPersist(); // keep the repeat-visit snapshot fresh
       } catch (cause) {
         if (seq !== this.refreshSeq) return;
         this.listError =
           cause instanceof Error ? cause.message : "The register page could not be loaded.";
+        // WP 2.12: retryable failures feed the connection banner.
+        if (isRetryableError(cause)) useConnectionStore().noteFailure();
       } finally {
         if (seq === this.refreshSeq) {
           this.listLoading = false;
@@ -348,6 +421,8 @@ export const useMailStore = defineStore("mail", {
       // The body-search chip requires a non-empty term — reset it with the
       // search (the addon refuses searchBody without a query).
       if (!text) this.bodySearch = false;
+      // WP 2.1: the URL commits with the debounced refresh, not per keystroke.
+      this.urlCommitPending = true;
       this.scheduleRefresh();
     },
 
@@ -419,10 +494,20 @@ export const useMailStore = defineStore("mail", {
       void this.refresh();
     },
 
-    /** Debounce keystroke searches; SSE refreshes share the same path. */
+    /** Debounce keystroke searches; SSE refreshes share the same path.
+     *  A pending refresh is never postponed: if one is already scheduled
+     *  for earlier, a later nudge (SSE poll, settle pass) keeps the
+     *  earlier deadline — the user's query must not wait for the pipe. */
     scheduleRefresh(delay = 300) {
+      const deadline = Date.now() + delay;
+      if (this.refreshTimer && this.refreshDeadline <= deadline) return;
       if (this.refreshTimer) clearTimeout(this.refreshTimer);
-      this.refreshTimer = setTimeout(() => void this.refresh(), delay);
+      this.refreshDeadline = deadline;
+      this.refreshTimer = setTimeout(() => {
+        this.refreshTimer = null;
+        this.refreshDeadline = 0;
+        void this.refresh();
+      }, delay);
     },
 
     /** One-shot extra refresh that does NOT clear the debounce timer (used
@@ -434,7 +519,7 @@ export const useMailStore = defineStore("mail", {
       }, delay);
     },
 
-    async select(id: string, via?: MessageSummary) {
+    async select(id: string, via?: MessageSummary, opts: { route?: "push" | "replace" | "none" } = {}) {
       if (this.selectedId === id) return;
       const previous = this.selectedId;
       this.cancelMarkRead(); // a new selection abandons the previous open's timer
@@ -442,6 +527,19 @@ export const useMailStore = defineStore("mail", {
       this.detailError = null;
       this.bodyError = null;
       this.resetThread();
+      // WP 2.1: the URL follows the open record — push by default, replace
+      // on prev/next walks (no history spam), "none" when a popstate or
+      // boot restore applied the route itself.
+      const route = opts.route ?? "push";
+      if (route !== "none") {
+        const folderPath =
+          this.messages.find((m) => m.id === id)?.folderPath
+          ?? this.fromGroupRow(id)?.folderPath
+          ?? via?.folderPath
+          ?? this.detailById.get(id)?.folderPath
+          ?? null;
+        if (folderPath) useUiStore().syncRoute(route, { messageId: id, folderPath });
+      }
       if (!this.detailById.has(id)) {
         // The register (entries), a group row (conversations mode) or an
         // explicit ref (digest popover) may be the referrer.
@@ -662,15 +760,19 @@ export const useMailStore = defineStore("mail", {
 
     selectPrev() {
       const prev = this.prevId;
-      if (prev) void this.select(prev);
+      // WP 2.1: walking prev/next replaces the entry — history keeps the
+      // step before the first open, not every j/k.
+      if (prev) void this.select(prev, undefined, { route: "replace" });
     },
     selectNext() {
       const next = this.nextId;
-      if (next) void this.select(next);
+      if (next) void this.select(next, undefined, { route: "replace" });
     },
     clearSelection() {
       this.cancelMarkRead();
       this.selectedId = null;
+      // WP 2.1: keep the URL honest (replace — Escape is not a navigation).
+      useUiStore().syncRoute("replace", { messageId: undefined, viaMessage: undefined });
     },
 
     /* ---- W1 organize (Round 3): the reversible write tier ---- */
@@ -949,6 +1051,40 @@ export const useMailStore = defineStore("mail", {
       void useAccountsStore().refreshUnread();
     },
 
+    /** WP 2.10: file the entries into their account's Archive — one move
+     *  per distinct archive, the proven moveTo path wholesale. An account
+     *  without an Archive answers with the honest error toast; mixed
+     *  batches move what can move and say what stayed. */
+    async archiveItems(items: MessageRef[]) {
+      const accounts = useAccountsStore();
+      const toast = useToastStore();
+      if (!this.actionsVisible || items.length === 0 || this.writeBusy) return;
+      const byArchive = new Map<string, { folder: Folder; batch: MessageRef[] }>();
+      const missing: MessageRef[] = [];
+      for (const item of items) {
+        const archive = accounts.archiveOfFolderPath(item.folderPath);
+        if (!archive) {
+          missing.push(item);
+          continue;
+        }
+        const entry = byArchive.get(archive.path) ?? { folder: archive, batch: [] };
+        entry.batch.push(item);
+        byArchive.set(archive.path, entry);
+      }
+      if (missing.length === items.length) {
+        toast.err("No Archive folder in this account — file it in Thunderbird.");
+        return;
+      }
+      for (const { folder, batch } of byArchive.values()) {
+        await this.moveTo(batch, folder);
+      }
+      if (missing.length > 0) {
+        toast.err(
+          `No Archive folder for ${missing.length} of ${items.length} — those ${missing.length === 1 ? "entry stays" : "entries stay"} where they are.`,
+        );
+      }
+    },
+
     /* ---- WP 7.2: delete to Trash (rides the always-enabled trash flag) ---- */
 
     /**
@@ -1214,11 +1350,39 @@ export const useMailStore = defineStore("mail", {
     exitSelectMode() {
       this.selectMode = false;
       this.checkedIds = [];
+      this.selectAnchorId = null;
     },
     toggleChecked(id: string) {
       this.checkedIds = this.checkedIds.includes(id)
         ? this.checkedIds.filter((c) => c !== id)
         : [...this.checkedIds, id];
+      // WP 2.7: every plain check re-anchors the range.
+      this.selectAnchorId = id;
+    },
+    /** WP 2.7: shift-click — union the anchor→target window into the
+     *  selection WITHOUT moving the anchor (continuation semantics). */
+    checkRange(targetId: string) {
+      if (!this.selectMode) this.toggleSelectMode();
+      const anchor = this.selectAnchorId;
+      if (!anchor) {
+        this.toggleChecked(targetId);
+        return;
+      }
+      const union = new Set(this.checkedIds);
+      for (const id of rangeIds(this.messages, anchor, targetId)) union.add(id);
+      // Page order — the batch bar reads the selection like the register does.
+      this.checkedIds = this.messages.filter((m) => union.has(m.id)).map((m) => m.id);
+    },
+    /** WP 2.8: check every LOADED row from one sender (honest label — the
+     *  beyond-page escalation stays the "Load more … of N" affordance). */
+    checkAllFrom(email: string) {
+      const target = email.toLowerCase();
+      if (!this.selectMode) this.toggleSelectMode();
+      const union = new Set(this.checkedIds);
+      for (const row of this.messages) {
+        if (parseAddress(row.author).email.toLowerCase() === target) union.add(row.id);
+      }
+      this.checkedIds = this.messages.filter((m) => union.has(m.id)).map((m) => m.id);
     },
     checkAllVisible() {
       this.checkedIds = this.messages.map((m) => m.id);
@@ -1246,6 +1410,8 @@ export const useMailStore = defineStore("mail", {
       this.listError = null;
       this.listLoading = false;
       this.listAppending = false;
+      // Boot/snapshot hydration renders in place at the top — no banner.
+      this.pendingNewIds = [];
     },
 
     /** Seed the folio from bootstrap/snapshot data (same device as the SSE
@@ -1284,6 +1450,8 @@ export const useMailStore = defineStore("mail", {
       this.listIncomplete = false;
       this.attachmentType = null;
       this.tagFilter = null;
+      this.urlCommitPending = false;
+      this.pendingNewIds = [];
       this.resetThread();
       this.cancelMarkRead();
       this.exitSelectMode();

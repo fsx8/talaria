@@ -245,5 +245,27 @@ try {
   result.errors.push("trash round-trip: " + String(err).slice(0, 120));
 }
 
+/* ---- Tier 2 WP 2.10: real archive resolution — the harness's own test
+ * folder sits in an account whose Archive must resolve; one seeded message
+ * moves there and back (same reversible round-trip discipline as above). */
+try {
+  const archivePath = ((await api("listFolders", {})).find?.((f) => f.type === "archive" && f.path?.startsWith(TEST_PATH.split("/").slice(0, -1).join("/"))) ?? {}).path
+    ?? null;
+  result.steps.archiveResolved = archivePath ?? null;
+  if (archivePath) {
+    const seedRows = await api("searchMessages", { query: "", folderPath: TEST_PATH, maxResults: 3 });
+    const victim = seedRows.messages?.[0];
+    if (victim) {
+      await api("updateMessage", { messageIds: [victim.id], folderPath: victim.folderPath, moveTo: archivePath });
+      const archived = await api("searchMessages", { query: "", folderPath: archivePath, maxResults: 20 });
+      result.steps.archiveRoundTrip = archived.messages?.some((m) => m.id === victim.id) ?? false;
+      await api("updateMessage", { messageIds: [victim.id], folderPath: archivePath, moveTo: TEST_PATH });
+      result.steps.archiveRestored = true;
+    }
+  }
+} catch (err) {
+  result.errors.push("archive round-trip: " + String(err).slice(0, 120));
+}
+
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

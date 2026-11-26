@@ -13,7 +13,7 @@ import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useToastStore } from "../stores/toast";
-import { useSettingsStore, type AccountLabelMode, type Density, type SearchScope } from "../stores/settings";
+import { useSettingsStore, type AccountLabelMode, type Density, type ReaderTextScale, type SearchScope } from "../stores/settings";
 import { useUiStore } from "../stores/ui";
 
 /**
@@ -168,6 +168,14 @@ const densities: Array<{ value: Density; label: string; hint: string }> = [
   { value: "compact", label: "Compact", hint: "Tighter rows, previews hidden" },
 ];
 
+/* ---- Tier 2 (WP 2.23) ---- */
+
+const proseScales: Array<{ value: ReaderTextScale; label: string; hint: string }> = [
+  { value: "s", label: "Small", hint: "14.5 px" },
+  { value: "m", label: "Default", hint: "15.5 px" },
+  { value: "l", label: "Large", hint: "17 px" },
+];
+
 /* ---- Stage 2 ---- */
 
 const scopeModes: Array<{ value: SearchScope; label: string; hint: string }> = [
@@ -296,6 +304,61 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
                 </label>
               </div>
             </fieldset>
+
+            <hr class="border-base-300" />
+
+            <!-- WP 2.23: the reader's prose scale — the register never scales -->
+            <fieldset class="space-y-2">
+              <legend class="text-[12.5px] font-medium">Reading text size</legend>
+              <p class="agate">Scales the reader and composer body only — the register keeps its columns.</p>
+              <div class="flex flex-wrap gap-2">
+                <label
+                  v-for="option in proseScales"
+                  :key="option.value"
+                  class="flex cursor-pointer items-center gap-2.5 rounded-field border px-3 py-2 transition-colors"
+                  :class="
+                    settings.readerTextScale === option.value
+                      ? 'border-primary bg-primary/5'
+                      : 'border-base-300 hover:bg-base-300/50'
+                  "
+                >
+                  <input
+                    class="radio radio-primary radio-sm"
+                    type="radio"
+                    name="talaria-reader-text-scale"
+                    :value="option.value"
+                    :checked="settings.readerTextScale === option.value"
+                    @change="settings.setReaderTextScale(option.value)"
+                  />
+                  <span class="min-w-0">
+                    <span class="block text-[12.5px] font-medium">{{ option.label }}</span>
+                    <span class="agate block">{{ option.hint }}</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <hr class="border-base-300" />
+
+            <!-- WP 2.22: the PWA app-icon badge (feature-detected; the
+                 control stays, the API quietly does nothing where absent) -->
+            <label
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
+              :class="settings.showAppBadge ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+            >
+              <span class="min-w-0">
+                <span class="block text-[12.5px] font-medium">Unread badge on the app icon</span>
+                <span class="agate block">Mirrors the folio count onto the installed app's icon where the browser supports it. Purely cosmetic.</span>
+              </span>
+              <input
+                class="toggle toggle-primary toggle-sm flex-none"
+                type="checkbox"
+                :checked="settings.showAppBadge"
+                :aria-label="settings.showAppBadge ? 'The app icon badge is on' : 'The app icon badge is off'"
+                data-testid="app-badge-toggle"
+                @change="settings.setShowAppBadge(($event.target as HTMLInputElement).checked)"
+              />
+            </label>
           </div>
         </div>
 

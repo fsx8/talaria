@@ -3,15 +3,45 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { nextTick, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import { createFocusTrap } from "../composables/focusTrap";
 import { useUiStore } from "../stores/ui";
 
 /**
  * The keyboard map, on one card (Stage 2). Opened with `?`, closed with
  * Escape or the backdrop — same stacking rules as the rail drawer.
+ * WP 2.16: the card traps focus while open and hands it back on close.
+ */
+
+/** The keyboard map, on one card (Stage 2). Opened with `?`, closed with
+ * Escape or the backdrop — same stacking rules as the rail drawer.
+ * WP 2.16: the card traps focus while open and hands it back on close.
  */
 
 const ui = useUiStore();
+
+const overlayRef = ref<HTMLElement | null>(null);
+const trap = createFocusTrap();
+
+watch(
+  () => ui.shortcutsOpen,
+  (open) => {
+    if (!open) {
+      trap.release();
+      return;
+    }
+    void nextTick(() => {
+      const overlay = overlayRef.value;
+      if (!overlay) return;
+      trap.engage(overlay, overlay.querySelector<HTMLElement>("button[aria-label='Close shortcuts']"));
+    });
+  },
+);
+
+function onOverlayKeydown(event: KeyboardEvent) {
+  if (event.key === "Tab") trap.cycle(event);
+}
 
 interface Row {
   keys: string[];
@@ -27,6 +57,7 @@ const groups: Array<{ title: string; rows: Row[] }> = [
       { keys: ["Enter", "O"], label: "Open the highlighted record" },
       { keys: ["X"], label: "Toggle batch selection on the row" },
       { keys: ["F"], label: "Flag / unflag the record" },
+      { keys: ["E"], label: "Archive the record" },
       { keys: ["M"], label: "Open the move menu" },
       { keys: ["#"], label: "Delete — moves to Trash (undo from the slip)" },
       { keys: ["Del"], label: "Delete — same as #" },
@@ -54,7 +85,10 @@ const groups: Array<{ title: string; rows: Row[] }> = [
   },
   {
     title: "Sheets & overlays",
-    rows: [{ keys: ["Esc"], label: "Close the reader, a menu or this overlay" }],
+    rows: [
+      { keys: ["Esc"], label: "Close the reader, a menu or this overlay" },
+      { keys: ["Ctrl", "K"], label: "Open the command palette — jump to folders, accounts, searches, contacts" },
+    ],
   },
 ];
 </script>
@@ -62,9 +96,11 @@ const groups: Array<{ title: string; rows: Row[] }> = [
 <template>
   <Teleport to="body">
     <div
+      ref="overlayRef"
       v-if="ui.shortcutsOpen"
       class="fixed inset-0 z-50 flex items-center justify-center bg-[rgba(8,14,22,0.45)] p-4"
       @click.self="ui.closeShortcuts()"
+      @keydown="onOverlayKeydown"
     >
       <div
         class="w-full max-w-[560px] rounded-field border border-base-300 bg-base-100 shadow-[0_16px_48px_var(--sheet-shadow)]"

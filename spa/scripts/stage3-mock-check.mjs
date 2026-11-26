@@ -32,7 +32,7 @@ page.on("console", (m) => {
 const result = { steps: {}, errors };
 
 await page.goto("http://localhost:5173", { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 
 /* 1. compose new → chips → save (mock saves instantly) */
 await page.keyboard.press("c");
@@ -61,8 +61,8 @@ await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached"
 await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1200);
-result.steps.draftsRow = await page.isVisible('[role=option]:has-text("Mock composer round-trip")');
-await page.locator('[role=option]', { hasText: "Mock composer round-trip" }).first().click();
+result.steps.draftsRow = await page.isVisible('[aria-label="Messages"] [role=option]:has-text("Mock composer round-trip")');
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Mock composer round-trip" }).first().click();
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
 result.steps.reopenPrefilled = (await page.$eval("#compose-subject", (el) => el.value)) === "Mock composer round-trip";
 result.steps.reopenBody = await page.isVisible('.compose-sheet >> text=Demo register draft');
@@ -81,11 +81,11 @@ await page.keyboard.press("i");
 await page.waitForTimeout(1200);
 await page.fill("#talaria-search", "Logo refresh");
 await page.waitForFunction(
-  () => [...document.querySelectorAll("[role=option]")].some((r) => (r.textContent ?? "").includes("second round")),
+  () => [...document.querySelectorAll('[aria-label="Messages"] [role=option]')].some((r) => (r.textContent ?? "").includes("second round")),
   { timeout: 20_000 },
 );
 await page.waitForTimeout(1000);
-await page.locator('[role=option]', { hasText: "second round of variants" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "second round of variants" }).first().click();
 await page.waitForSelector("article.record-sheet", { timeout: 15_000 });
 result.steps.replyButtons = await page.isVisible('article button[aria-label="Reply all as a draft"]');
 await page.click('article button[aria-label="Reply all as a draft"]');
@@ -119,7 +119,7 @@ await page.waitForTimeout(1000);
 await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1200);
-await page.locator('[role=option]', { hasText: "Mock composer round-trip" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Mock composer round-trip" }).first().click();
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
 await page.click('.compose-sheet button:has-text("Discard")');
 await page.waitForSelector("text=Discard this draft?", { timeout: 6_000 });
@@ -127,7 +127,7 @@ await page.click('[aria-label="Drafts composer"] button:has-text("Move to Trash"
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
 result.steps.discardToast = await page.$eval(".toast", (el) => el.textContent?.trim().slice(0, 60)).catch(() => null);
 await page.waitForTimeout(1000);
-result.steps.discardRowGone = !(await page.isVisible('[role=option]:has-text("Mock composer round-trip")'));
+result.steps.discardRowGone = !(await page.isVisible('[aria-label="Messages"] [role=option]:has-text("Mock composer round-trip")'));
 await page.screenshot({ path: "../docs/local/screenshots/stage3/stage3-mock-compose.png" });
 result.steps["stage3-mock-compose"] = "captured";
 
@@ -196,7 +196,7 @@ result.steps.recipientCommitCloses = !result.steps.recipientCommit.guard && !res
 await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1_200);
-await page.locator('[role=option]', { hasText: "Entwurf: Antwort an Mareike" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Entwurf: Antwort an Mareike" }).first().click();
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
 await page.waitForTimeout(600);
 result.steps.demoDraftBody = await page.evaluate(() => {
@@ -233,7 +233,7 @@ await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached"
 await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1200);
-await page.locator("[role=option]", { hasText: "Attachment harness draft" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Attachment harness draft" }).first().click();
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
 result.steps.attachReopened = await page.isVisible("text=stage3-attachment.txt");
 await page.keyboard.press("Escape");
@@ -248,7 +248,7 @@ await page.fill("#talaria-search", "second round of variants");
 await page.waitForTimeout(900);
 // click the MAIL row — the reply DRAFT ("To: …") also matches this search
 // and a drafts row re-opens the composer instead of the reader
-const mailRows = await page.$$("[role=option]");
+const mailRows = await page.$$('[aria-label="Messages"] [role=option]');
 for (let i = 0; i < Math.min(mailRows.length, 6); i++) {
   const label = ((await mailRows[i].textContent()) ?? "").trim();
   if (label.startsWith("To: ")) continue;
@@ -304,10 +304,10 @@ await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached"
 await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1200);
-const richRow = page.locator("[role=option]", { hasText: "Rich body harness draft" }).first();
+const richRow = page.locator('[aria-label="Messages"] [role=option]', { hasText: "Rich body harness draft" }).first();
 if (!(await richRow.isVisible().catch(() => false))) {
   result.steps.richDebug = {
-    rows: await page.$$eval("[role=option]", (els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 40))),
+    rows: await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 40))),
     scope: await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim()),
   };
 } else {
@@ -345,10 +345,10 @@ await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached"
 await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1200);
-const plainRow = page.locator("[role=option]", { hasText: "Plain harness draft" }).first();
+const plainRow = page.locator('[aria-label="Messages"] [role=option]', { hasText: "Plain harness draft" }).first();
 if (!(await plainRow.isVisible().catch(() => false))) {
   result.steps.plainDebug = {
-    rows: await page.$$eval("[role=option]", (els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 44))),
+    rows: await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.map((e) => (e.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 44))),
     scope: await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim()),
     composerOpen: await page.isVisible('[aria-label="Drafts composer"]'),
     toasts: await page.$$eval(".toast", (els) => els.map((t) => t.textContent?.trim().slice(0, 60))),
@@ -389,7 +389,7 @@ await page.evaluate((tools) => {
   localStorage.setItem("talaria.mockTools", JSON.stringify([...tools, "sendMail"]));
 }, MOCK_LIVE_TOOLS_FOR_SEND);
 await page.goto("http://localhost:5173/", { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.keyboard.press("c");
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
 result.steps.sendButtonProbeOn = await page.isVisible('.compose-sheet button:has-text("Send")');
@@ -407,7 +407,7 @@ result.steps.sendClosesSheet = true;
 // the redundant draft was filed to Trash: scope into Trash, the row is there
 await page.locator("aside button", { hasText: "Trash" }).first().click();
 await page.waitForTimeout(1_200);
-result.steps.sendDraftInTrash = await page.isVisible('[role=option]:has-text("Mock send pipeline")');
+result.steps.sendDraftInTrash = await page.isVisible('[aria-label="Messages"] [role=option]:has-text("Mock send pipeline")');
 // a seeded provider-error fixture drives the honest failure state
 await page.locator("aside button", { hasText: "All mail" }).first().click();
 await page.waitForTimeout(1_000);
@@ -429,10 +429,10 @@ await page.evaluate(() => localStorage.removeItem("talaria.mockTools"));
 
 /* ---- Tier 1 WP 2.2/2.3: List-Unsubscribe + raw headers viewer ---- */
 await page.goto("http://localhost:5173", { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 20_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.fill("#talaria-search", "weekly briefing");
 await page.waitForTimeout(900);
-await page.locator('[role=option]', { hasText: "weekly briefing" }).first().click();
+await page.locator('[aria-label="Messages"] [role=option]', { hasText: "weekly briefing" }).first().click();
 await page.waitForSelector("article.record-sheet", { timeout: 10_000 });
 await page.waitForTimeout(1_200);
 
@@ -461,6 +461,106 @@ result.steps.headersAngleLiteral = await page.$$eval("article.record-sheet pre",
   (els[0]?.textContent ?? "").includes("<"),
 );
 result.steps.headersCopyButton = await page.isVisible('article.record-sheet button:has-text("Copy")');
+
+/* ---- Tier 2 WP 2.16: composer focus trap + restore · WP 2.17: draft
+ * conflict notice. The mock's stored draft is mutated "server-side"
+ * through the seam (getBackend().saveDraft with the draftId), then the
+ * autosave probe must raise the conflict and block the write. ---- */
+{
+  // 2.16: click the Compose button (the trigger), Tab cycles INSIDE the
+  // sheet, Escape closes and hands focus back to the trigger.
+  await page.click('button:has-text("Compose")');
+  await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
+  // 2.17 setup: a real saved draft with an aged open timestamp
+  await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const compose = useComposeStore();
+    compose.subject = "Conflict probe draft";
+    compose.setBody("<p>first version</p>");
+    await compose.save({ manual: true });
+    compose.draftOpenedAt = Date.now() - 6_000; // past the fresh-sheet guard
+  });
+  await page.waitForTimeout(400);
+
+  // focus trap: walk Tab 12 times, never leave the overlay
+  result.steps["2.16.trapHolds"] = await page.evaluate(async () => {
+    let stayed = true;
+    for (let i = 0; i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 40));
+      const ev = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+      document.querySelector('[aria-label="Drafts composer"]')?.dispatchEvent(ev);
+      const overlay = document.querySelector('[aria-label="Drafts composer"]');
+      const active = document.activeElement;
+      if (!overlay || !active || !overlay.contains(active)) stayed = false;
+    }
+    return stayed;
+  });
+  // the nested confirm takes focus on its primary action (raise it directly)
+  await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    useComposeStore().confirmDiscard();
+  });
+  await page.waitForTimeout(300);
+  result.steps["2.16.confirmTakesFocus"] = await page.evaluate(() => {
+    const active = document.activeElement;
+    return active?.getAttribute("data-confirm-primary") !== null && !!document.querySelector("[role=alertdialog]");
+  });
+  await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    useComposeStore().cancelConfirm();
+  });
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Escape"); // close the composer (draft saves)
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
+  result.steps["2.16.focusRestoredToTrigger"] = await page.evaluate(
+    () => document.activeElement?.textContent?.trim().startsWith("Compose") ?? false,
+  );
+
+  // 2.17: Thunderbird rewrites the draft under the sheet → the autosave
+  // probe raises the conflict and blocks the write; Overwrite lands once.
+  await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { getBackend } = await import("/src/api/index.ts");
+    const compose = useComposeStore();
+    const drafts = await getBackend().searchMessages({ text: "Conflict probe draft" });
+    const row = drafts.messages[0];
+    const mail = (await import("/src/stores/mail.ts")).useMailStore();
+    mail.messages = [row];
+    await compose.openDraft(row.id);
+    compose.draftOpenedAt = Date.now() - 6_000;
+    // Thunderbird's edit rides the same seam (the mock stores in memory)
+    await getBackend().saveDraft({ subject: "Conflict probe draft — TB edit", body: "<p>theirs</p>" }, compose.draftId, false);
+  });
+  await page.waitForTimeout(600);
+  await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const compose = useComposeStore();
+    compose.setBody("<p>mine</p>");
+    await compose.save({ manual: false }); // the AUTOSAVE — must be blocked
+  });
+  await page.waitForTimeout(400);
+  result.steps["2.17.conflictRaised"] = await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    return useComposeStore().confirm === "conflict" && !!document.querySelector("[role=alertdialog]");
+  });
+  result.steps["2.17.noWriteBeforeAnswer"] = await page.evaluate(async () => {
+    const { getBackend } = await import("/src/api/index.ts");
+    const drafts = await getBackend().searchMessages({ text: "Conflict probe draft" });
+    return drafts.totalMatches === 1; // the TB edit rewrote it — no second version from us
+  });
+  await page.evaluate(async () => {
+    const { useComposeStore } = await import("/src/stores/compose.ts");
+    await useComposeStore().overwriteConflict();
+  });
+  await page.waitForTimeout(1_500);
+  result.steps["2.17.overwriteLands"] = await page.evaluate(async () => {
+    const composeModule = await import("/src/stores/compose.ts");
+    const apiModule = await import("/src/api/index.ts");
+    const compose = composeModule.useComposeStore();
+    const drafts = await apiModule.getBackend().searchMessages({ text: "Conflict probe draft" });
+    return compose.confirm === null && drafts.totalMatches === 1 && drafts.messages[0] !== undefined;
+  });
+}
 
 result.steps.errorsCount = errors.length;
 console.log(JSON.stringify(result, null, 1));

@@ -16,6 +16,15 @@ export type AccountLabelMode = "email" | "identity";
 export type Density = "comfortable" | "compact";
 /** Stage 2: the implicit scope a typed query is filed under. */
 export type SearchScope = "all" | "account" | "folder";
+/** WP 2.23: the reader prose size — the register never scales. */
+export type ReaderTextScale = "s" | "m" | "l";
+
+/** WP 2.23: the painted token per preference ("m" = empty → the style.css default). */
+const READER_PROSE_SIZE: Record<ReaderTextScale, string> = {
+  s: "14.5px",
+  m: "",
+  l: "17px",
+};
 
 export interface SettingsSnapshot {
   /** "system" (OS preference) or a concrete theme id from the registry. */
@@ -38,6 +47,11 @@ export interface SettingsSnapshot {
   /* ---- Stage 3 (W2 drafts) ---- */
   /** Drafts composer: show the compose button and reply/forward entry points. */
   showComposer: boolean;
+  /* ---- Tier 2 ---- */
+  /** WP 2.22: mirror the folio unread onto the PWA app icon (feature-detected). */
+  showAppBadge: boolean;
+  /** WP 2.23: reading typography scale — only `.register-prose` consumes it. */
+  readerTextScale: ReaderTextScale;
 }
 
 const STORAGE_KEY = "talaria.settings";
@@ -54,6 +68,8 @@ const DEFAULTS: SettingsSnapshot = {
   neverAskRemoteImages: false,
   hiddenAccountIds: [],
   showComposer: true,
+  showAppBadge: true,
+  readerTextScale: "m",
 };
 
 function isValidThemeId(id: unknown): id is string {
@@ -94,6 +110,11 @@ function load(): SettingsSnapshot {
           ? parsed.hiddenAccountIds.filter((id): id is string => typeof id === "string")
           : DEFAULTS.hiddenAccountIds,
         showComposer: parsed.showComposer === undefined ? DEFAULTS.showComposer : parsed.showComposer === true,
+        showAppBadge: parsed.showAppBadge === undefined ? DEFAULTS.showAppBadge : parsed.showAppBadge === true,
+        readerTextScale:
+          parsed.readerTextScale === "s" || parsed.readerTextScale === "l"
+            ? parsed.readerTextScale
+            : DEFAULTS.readerTextScale,
       };
     }
   } catch {
@@ -133,10 +154,18 @@ export const useSettingsStore = defineStore("settings", {
       });
     },
 
-    /** Paint-side application: data-theme + density on <html>, browser chrome color. */
+    /** Paint-side application: data-theme + density on <html>, browser chrome color,
+     *  and the WP 2.23 reader prose token. */
     apply() {
       document.documentElement.dataset.theme = this.resolvedThemeId;
       document.documentElement.dataset.density = this.density;
+      // WP 2.23: only .register-prose consumes this — rows and agate never scale.
+      const proseSize = READER_PROSE_SIZE[this.readerTextScale];
+      if (proseSize) {
+        document.documentElement.style.setProperty("--register-prose-size", proseSize);
+      } else {
+        document.documentElement.style.removeProperty("--register-prose-size");
+      }
       requestAnimationFrame(() => {
         try {
           const ground = getComputedStyle(document.documentElement).getPropertyValue("--color-base-200").trim();
@@ -163,6 +192,8 @@ export const useSettingsStore = defineStore("settings", {
         neverAskRemoteImages: this.neverAskRemoteImages,
         hiddenAccountIds: [...this.hiddenAccountIds],
         showComposer: this.showComposer,
+        showAppBadge: this.showAppBadge,
+        readerTextScale: this.readerTextScale,
       };
     },
 
@@ -213,6 +244,19 @@ export const useSettingsStore = defineStore("settings", {
     setShowComposer(on: boolean) {
       this.showComposer = on;
       persist(this.snapshot());
+    },
+
+    /** WP 2.22: mirror the folio unread onto the PWA app icon. */
+    setShowAppBadge(on: boolean) {
+      this.showAppBadge = on;
+      persist(this.snapshot());
+    },
+
+    /** WP 2.23: the reader prose scale (repaints immediately). */
+    setReaderTextScale(scale: ReaderTextScale) {
+      this.readerTextScale = scale;
+      persist(this.snapshot());
+      this.apply();
     },
 
     /** Consent gate for remote images (tracking pixels are always stripped). */

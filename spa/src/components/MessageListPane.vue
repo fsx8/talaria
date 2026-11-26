@@ -4,12 +4,15 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { useVirtualizer } from "@tanstack/vue-virtual";
-import { computed, ref, watch } from "vue";
+import { computed, nextTick, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import MessageRow from "./MessageRow.vue";
 import MoveMenu from "./MoveMenu.vue";
+import RowContextMenu from "./RowContextMenu.vue";
 import TagPicker from "./TagPicker.vue";
 import { groupCount } from "../composables/format";
+import { filterPage, quickFilterActive, type QuickFilterState } from "../composables/quickFilter";
+import { groupedRegisterRows, type RegisterRow } from "../composables/registerRows";
 import type { DateRange, GroupRow, MessageSummary } from "../api/types";
 import { getBackend } from "../api";
 import { useAccountsStore } from "../stores/accounts";
@@ -28,25 +31,74 @@ const compose = useComposeStore();
 
 const scrollRef = ref<HTMLElement | null>(null);
 
-/** WP 1.5: the flat array behind the virtualizer — group rows in the
- *  senders/conversations modes, message rows in the default entries mode.
- *  A single virtualizer serves both (every row is one line). */
-const rows = computed<Array<{ kind: "entry"; summary: MessageSummary } | { kind: "group"; group: GroupRow }>>(() =>
-  mail.listMode === "entries"
-    ? mail.messages.map((summary) => ({ kind: "entry" as const, summary }))
-    : mail.groupRows.map((group) => ({ kind: "group" as const, group })),
-);
+/* ---- WP 2.4: the quick filter — local pane state, a view over the LOADED
+ *  page, never a server query. SSE refreshes re-apply it (computed). ---- */
+
+const quickFilter = ref<QuickFilterState>({ text: "", withAttachments: false });
+const quickFilterInput = ref<HTMLInputElement | null>(null);
+const quickFilterOn = computed(() => quickFilterActive(quickFilter.value));
+/** The narrowed page's row count (message rows only — dividers are chrome). */
+const filteredCount = computed(() => rows.value.filter((row) => row.kind === "message").length);
+
+function onQuickFilterInput(event: Event) {
+  quickFilter.value = { ...quickFilter.value, text: (event.target as HTMLInputElement).value };
+}
+function toggleQuickAttachments() {
+  quickFilter.value = { ...quickFilter.value, withAttachments: !quickFilter.value.withAttachments };
+}
+function clearQuickFilter() {
+  quickFilter.value = { text: "", withAttachments: false };
+  quickFilterInput.value?.focus();
+}
+
+/** WP 2.3/2.4 pipeline: messages → filterPage → groupedRegisterRows →
+ *  virtualizer. Group modes keep their flat group rows (dividers and the
+ *  filter are entries-mode surfaces — a group is not a message). */
+const rows = computed<Array<RegisterRow | { kind: "group"; group: GroupRow }>>(() => {
+  if (mail.listMode !== "entries") {
+    return mail.groupRows.map((group) => ({ kind: "group" as const, group }));
+  }
+  return groupedRegisterRows(filterPage(mail.messages, quickFilter.value));
+});
+
+/** WP 2.3: mail.messages index → row index (the scrollToIndex map). */
+function rowIndexOfMessage(index: number): number {
+  return rows.value.findIndex((row) => row.kind === "message" && row.index === index);
+}
+
+/** Typed row accessors — the template's three branches each bind their own
+ *  row kind without cross-branch narrowing. */
+function dividerAt(index: number): (RegisterRow & { kind: "divider" }) | undefined {
+  const row = rows.value[index];
+  return row?.kind === "divider" ? row : undefined;
+}
+/** The message summary behind a row index (entries mode). */
+function entryOf(index: number): MessageSummary | undefined {
+  const row = rows.value[index];
+  return row?.kind === "message" ? row.summary : undefined;
+}
+function groupAt(index: number): GroupRow | undefined {
+  const row = rows.value[index];
+  return row?.kind === "group" ? row.group : undefined;
+}
 
 const virtualizer = useVirtualizer(
   computed(() => ({
     count: rows.value.length,
     getScrollElement: () => scrollRef.value,
-    estimateSize: () => (settings.density === "compact" ? 46 : 66),
+    estimateSize: (index: number) => {
+      if (rows.value[index]?.kind === "divider") return 26; // WP 2.3: agate divider
+      return settings.density === "compact" ? 46 : 66;
+    },
     overscan: 10,
     getItemKey: (index: number) => {
       const row = rows.value[index];
       if (!row) return `idx-${index}`;
-      return row.kind === "entry" ? row.summary.id : `group:${row.group.kind}:${row.group.label}`;
+      // WP 2.3: kind-prefixed keys — a bare message id would collide with
+      // a divider key and break measureElement reuse.
+      if (row.kind === "divider") return `d:${row.key}`;
+      if (row.kind === "message") return `m:${row.summary.id}`;
+      return `group:${row.group.kind}:${row.group.label}`;
     },
   })),
 );
@@ -58,23 +110,59 @@ watch(
   () => mail.selectedIndex,
   (index) => {
     if (index < 0) return;
+    const rowIndex = rowIndexOfMessage(index);
+    if (rowIndex < 0) return;
     const items = virtualizer.value.getVirtualItems();
     if (items.length === 0) return;
     const first = items[0]!.index;
     const last = items[items.length - 1]!.index;
-    if (index < first + 1 || index > last - 1) {
-      virtualizer.value.scrollToIndex(index, { align: "auto" });
+    if (rowIndex < first + 1 || rowIndex > last - 1) {
+      virtualizer.value.scrollToIndex(rowIndex, { align: "auto" });
     }
   },
 );
 
 function onScroll() {
-  if (!scrollRef.value || !mail.hasMore || mail.listAppending || mail.listLoading) return;
   const el = scrollRef.value;
+  if (!el) return;
+  // WP 2.11: reaching (or staying at) the top presents the arrivals —
+  // the register is consulted, never moved.
+  if (mail.pendingNewIds.length > 0 && el.scrollTop < 64) mail.clearPendingArrivals();
+  if (!mail.hasMore || mail.listAppending || mail.listLoading) return;
   if (el.scrollHeight - el.scrollTop - el.clientHeight < 480) {
     void mail.loadMore();
   }
 }
+
+/* ---- WP 2.11: the in-list arrival banner + scroll-safe refresh ---- */
+
+/** Show the waiting entries: the list is already refreshed — jump to it. */
+function showArrivals() {
+  mail.clearPendingArrivals();
+  scrollRef.value?.scrollTo({ top: 0 });
+  virtualizer.value.scrollToIndex(0, { align: "start" });
+}
+
+// When a refresh swaps the page under a user scrolled well past the top,
+// the viewport stays where it was (the arrivals wait behind the banner).
+// At the top, arrivals render immediately — no banner, no waiting.
+watch(
+  () => mail.messages,
+  async () => {
+    const el = scrollRef.value;
+    if (!el) return;
+    const saved = el.scrollTop;
+    if (saved <= el.clientHeight) {
+      if (mail.pendingNewIds.length > 0) mail.clearPendingArrivals();
+      return;
+    }
+    if (!mail.selectedId) return;
+    await nextTick();
+    if (scrollRef.value && scrollRef.value.scrollHeight >= saved) {
+      scrollRef.value.scrollTop = saved;
+    }
+  },
+);
 
 function openRow(id: string) {
   void mail.select(id);
@@ -92,15 +180,15 @@ function retry() {
   void mail.refresh();
 }
 
-/** WP 1.5: typed row accessors — the template's two MessageRow branches
- *  each bind their own row kind without cross-branch narrowing. */
-function entryAt(index: number): MessageSummary | undefined {
-  const row = rows.value[index];
-  return row?.kind === "entry" ? row.summary : undefined;
+/* ---- WP 2.5: the row context menu (host) ---- */
+
+const contextTarget = ref<{ summary: MessageSummary; x: number; y: number; phone: boolean } | null>(null);
+
+function openContextMenu(summary: MessageSummary, payload: { x: number; y: number; phone: boolean }) {
+  contextTarget.value = { summary, ...payload };
 }
-function groupAt(index: number): GroupRow | undefined {
-  const row = rows.value[index];
-  return row?.kind === "group" ? row.group : undefined;
+function closeContextMenu() {
+  contextTarget.value = null;
 }
 
 /* ---- WP 1.2 / 1.4 / 1.5 head-bar controls ---- */
@@ -289,7 +377,17 @@ function batchFlag() {
          the pane — leaving selection mode must work on a phone. -->
     <div class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1">
       <h2 class="min-w-0 truncate text-[13px] font-semibold">{{ mail.scopeLabel }}</h2>
-      <span v-if="!mail.listLoading" class="agate flex-none">{{ groupCount(mail.totalMatches) }}</span>
+      <!-- WP 2.4: while the quick filter narrows, the tally says what it
+           counts — the loaded page only, never the server's total. -->
+      <span
+        v-if="!mail.listLoading && quickFilterOn"
+        class="agate flex-none"
+        role="status"
+        :title="quickFilter.withAttachments ? 'Loaded page only — entries with unknown attachment state drop out of the paperclip filter.' : 'Filters the loaded page only — use the search field for the whole register.'"
+      >
+        {{ groupCount(filteredCount) }} of {{ groupCount(mail.messages.length) }} shown — filters the loaded page only
+      </span>
+      <span v-else-if="!mail.listLoading" class="agate flex-none">{{ groupCount(mail.totalMatches) }}</span>
       <!-- Stage 2: the implicit scope a typed query is filed under -->
       <span
         v-if="mail.typedScopeLabel"
@@ -350,6 +448,33 @@ function batchFlag() {
 
         <!-- filters + selection entry -->
         <template v-else>
+          <!-- WP 2.4: the quick filter — narrows the LOADED page (local
+               state; the search field stays the register-wide query) -->
+          <input
+            v-if="mail.listMode === 'entries'"
+            ref="quickFilterInput"
+            :value="quickFilter.text"
+            type="text"
+            class="input input-ghost input-xs h-7 w-[9.5rem] min-h-7 border border-base-300 px-2 text-[12px]"
+            placeholder="Filter this page…"
+            aria-label="Filter the loaded entries"
+            data-testid="quick-filter"
+            @input="onQuickFilterInput"
+            @keydown.escape.prevent="clearQuickFilter"
+          />
+          <button
+            v-if="mail.listMode === 'entries'"
+            type="button"
+            class="btn btn-sm h-7 gap-1 px-2"
+            :class="quickFilter.withAttachments ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+            :aria-pressed="quickFilter.withAttachments"
+            title="Only entries the backend marked as having attachments — unknown states drop out. Loaded page only."
+            aria-label="Filter: has attachments"
+            data-testid="quick-filter-clip"
+            @click="toggleQuickAttachments"
+          >
+            <IconGlyph name="paperclip" :size="12" />
+          </button>
           <details
             ref="rangeMenu"
             class="dropdown dropdown-end"
@@ -548,6 +673,28 @@ function batchFlag() {
       </div>
     </div>
 
+    <!-- WP 2.11: the in-list arrival banner — the register announces new
+         entries and lets the reader pull them in; never auto-inserted -->
+    <div
+      v-if="mail.pendingNewIds.length > 0"
+      class="flex flex-none items-center gap-2 border-b border-base-300 bg-base-200 px-3 py-1"
+      role="status"
+      data-testid="arrival-banner"
+    >
+      <span class="agate flex-1 truncate">
+        {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "entry" : "entries" }} — waiting at the top of the page
+      </span>
+      <button
+        type="button"
+        class="btn btn-ghost btn-xs agate h-6 flex-none"
+        aria-label="Show the new entries"
+        data-testid="arrival-show"
+        @click="showArrivals"
+      >
+        Show
+      </button>
+    </div>
+
     <!-- the register page -->
     <div
       ref="scrollRef"
@@ -576,19 +723,28 @@ function batchFlag() {
       <div v-else-if="!mail.listLoading && rows.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
         <IconGlyph name="inbox" :size="26" class="text-base-content/55" />
         <p class="text-[13px] font-semibold">
-          {{ mail.searchText ? "Nothing filed matches your search" : `Nothing filed under ${mail.scopeLabel}` }}
+          {{ quickFilterOn ? "Nothing on this page matches the filter" : mail.searchText ? "Nothing filed matches your search" : `Nothing filed under ${mail.scopeLabel}` }}
         </p>
         <p class="max-w-[34ch] text-[12.5px] text-base-content/55">
           {{
-            mail.searchText
-              ? "Check the spelling, or try fewer words — operators like from: or participant:@domain work here."
-              : mail.unreadOnly || mail.flaggedOnly || mail.tagFilter || mail.attachmentType
-                ? "A filter is active — turn it off to see the full page."
-                : "New entries appear here as they arrive."
+            quickFilterOn
+              ? "The filter narrows the loaded page only — clear it to see every entry."
+              : mail.searchText
+                ? "Check the spelling, or try fewer words — operators like from: or participant:@domain work here."
+                : mail.unreadOnly || mail.flaggedOnly || mail.tagFilter || mail.attachmentType
+                  ? "A filter is active — turn it off to see the full page."
+                  : "New entries appear here as they arrive."
           }}
         </p>
         <button
-          v-if="mail.searchText"
+          v-if="quickFilterOn"
+          class="btn btn-outline btn-sm text-base-content/70"
+          @click="clearQuickFilter"
+        >
+          Clear filter
+        </button>
+        <button
+          v-else-if="mail.searchText"
           class="btn btn-outline btn-sm text-base-content/70"
           @click="mail.setSearchText('')"
         >
@@ -614,17 +770,29 @@ function batchFlag() {
           :style="{ transform: `translateY(${item.start}px)` }"
         >
           <MessageRow
-            v-if="entryAt(item.index)"
-            :summary="entryAt(item.index)"
-            :selected="entryAt(item.index)!.id === mail.selectedId"
-            :derived-attachments="mail.derivedAttachments(entryAt(item.index)!.id)"
-            @open="openRow(entryAt(item.index)!.id)"
+            v-if="entryOf(item.index)"
+            :summary="entryOf(item.index)!"
+            :selected="entryOf(item.index)!.id === mail.selectedId"
+            :derived-attachments="mail.derivedAttachments(entryOf(item.index)!.id)"
+            @open="openRow(entryOf(item.index)!.id)"
+            @context="(payload) => openContextMenu(entryOf(item.index)!, payload)"
           />
           <MessageRow
             v-else-if="groupAt(item.index)"
             :group="groupAt(item.index)"
             :selected="false"
           />
+          <!-- WP 2.3: the agate date divider — presentation-only chrome,
+               never part of selection or mail.messages -->
+          <div
+            v-else-if="dividerAt(item.index)"
+            role="presentation"
+            class="flex items-center gap-2 border-b border-base-300 px-3 py-1"
+            data-testid="date-divider"
+          >
+            <span class="agate font-semibold uppercase tracking-[0.08em] text-base-content/60">{{ dividerAt(item.index)!.label }}</span>
+            <span class="h-px flex-1 bg-base-300" aria-hidden="true" />
+          </div>
         </div>
       </div>
 
@@ -652,6 +820,9 @@ function batchFlag() {
           }}
         </p>
       </div>
+
+      <!-- WP 2.5: the row context menu (right-click / long-press) -->
+      <RowContextMenu :target="contextTarget" @close="closeContextMenu" />
 
       <!-- WP 7.3: the one confirm dialog in the app — its count comes from
            a fresh countOnly call, never a stale tally. The Teleport sits
