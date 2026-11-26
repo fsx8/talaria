@@ -7,6 +7,11 @@ import vue from "@vitejs/plugin-vue";
 // CONTRIBUTING.md "Verification discipline".)
 export default defineConfig({
   plugins: [vue()],
+  // Component tests mount SettingsView, which reads the build-time version
+  // define (vite.config.ts provides it for the real build).
+  define: {
+    __APP_VERSION__: JSON.stringify("test"),
+  },
   test: {
     environment: "happy-dom",
     include: ["tests/**/*.spec.ts"],

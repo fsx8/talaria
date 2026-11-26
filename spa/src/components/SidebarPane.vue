@@ -603,6 +603,17 @@ function pressCancel() {
         <IconGlyph name="refresh" :size="13" :class="healthChecking ? 'animate-spin' : ''" />
       </button>
     </div>
+    <!-- WP 4.7: the quiet agate feed line — cadence when healthy, the
+         poll error (in red, its one honest use) when degraded -->
+    <div
+      v-if="mail.feedLine"
+      class="agate mt-0.5 truncate"
+      :class="mail.feedPollError ? 'text-error' : 'text-base-content/55'"
+      data-testid="feed-line"
+      :title="mail.feedLine"
+    >
+      {{ mail.feedLine }}
+    </div>
     <div v-if="ui.backendKind === 'mock'" class="agate mt-1 text-warning">
       Demo data — mock backend
     </div>

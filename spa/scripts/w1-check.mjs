@@ -60,7 +60,7 @@ result.steps.testFolder = "discovered";
 const folioText = () =>
   page.$eval("header span.tabular", (el) => el.textContent?.trim()).catch(() => null);
 const rowHasDot = () =>
-  page.$eval("[role=option]", (el) => el.querySelector(".unread-dot") !== null).catch(() => null);
+  page.$eval('[aria-label="Messages"] [role=option]', (el) => el.querySelector(".unread-dot") !== null).catch(() => null);
 
 async function shot(name) {
   await page.screenshot({ path: `${SHOTS}/${name}.png` });
@@ -114,8 +114,16 @@ result.steps.freshVictimSeeded = true;
 const VICTIM_NEEDLE = (victimSource.subject || "").slice(0, 40);
 
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
-await page.waitForSelector("[role=option]", { timeout: 40_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 40_000 });
 result.folioUnread.start = await folioText();
+
+// Scope the register to the test folder BEFORE the needle: the All-mail
+// search dedupes identical copies and keeps the STALE pre-move id (the
+// ghost), whose record can never open — the scoped search returns the
+// FRESH copy (its id opens once the IMAP copy settles). WP 4.4: a scoped
+// typed query carries folderPath — cheap and exact.
+await page.locator("aside button", { hasText: "Talaria-Test" }).first().click();
+await page.waitForTimeout(1_500);
 
 // Isolate THIS run's seeded victim in the register.
 await page.fill("#talaria-search", VICTIM_NEEDLE);
@@ -123,7 +131,7 @@ await page.fill("#talaria-search", VICTIM_NEEDLE);
 // "some row" races the pre-search list. Wait for the needle row itself,
 // then let the virtualizer settle before hitting it.
 await page.waitForFunction(
-  (needle) => [...document.querySelectorAll("[role=option]")].some((el) => (el.textContent ?? "").includes(needle)),
+  (needle) => [...document.querySelectorAll('[aria-label="Messages"] [role=option]')].some((el) => (el.textContent ?? "").includes(needle)),
   VICTIM_NEEDLE,
   { timeout: 30_000 },
 );
@@ -133,7 +141,7 @@ result.steps.unreadBefore = await rowHasDot();
 await shot("w1-mark-as-read-before");
 
 // Hover quick-actions (flag + read toggles, overlay, confirmation-free).
-await page.hover("[role=option]");
+await page.hover('[aria-label="Messages"] [role=option]');
 await page.waitForTimeout(400);
 await shot("w1-row-hover-actions");
 
@@ -142,16 +150,36 @@ await shot("w1-row-hover-actions");
 // stale message key the add-on can't open — try rows until the sheet opens.
 // Locators (nth) re-resolve on every attempt — the virtualizer recycles
 // DOM nodes, stale ElementHandles detach mid-click (learned the hard way).
+// WP 4.4 NOTE: the typed needle search is now DATE-BOUNDED (365 d), so
+// the register shows the recent matches only — for this check that is the
+// freshly seeded victim, whose IMAP copy is not immediately openable (the
+// move settles async on this provider). So the rounds re-issue the needle
+// (fresh ids) and wait between rounds instead of failing fast.
 async function openSheet() {
-  const count = await page.$$eval("[role=option]", (els) => els.length);
-  for (let i = 0; i < Math.min(count, 3); i++) {
-    await page.locator("[role=option]").nth(i).click().catch(() => {});
-    try {
-      await page.waitForSelector("article.record-sheet", { timeout: 20_000 });
-      return i;
-    } catch { /* next row */ }
-    const err = await page.isVisible("article, section >> text=Message not found");
-    if (err) await page.keyboard.press("Escape").catch(() => {});
+  for (let round = 0; round < 12; round++) {
+    if (round > 0) {
+      await new Promise((r) => setTimeout(r, 5_000));
+      // re-issue the needle so the register re-resolves the settled copy
+      await page.fill("#talaria-search", "");
+      await page.waitForTimeout(700);
+      await page.fill("#talaria-search", VICTIM_NEEDLE);
+      await page.waitForFunction(
+        (needle) => [...document.querySelectorAll('[aria-label="Messages"] [role=option]')].some((el) => (el.textContent ?? "").includes(needle)),
+        VICTIM_NEEDLE,
+        { timeout: 30_000 },
+      );
+      await page.waitForTimeout(1_000);
+    }
+    const count = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
+    for (let i = 0; i < Math.min(count, 3); i++) {
+      await page.locator('[aria-label="Messages"] [role=option]').nth(i).click().catch(() => {});
+      try {
+        await page.waitForSelector("article.record-sheet", { timeout: 20_000 });
+        return i;
+      } catch { /* next row */ }
+      const err = await page.isVisible("article, section >> text=Message not found");
+      if (err) await page.keyboard.press("Escape").catch(() => {});
+    }
   }
   return -1;
 }
@@ -175,7 +203,7 @@ const currentPath = await page
 const movingBack = currentPath === TEST_PATH;
 const targetPath = movingBack ? TEST_PATH.replace(/\/Talaria-Test$/, "/INBOX") : TEST_PATH;
 result.steps.movingBackToInbox = movingBack;
-result.steps.rowsBeforeMove = await page.$$eval("[role=option]", els => els.length);
+result.steps.rowsBeforeMove = await page.$$eval('[aria-label="Messages"] [role=option]', els => els.length);
 await page.click(`[data-folder-path="${targetPath}"]`);
 await page.waitForTimeout(1500);
 result.steps.toastAfterMove = await page
@@ -183,7 +211,7 @@ result.steps.toastAfterMove = await page
   .catch(() => null);
 // The IMAP move carries copy+expunge semantics — the test mail exists in two
 // identical copies, so the assertion is "one row left the register".
-const rowsAfterMove = await page.$$eval("[role=option]", els => els.length);
+const rowsAfterMove = await page.$$eval('[aria-label="Messages"] [role=option]', els => els.length);
 result.steps.rowLeftRegister = rowsAfterMove === result.steps.rowsBeforeMove - 1;
 await shot("w1-moved-toast");
 
@@ -194,15 +222,15 @@ await shot("w1-moved-toast");
 // Restore the unread state via the ROW quick-action (no reader open): if
 // the row shows "Mark unread" the copy is read → toggle it back; if it
 // shows "Mark read" the copy is already unread → nothing to restore.
-await page.waitForSelector("[role=option]", { timeout: 45_000 });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 45_000 });
 await page.waitForTimeout(1000);
-await page.hover("[role=option]");
+await page.hover('[aria-label="Messages"] [role=option]');
 await page.waitForTimeout(300);
 const toggleTitle = await page
-  .$eval('[role=option] button[title^="Mark"]', (el) => el.getAttribute("title"))
+  .$eval('[aria-label="Messages"] [role=option] button[title^="Mark"]', (el) => el.getAttribute("title"))
   .catch(() => null);
 if (toggleTitle === "Mark unread") {
-  await page.click('[role=option] button[title="Mark unread"]');
+  await page.click('[aria-label="Messages"] [role=option] button[title="Mark unread"]');
   await page.waitForTimeout(1500);
 }
 result.steps.rowToggleWas = toggleTitle;

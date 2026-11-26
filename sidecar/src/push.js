@@ -28,6 +28,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sendNotification, setVapidDetails } from 'web-push';
+import { anyRichSubscriptions, subscriptionRecord } from './push-payload.js';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DB_PATH =
@@ -102,7 +103,10 @@ function validSubscription(sub) {
 
 /**
  * Validate + store a subscription (deduped by endpoint; re-subscribes refresh
- * the keys — browsers rotate them).
+ * the keys — browsers rotate them). WP 4.3: the `rich` flag rides the
+ * subscribe POST (opt-in settings toggle) and is PRESERVED here — the
+ * old record shape dropped unknown fields; records without it keep
+ * count-only payloads, and re-subscribing refreshes the flag.
  * @param {any} body
  * @returns {{ok: true} | {ok: false, error: string}}
  */
@@ -115,11 +119,7 @@ export function addSubscription(body) {
     };
   }
   const list = loadSubscriptions().filter((s) => s.endpoint !== body.endpoint);
-  list.push({
-    endpoint: body.endpoint,
-    keys: { p256dh: body.keys.p256dh, auth: body.keys.auth },
-    addedAt: new Date().toISOString(),
-  });
+  list.push(subscriptionRecord(body, new Date().toISOString()));
   saveSubscriptions(list);
   console.log(`[talaria] push subscription stored (${list.length} total)`);
   return { ok: true };
@@ -140,6 +140,15 @@ export function subscriptionCount() {
   return loadSubscriptions().length;
 }
 
+/**
+ * WP 4.3: whether any stored subscription opted into rich payloads — the
+ * poll delta search's gate (never run when nobody asked).
+ * @returns {boolean}
+ */
+export function hasRichSubscriptions() {
+  return anyRichSubscriptions(loadSubscriptions());
+}
+
 /* ------------------------------------------------------------------ */
 /* fan-out                                                             */
 /* ------------------------------------------------------------------ */
@@ -147,14 +156,18 @@ export function subscriptionCount() {
 /**
  * Send `payload` to every stored subscription, pruning gone ones (404/410).
  * Never throws — push must not take the SSE path down with it.
- * @param {{unread: number|null, ts: string, test?: boolean}} payload
+ * WP 4.3: `richPayload` (when provided) goes ONLY to subscriptions stored
+ * with rich: true — everyone else keeps the count-only payload.
+ * @param {{unread: number | null, ts: string, test?: boolean}} payload
+ * @param {Record<string, unknown> | undefined} [richPayload]
  * @returns {Promise<{sent: number, pruned: number, failed: number, skipped?: string}>}
  */
-export async function notifyAll(payload) {
+export async function notifyAll(payload, richPayload) {
   if (!configured) return { sent: 0, pruned: 0, failed: 0, skipped: 'not configured' };
   const list = loadSubscriptions();
   if (list.length === 0) return { sent: 0, pruned: 0, failed: 0, skipped: 'no subscriptions' };
-  const body = JSON.stringify(payload);
+  const base = JSON.stringify(payload);
+  const rich = richPayload ? JSON.stringify(richPayload) : null;
   let sent = 0;
   let pruned = 0;
   let failed = 0;
@@ -163,7 +176,7 @@ export async function notifyAll(payload) {
   await Promise.allSettled(
     list.map(async (sub) => {
       try {
-        await sendNotification(sub, body, { TTL: 3600 });
+        await sendNotification(sub, rich && sub.rich === true ? rich : base, { TTL: 3600 });
         sent += 1;
       } catch (err) {
         const statusCode = err?.statusCode ?? err?.cause?.statusCode;

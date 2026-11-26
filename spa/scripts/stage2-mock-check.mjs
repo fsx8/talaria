@@ -480,5 +480,93 @@ result.steps["2.15.railSuffix"] = await page.$$eval("aside button", (els) =>
   els.some((b) => (b.textContent ?? "").includes("Unread Logo in Inbox") && /(unread|Inbox)/.test(b.textContent ?? "")),
 );
 
+/* ---- Tier 4 WP 4.4: the scoped search fast path ----
+ * Fresh state, then spy on the backend's searchMessages: a typed query
+ * under the "Current folder" scope issues folder-scoped wire args (no
+ * date bound — folder walks are cheap), while an unscoped typed query
+ * stays date-bounded (wide, hour-floored) so the full-corpus walk stays
+ * opt-in. Results render scoped either way. The wire args are computed
+ * with the REAL builder imported through the dev server.
+ *
+ * Module-identity note: the spy must land on the SAME backend instance
+ * the app uses. After an HMR invalidation the dev server serves the app
+ * graph with ?t=<ms> specifiers, and a bare import("/src/api/index.ts")
+ * would create a SECOND instance. So the import URL is read off the
+ * transformed importer source first (plain path when no stamp exists). */
+// fresh state: All mail, empty search (the 2.15 block left Inbox + query)
+await page.evaluate(() => localStorage.clear());
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+async function appModuleUrl(page, modulePath, importerPath) {
+  return page.evaluate(
+    async ({ modulePath: mod, importerPath: imp }) => {
+      const src = await fetch(imp).then((r) => r.text()).catch(() => "");
+      const stamp = src.match(new RegExp(`${mod.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\?t=(\\d+)`))?.[1];
+      return `${mod}${stamp ? `?t=${stamp}` : ""}`;
+    },
+    { modulePath, importerPath },
+  );
+}
+const apiIndexUrl = await appModuleUrl(page, "/src/api/index.ts", "/src/stores/mail.ts");
+const realBackendUrl = await appModuleUrl(page, "/src/api/real-backend.ts", "/src/api/index.ts");
+await page.evaluate(
+  async ({ apiIndexUrl: apiUrl, realBackendUrl: rbUrl }) => {
+    const m = await import(/* @vite-ignore */ apiUrl);
+    const b = m.getBackend();
+    const orig = b.searchMessages.bind(b);
+    window.__searchCalls = [];
+    b.searchMessages = (q) => {
+      window.__searchCalls.push(q);
+      return orig(q);
+    };
+    window.__searchArgsModule = await import(/* @vite-ignore */ rbUrl);
+  },
+  { apiIndexUrl, realBackendUrl },
+);
+result.steps["4.4.spyInstalled"] = await page.evaluate(() => Array.isArray(window.__searchCalls));
+// unscoped typed query (All mail, default scope setting)
+await page.fill("#talaria-search", "logo");
+await page.waitForTimeout(1_400);
+const unscoped = await page.evaluate(() => {
+  const call = window.__searchCalls[window.__searchCalls.length - 1] ?? null;
+  return { call, wire: call ? window.__searchArgsModule.searchArgs(call) : null };
+});
+result.steps["4.4.unscopedTyped"] = unscoped.call?.text === "logo";
+result.steps["4.4.unscopedNoScope"] = unscoped.call?.scopeFolder == null;
+result.steps["4.4.unscopedBounded"] =
+  typeof unscoped.wire?.startDate === "string" && unscoped.wire?.folderPath === undefined;
+result.steps["4.4.unscopedRows"] = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
+await page.fill("#talaria-search", "");
+await page.waitForTimeout(900);
+
+// chip-scoped typing: rail scope = Inbox, Search scope = Current folder
+await page.locator("aside button", { hasText: "All mail" }).first().click();
+await page.waitForTimeout(800);
+await page.locator("aside button", { hasText: "Inbox" }).first().click();
+await page.waitForTimeout(1_000);
+await page.click('button[aria-label="Settings"]');
+await page.waitForTimeout(500);
+await page.click('label:has-text("Current folder") input[type=radio]');
+await page.waitForTimeout(300);
+// the page-head back button is lg:hidden — desktop leaves via the rail switcher
+await page.locator("aside [role=tab]:has-text('Register')").click();
+await page.waitForTimeout(700);
+await page.fill("#talaria-search", "logo");
+await page.waitForTimeout(1_400);
+const scoped = await page.evaluate(() => {
+  const call = window.__searchCalls[window.__searchCalls.length - 1] ?? null;
+  return { call, wire: call ? window.__searchArgsModule.searchArgs(call) : null };
+});
+// The scope the call carries IS the inbox scope (the rail's folder URI —
+// there is no data-folder-scope attribute on the rail to read it from).
+const inboxPath = scoped.call?.scopeFolder ?? null;
+result.steps["4.4.scopedCallFolder"] = inboxPath !== null && /\/Inbox$/.test(inboxPath);
+result.steps["4.4.scopedWireNoBound"] =
+  scoped.wire?.folderPath === inboxPath && scoped.wire?.startDate === undefined;
+result.steps["4.4.scopedRowsInFolder"] = await page.evaluate((path) => {
+  const rows = [...document.querySelectorAll("[data-row-id]")];
+  return rows.length > 0 && rows.every((r) => r.getAttribute("data-folder-path") === path);
+}, inboxPath);
+
 console.log(JSON.stringify(result, null, 1));
 await browser.close();

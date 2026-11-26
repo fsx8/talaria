@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import vue from "@vitejs/plugin-vue";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
@@ -15,10 +15,54 @@ const pkgVersion: string = (
   ) as { version: string }
 ).version;
 
+/**
+ * WP 4.5 harness fixture: preview-only middleware answering the offline
+ * body cache's GET route with deterministic demo data (and the same
+ * Cache-Control the real sidecar route sets). Gated on an env var —
+ * production builds and deployments never set it; the real route lives
+ * in the sidecar. The offline-body harness builds the SPA in mock mode,
+ * previews it with this fixture, and replays a record offline through
+ * the REAL workbox runtime cache.
+ */
+function messageFixturePlugin(): Plugin {
+  return {
+    name: "talaria-message-fixture",
+    configurePreviewServer(server) {
+      server.middlewares.use("/api/message", (req, res) => {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const id = url.searchParams.get("id") ?? "fixture";
+        const folder = url.searchParams.get("folder") ?? "imap://fixture/INBOX";
+        const payload = {
+          ok: true,
+          data: {
+            id,
+            folderPath: folder,
+            subject: "Offline replay record",
+            author: "Fixture Author <fixture@mail.example>",
+            recipients: "",
+            ccList: "",
+            date: new Date().toISOString(),
+            tags: [],
+            body:
+              "<p><strong>Offline replay record.</strong> Served from the message body cache.</p>",
+            bodyIsHtml: true,
+            attachments: [],
+            bodyTruncated: false,
+          },
+        };
+        res.setHeader("content-type", "application/json");
+        res.setHeader("cache-control", "public, max-age=1209600");
+        res.end(JSON.stringify(payload));
+      });
+    },
+  };
+}
+
 export default defineConfig({
   plugins: [
     vue(),
     tailwindcss(),
+    ...(process.env.TALARIA_MESSAGE_FIXTURE === "1" ? [messageFixturePlugin()] : []),
     VitePWA({
       registerType: "autoUpdate",
       includeAssets: ["favicon.svg", "apple-touch-icon.png"],
@@ -46,7 +90,9 @@ export default defineConfig({
         ],
       },
       workbox: {
-        // Precache the app shell; never intercept the API or the SSE stream.
+        // Precache the app shell; never intercept the API or the SSE
+        // stream — with ONE deliberate exception (WP 4.5): the offline
+        // body cache's GET route below, opt-in via the settings flag.
         globPatterns: ["**/*.{js,css,html,svg,woff2}"],
         navigateFallback: "index.html",
         navigateFallbackDenylist: [
@@ -59,6 +105,21 @@ export default defineConfig({
         // Push + notification-click handlers live outside the generated
         // manifest (public/push-sw.js) so the workbox config stays plain.
         importScripts: ["/push-sw.js"],
+        runtimeCaching: [
+          {
+            // WP 4.5: opened records replay offline. CacheFirst — a body
+            // does not change once received; stale-after-move/delete is
+            // handled by explicit client-side evictions (body-cache.ts).
+            // (purgeOnQuotaError is not in workbox-build 7.4's option
+            // schema — the 100-entry LRU keeps the cache bounded.)
+            urlPattern: /\/api\/message\?/,
+            handler: "CacheFirst",
+            options: {
+              cacheName: "talaria-message-bodies",
+              cacheableResponse: { statuses: [200] },
+            },
+          },
+        ],
       },
     }),
   ],

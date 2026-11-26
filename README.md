@@ -167,6 +167,15 @@ Environment contract (all sidecar env vars documented in
 - **Remote images in bodies are stripped by default** (DOMPurify) — no
   tracking pixels on your readers. A per-message "Load images" consent
   exists; 2×2 tracking pixels are stripped even when you consent.
+- **Push notifications carry an unread count only** — sender and subject
+  enrichment is opt-in per subscription (Settings → Privacy), because
+  that text is visible on the lock screen before you unlock. Clicking a
+  notification opens the record via the same deep links the app uses.
+- **Opened records stay offline only if you ask** — the optional offline
+  body cache (Settings → Privacy) keeps up to 100 record texts in the
+  browser's profile storage so the PWA reads them without a connection.
+  Image consent applies on every render, offline included; filing or
+  deleting a record clears its cached copy.
 - Attachment downloads and `.eml` export are extracted client-side from the
   message source your sidecar already proxies — bytes never pass through a
   third party.
@@ -177,10 +186,10 @@ Environment contract (all sidecar env vars documented in
 ## Roadmap
 
 - **Lower-latency live events** — SSE is currently fed by a 60 s unread
-  poll; porting the community change-journal approach would cut delivery to
-  seconds without touching the frontend contract (SSE stays).
-- **A scoped search fast path** — typed queries currently walk the full
-  corpus; folder-first typing would cut latency further.
+  poll; the sidecar's journal client (Tier 4) already falls back to that
+  poll automatically, and porting the community change-journal approach
+  into the addon would cut delivery to seconds without touching the
+  frontend contract (SSE stays).
 - **Push polish** — end-to-end tests on real installed PWAs (desktop and
   phone) on a production origin.
 

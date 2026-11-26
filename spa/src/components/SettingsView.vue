@@ -7,7 +7,7 @@ import { computed, onMounted, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import ThemePicker from "./ThemePicker.vue";
 import { getBackend } from "../api";
-import type { FilterRule, HealthInfo } from "../api";
+import type { CacheSnapshotInfo, FilterRule, HealthInfo } from "../api";
 import { useAccountsStore } from "../stores/accounts";
 import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
@@ -49,12 +49,37 @@ async function checkHealth() {
   }
 }
 
+/* ---- WP 4.7: the answer-cache widget (feature-detected) ---- */
+
+const canCacheInfo = typeof getBackend().getCacheSnapshot === "function";
+const cacheInfo = ref<CacheSnapshotInfo | null>(null);
+const cacheChecking = ref(false);
+
+async function refreshCacheInfo() {
+  cacheChecking.value = true;
+  try {
+    cacheInfo.value = (await getBackend().getCacheSnapshot?.()) ?? null;
+  } catch {
+    cacheInfo.value = null;
+  } finally {
+    cacheChecking.value = false;
+  }
+}
+
+/** Human "oldest cached answer" for the widget line (null when empty). */
+const cacheOldestSeconds = computed(() => {
+  const ages = cacheInfo.value?.entries.map((e) => e.ageMs) ?? [];
+  return ages.length > 0 ? Math.round(Math.max(...ages) / 1000) : null;
+});
+
 /* ---- WP 4.3: the read-only incoming-rules card ---- */
 
 const filterRules = ref<FilterRule[] | null>(null);
 
 onMounted(() => {
   void checkHealth();
+  // WP 4.7: the cache widget refreshes once here and on demand (button).
+  if (canCacheInfo) void refreshCacheInfo();
   // Feature-detected; an errored read hides the card (never a lie).
   const backend = getBackend();
   if (typeof backend.listFilters !== "function") return;
@@ -183,6 +208,10 @@ const scopeModes: Array<{ value: SearchScope; label: string; hint: string }> = [
   { value: "account", label: "Current account", hint: "Whatever the register rail has selected" },
   { value: "folder", label: "Current folder", hint: "The folder the rail is filed under (All mail when none)" },
 ];
+
+/* ---- WP 4.3: the push enrichment opt-in (a push-capable backend only) ---- */
+
+const canRichPush = getBackend().push !== undefined;
 
 /** Hide one account client-side; guardrail refuses the last visible one. */
 function toggleAccountHidden(accountId: string, event: Event) {
@@ -609,6 +638,57 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               Default: images are blocked per record with a “Load images” button —
               consent lasts for the session, then the record asks again.
             </p>
+
+            <!-- WP 4.3: the push enrichment opt-in (count-only is the default) -->
+            <hr class="border-base-300" />
+            <label
+              v-if="canRichPush"
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
+              :class="settings.richPush ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+            >
+              <span class="min-w-0">
+                <span class="block text-[12.5px] font-medium">Sender and subject in push notifications</span>
+                <span class="agate block">Push notifications normally carry an unread count only. Turn this on to include the sender and subject — this text is visible on the lock screen before you unlock the device. Clicking the notification opens that record.</span>
+              </span>
+              <input
+                class="toggle toggle-primary toggle-sm flex-none"
+                type="checkbox"
+                :checked="settings.richPush"
+                :aria-label="settings.richPush ? 'Push notifications include sender and subject' : 'Push notifications carry an unread count only'"
+                data-testid="rich-push-toggle"
+                @change="settings.setRichPush(($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <p v-if="canRichPush" class="agate">
+              Default: count only. The choice applies to this browser's push subscription
+              and updates the stored record right away.
+            </p>
+
+            <!-- WP 4.5: the offline body cache opt-in (privacy: bodies
+                 persist in the browser profile's disk storage) -->
+            <hr class="border-base-300" />
+            <label
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
+              :class="settings.offlineBodyCache ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+            >
+              <span class="min-w-0">
+                <span class="block text-[12.5px] font-medium">Keep opened records for offline</span>
+                <span class="agate block">Opened records stay readable without a connection (PWA on a phone, flaky links). The record texts persist in this browser's profile storage — up to 100 entries, oldest evicted. Filing or deleting a record clears its copy.</span>
+              </span>
+              <input
+                class="toggle toggle-primary toggle-sm flex-none"
+                type="checkbox"
+                :checked="settings.offlineBodyCache"
+                :aria-label="settings.offlineBodyCache ? 'Opened records are kept for offline' : 'Opened records are not kept offline'"
+                data-testid="offline-body-toggle"
+                @change="settings.setOfflineBodyCache(($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+            <p class="agate">
+              Default: off — records always come from the register. The cache holds the
+              records as Thunderbird stored them; image consent still applies on every
+              render, online and offline.
+            </p>
           </div>
         </div>
 
@@ -732,6 +812,14 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               <dt class="agate w-28 text-right">Version</dt>
               <dd class="text-[12.5px] tabular">Talaria v{{ appVersion }}</dd>
 
+              <template v-if="health?.version">
+                <dt class="agate w-28 text-right">Sidecar</dt>
+                <dd class="min-w-0 text-[12.5px] tabular">
+                  v{{ health.version }}
+                  <template v-if="health.imageTag"> · image {{ health.imageTag }}</template>
+                </dd>
+              </template>
+
               <dt class="agate w-28 text-right">Backend</dt>
               <dd class="flex min-w-0 items-center gap-2">
                 <span
@@ -762,8 +850,12 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               </dd>
 
               <dt class="agate w-28 text-right">Live updates</dt>
-              <dd class="min-w-0 text-[12.5px]">
-                SSE stream with a 15 s heartbeat; the unread tally is re-checked every 60 s.
+              <dd class="min-w-0 text-[12.5px]" data-testid="feed-status">
+                <span v-if="mail.feedLine && mail.feedPollError" class="text-error">{{ mail.feedLine }}</span>
+                <template v-else-if="mail.feedLine">{{ mail.feedLine }}</template>
+                <template v-else>
+                  SSE stream with a 15 s heartbeat; the unread tally is re-checked every 60 s.
+                </template>
               </dd>
 
               <dt class="agate w-28 text-right">Uptime</dt>
@@ -772,6 +864,27 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
                 <template v-else>—</template>
               </dd>
             </dl>
+
+            <!-- WP 4.7: what the sidecar currently holds cached answers for
+                 (tool names + ages, refreshed on demand — never payloads) -->
+            <div v-if="canCacheInfo" class="space-y-1">
+              <div class="flex items-center gap-2">
+                <h4 class="agate flex-1 font-semibold uppercase tracking-[0.08em] text-base-content/55">Cached answers</h4>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs btn-circle"
+                  :aria-label="cacheChecking ? 'Reading cache stats' : 'Refresh cache stats'"
+                  :title="cacheChecking ? 'Reading…' : 'Refresh'"
+                  @click="refreshCacheInfo"
+                >
+                  <IconGlyph name="refresh" :size="12" :class="cacheChecking ? 'animate-spin' : ''" />
+                </button>
+              </div>
+              <p v-if="cacheInfo" class="agate" data-testid="cache-widget">
+                cached answers: {{ cacheInfo.size }}<template v-if="cacheOldestSeconds !== null">, oldest {{ cacheOldestSeconds }} s</template>
+              </p>
+              <p v-else class="agate" role="status">Reading the cache stats…</p>
+            </div>
 
             <div class="alert alert-soft py-2.5" role="note">
               <IconGlyph name="book" :size="16" class="text-base-content/60" />

@@ -48,12 +48,33 @@
  *     text items (bridge notices) are ignored by the parser. All other MCP
  *     results (tools/list, initialize) are plain objects, no content wrapper.
  */
-import { createReadStream, statSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Fastify from 'fastify';
 import * as push from './push.js';
-import { cacheSnapshot, cachedCallMeta, flushAfterWrite, flushTool, WRITE_TOOLS } from './cache.js';
+import {
+  cacheSnapshot,
+  cachedCallMeta,
+  flushAfterWrite,
+  flushTool,
+  flushWhere,
+  WRITE_TOOLS,
+} from './cache.js';
+import { recentQueryArgs } from './recent-query.js';
+import { messageDeepLink } from './folder-token.js';
+import { buildEnrichedPayload, deltaSearchArgs } from './push-payload.js';
+import {
+  coalesceBroadcast,
+  journalHelloFields,
+  journalProbeCall,
+  journalWaitCall,
+  parseJournalProbe,
+  parseSinceAnswer,
+  parseWaitAnswer,
+  scopeOverlaps,
+  scopesFromChanges,
+} from './journal.js';
 
 /* ------------------------------------------------------------------ */
 /* Configuration                                                       */
@@ -78,6 +99,22 @@ const SSE_POLL_MS = Number(process.env.SSE_POLL_MS ?? 60000);
 const HEALTH_CACHE_MS = Number(process.env.HEALTH_CACHE_MS ?? 5000);
 const RPC_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS ?? 20000);
 const BODY_LIMIT = Number(process.env.BODY_LIMIT ?? 8 * 1024 * 1024);
+
+/** Sidecar package version (WP 4.7: /api/health surfaces it next to the
+ *  SPA version in Settings About). Empty when package.json is unreadable —
+ *  the SPA hides the line rather than guessing. */
+const SIDECAR_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'));
+    return typeof pkg?.version === 'string' ? pkg.version : '';
+  } catch {
+    return '';
+  }
+})();
+
+/** Deployed image tag (Dockerfile ARG → ENV). Empty outside an image build
+ *  or when the build passes none — cosmetic only, never anything private. */
+const IMAGE_TAG = process.env.TALARIA_IMAGE_TAG ?? '';
 
 /**
  * Cheap unread probe used by the SSE poller. `query: ""` matches all messages,
@@ -107,6 +144,15 @@ if (pollCallOverride) {
 
 /** Prewarm interval for the /api/bootstrap cache keys (Round-2 perf). */
 const PREWARM_MS = Number(process.env.TALARIA_PREWARM_MS ?? 300000);
+
+/* WP 4.1: change-journal cadence knobs. The journal is fallback-first:
+ * absent → today's 60 s poll, live → the poll demotes to a 5 min
+ * reconciliation tick while the bounded listener loop feeds SSE. */
+const JOURNAL_RECHECK_MS = Number(process.env.TALARIA_JOURNAL_RECHECK_MS ?? 600_000);
+const JOURNAL_MIN_BROADCAST_MS = Number(process.env.TALARIA_JOURNAL_MIN_BROADCAST_MS ?? 3_000);
+const JOURNAL_RECONCILE_MS = Number(process.env.TALARIA_JOURNAL_RECONCILE_MS ?? 300_000);
+/** Consecutive listener failures before the loop demotes itself to poll mode. */
+const JOURNAL_MAX_FAILURES = Number(process.env.TALARIA_JOURNAL_MAX_FAILURES ?? 3);
 
 // Static root: default is the app's own public/ snapshot; deployments can
 // point it at the live bind-mount (TALARIA_PUBLIC_DIR=/app/public) so SPA
@@ -281,35 +327,6 @@ async function callToolData(name, args) {
 }
 
 /**
- * The SPA's default register query (real-backend.ts `recentQueryArguments`):
- * no text/scope/filter → bounded to the last 14 days, floored to the hour so
- * the arguments — and therefore the cache key — stay stable within the hour.
- * /api/bootstrap's `recent` and the prewarm deliberately use the EXACT
- * arguments the SPA's boot query sends, so one cache entry serves both.
- * KEEP IN SYNC with spa/src/api/real-backend.ts.
- * @returns {Record<string, unknown>}
- */
-function recentQueryArgs() {
-  return {
-    query: '',
-    maxResults: 50,
-    offset: 0,
-    fields: [
-      'date',
-      'author',
-      'recipients',
-      'ccList',
-      'subject',
-      'read',
-      'flagged',
-      'tags',
-      'preview',
-    ],
-    startDate: new Date(Math.floor((Date.now() - 14 * 86400000) / 3600000) * 3600000).toISOString(),
-  };
-}
-
-/**
  * Extract the payload from a JSON-RPC result. tools/call results are
  * `{content:[{type:"text",text},...], isError?}` where content[0].text is the
  * JSON-stringified payload; tolerate a "bridge outdated" notice (extra
@@ -389,6 +406,186 @@ function tryExtractJson(s) {
 const sseClients = new Set();
 let lastUnread = null; // first observation only sets the baseline
 let lastPollError = null;
+/** WP 4.3: when the previous poll observed its count — the delta search's
+ *  new-since bound. */
+let lastPollAt = 0;
+
+/* ---- WP 4.1: the change-journal client (fallback-first) ----
+ * Boot probe → (when live) a bounded waitForNewMail listener loop whose
+ * wake-ups reconcile getChangesSince, flush the mail-derived cache keys
+ * INCLUDING getRecentMessages, and broadcast at most once per
+ * JOURNAL_MIN_BROADCAST_MS. Absent/down → exactly today's behavior. */
+
+const journal = {
+  /** @type {'unprobed' | 'live' | 'absent' | 'down'} */
+  state: 'unprobed',
+  token: null,
+  failures: 0,
+  lastBroadcastAt: 0,
+  /** Coalesced-scope bookkeeping (≤1 broadcast per interval). */
+  pendingScopes: /** @type {Array<{accountId: string, folderPath: string}>} */ ([]),
+  broadcastTimer: null,
+  probeTimer: null,
+  loopRunning: false,
+};
+
+let pollTimer = null;
+
+/** (Re)start the unread poll at `ms` — 60 s in poll mode, a 5 min
+ *  reconciliation tick once the journal is live. */
+function startPollTimer(ms) {
+  if (pollTimer) clearInterval(pollTimer);
+  pollTimer = setInterval(pollUnread, ms);
+}
+
+/**
+ * One cheap getChangesSince against the addon. Absent is cached for the
+ * process lifetime (never re-probe-spam); down is retried at the low
+ * floor — the addon may simply not be up yet at boot.
+ */
+async function probeJournal() {
+  if (journal.state === 'absent' || journal.state === 'live') return;
+  const call = journalProbeCall();
+  try {
+    const r = await rpc('tools/call', { name: call.name, arguments: call.arguments });
+    if (!r.ok) {
+      const decision = parseJournalProbe(r);
+      setJournalState(decision.state, decision.token, decision.reason);
+      return;
+    }
+    const parsed = parseToolResult(r.result);
+    const decision = parsed.ok
+      ? parseJournalProbe({ ok: true, data: parsed.data })
+      : { state: /** @type {const} */ ('absent'), token: null, reason: 'unusable probe answer' };
+    setJournalState(decision.state, decision.token, decision.reason);
+  } catch (err) {
+    setJournalState('down', null, String(err?.message ?? err));
+  }
+}
+
+/**
+ * Transition the journal state; live starts the listener loop and demotes
+ * the poll to the reconciliation tick; everything else guarantees the
+ * 60 s poll (fallback must be indistinguishable from today).
+ * @param {'live' | 'absent' | 'down'} state
+ * @param {string | null} token
+ * @param {string} reason
+ */
+function setJournalState(state, token, reason) {
+  if (state === journal.state) return;
+  journal.state = state;
+  journal.token = state === 'live' ? (token ?? journal.token) : null;
+  journal.failures = 0;
+  console.log(`[talaria] journal ${state}${journal.token ? ' (token acquired)' : ''}: ${reason}`);
+  if (state === 'live') {
+    startPollTimer(JOURNAL_RECONCILE_MS);
+    if (!journal.loopRunning) void journalListenerLoop();
+  } else {
+    startPollTimer(SSE_POLL_MS);
+    if (state === 'down' && !journal.probeTimer) {
+      // Low-floor retry: the addon may simply not be up yet at boot.
+      // Resetting to 'unprobed' lets the next probe's outcome transition
+      // again (the guard above ignores same-state no-ops).
+      journal.probeTimer = setTimeout(() => {
+        journal.probeTimer = null;
+        journal.state = 'unprobed';
+        void probeJournal();
+      }, JOURNAL_RECHECK_MS);
+      journal.probeTimer.unref?.();
+    }
+  }
+}
+
+/**
+ * The bounded listener loop. Each iteration blocks ≤ ~10 s inside
+ * waitForNewMail (a long-poll that RETURNS, inside the 20 s RPC window);
+ * wake-ups reconcile and broadcast through the coalescing gate. Three
+ * consecutive failures demote to poll mode (the fallback must never be
+ * worse than not having the loop at all).
+ */
+async function journalListenerLoop() {
+  journal.loopRunning = true;
+  try {
+    while (journal.state === 'live') {
+      const wait = journalWaitCall();
+      try {
+        const r = await rpc('tools/call', { name: wait.name, arguments: wait.arguments });
+        if (!r.ok) throw new Error(String(r.error?.message ?? r.error));
+        const parsed = parseToolResult(r.result);
+        if (!parsed.ok) throw new Error(JSON.stringify(parsed.error)?.slice(0, 200));
+        const answer = parseWaitAnswer(parsed.data);
+        journal.failures = 0;
+        if (answer.woke) await reconcileJournal();
+      } catch (err) {
+        journal.failures += 1;
+        console.warn(
+          `[talaria] journal listener failure ${journal.failures}/${JOURNAL_MAX_FAILURES}: ${String(err?.message ?? err).slice(0, 120)}`,
+        );
+        if (journal.failures >= JOURNAL_MAX_FAILURES) {
+          setJournalState('down', null, 'listener kept failing — poll mode');
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+      }
+    }
+  } finally {
+    journal.loopRunning = false;
+  }
+}
+
+/**
+ * Reconcile one wake-up: advance the token, flush the affected keys
+ * (resyncRequired → full flush), re-read the authoritative unread via
+ * the poll probe and broadcast through the coalescing gate.
+ */
+async function reconcileJournal() {
+  const r = await rpc('tools/call', {
+    name: 'getChangesSince',
+    arguments: journal.token ? { token: journal.token } : {},
+  });
+  if (!r.ok) throw new Error(String(r.error?.message ?? r.error));
+  const parsed = parseToolResult(r.result);
+  if (!parsed.ok) throw new Error(JSON.stringify(parsed.error)?.slice(0, 200));
+  const answer = parseSinceAnswer(parsed.data);
+  journal.token = answer.token ?? journal.token;
+  // resyncRequired → the token chain is broken: fall back to a FULL
+  // refresh (empty scope = whole-tool flush, no `changed` payload).
+  queueJournalBroadcast(answer.resyncRequired ? [] : scopesFromChanges(answer.changes));
+}
+
+/**
+ * Merge a wake's scopes into the pending set and broadcast at most once
+ * per JOURNAL_MIN_BROADCAST_MS: immediately when the gate is open,
+ * otherwise one merged broadcast when the interval elapses. A
+ * resyncRequired answer arrives as an empty scope → the merged broadcast
+ * falls back to the whole-scope flush (today's behavior).
+ * @param {Array<{accountId: string, folderPath: string}>} scopes
+ */
+function queueJournalBroadcast(scopes) {
+  const merged = new Map(journal.pendingScopes.map((s) => [`${s.accountId}\n${s.folderPath}`, s]));
+  for (const scope of scopes) merged.set(`${scope.accountId}\n${scope.folderPath}`, scope);
+  journal.pendingScopes = [...merged.values()];
+  const now = Date.now();
+  const gate = coalesceBroadcast(now, journal.lastBroadcastAt, JOURNAL_MIN_BROADCAST_MS);
+  if (gate.broadcastNow) {
+    broadcastJournalPending();
+    return;
+  }
+  if (journal.broadcastTimer) return; // a merged broadcast is already scheduled
+  journal.broadcastTimer = setTimeout(() => {
+    journal.broadcastTimer = null;
+    broadcastJournalPending();
+  }, gate.delayMs);
+  journal.broadcastTimer.unref?.();
+}
+
+/** The merged broadcast: the authoritative unread via the poll probe. */
+async function broadcastJournalPending() {
+  journal.lastBroadcastAt = Date.now();
+  const changed = journal.pendingScopes;
+  journal.pendingScopes = [];
+  await pollUnread(changed);
+}
 
 /** @param {import('node:http').ServerResponse} res @param {string} event @param {unknown} data */
 function sseSend(res, event, data) {
@@ -406,10 +603,17 @@ function sseHeartbeat() {
   }
 }
 
-function broadcastMail(count) {
+function broadcastMail(count, changed = null, richPayload = undefined) {
   const prev = lastUnread;
   lastUnread = count;
-  const payload = { unread: count, previous: prev, ts: new Date().toISOString() };
+  // WP 4.2: the journal's scope rides along when known — unknown scope
+  // keeps the payload byte-identical to today's (whole-scope behavior).
+  const payload = {
+    unread: count,
+    previous: prev,
+    ts: new Date().toISOString(),
+    ...(changed && changed.length > 0 ? { changed } : {}),
+  };
   for (const res of sseClients) {
     try {
       sseSend(res, 'mail', payload);
@@ -419,10 +623,37 @@ function broadcastMail(count) {
   }
   // Phase 4: fan the change out to every stored web-push subscription
   // (payload {unread, ts}; gone subscriptions are pruned by the sender).
-  void push.notifyAll({ unread: count, ts: payload.ts });
+  // WP 4.3: rich subscriptions receive the enriched payload instead —
+  // built by the caller only when at least one subscription asked.
+  void push.notifyAll({ unread: count, ts: payload.ts }, richPayload);
 }
 
-async function pollUnread() {
+/**
+ * WP 4.3: identify the new message(s) with ONE cheap search read —
+ * new-since-last-poll scope, minimal fields — and shape the enriched
+ * payload from the first row. Runs ONLY when at least one stored
+ * subscription opted in (rich: true); any failure degrades to count-only.
+ * @param {number} sinceMs epoch ms of the previous poll observation
+ * @param {{unread: number | null, ts: string}} base the count-only payload
+ * @returns {Promise<Record<string, unknown> | undefined>}
+ */
+async function buildRichPayload(sinceMs, base) {
+  try {
+    if (!push.hasRichSubscriptions()) return undefined; // nobody asked — no read
+    const args = deltaSearchArgs(sinceMs);
+    const r = await rpc('tools/call', { name: 'searchMessages', arguments: args });
+    if (!r.ok) return undefined;
+    const parsed = parseToolResult(r.result);
+    if (!parsed.ok) return undefined;
+    const rows = Array.isArray(parsed.data?.messages) ? parsed.data.messages : [];
+    const row = rows.find((m) => m && typeof m === 'object');
+    return buildEnrichedPayload(base, row, messageDeepLink);
+  } catch {
+    return undefined; // the delta read must never take the broadcast down
+  }
+}
+
+async function pollUnread(changed = null) {
   try {
     // The poll probe goes straight to rpc(), never through the cache: its
     // whole job is to observe the live count (a cached answer would never
@@ -447,24 +678,55 @@ async function pollUnread() {
     if (count === null)
       throw new Error(`unexpected poll payload: ${JSON.stringify(d).slice(0, 200)}`);
     lastPollError = null;
+    const now = Date.now();
     if (lastUnread === null) {
       lastUnread = count; // baseline, no event
+      lastPollAt = now;
       console.log(`[talaria] unread baseline: ${count}`);
     } else if (count !== lastUnread) {
       console.log(`[talaria] unread changed: ${lastUnread} -> ${count}`);
+      // WP 4.3: ONE cheap delta read identifies the new message(s) for the
+      // rich push payload — only when a subscription asked, and any
+      // failure degrades to count-only. Scope rides when the journal
+      // knows it (WP 4.2).
+      const ts = new Date().toISOString();
+      const rich = await buildRichPayload(lastPollAt, { unread: count, ts });
+      lastPollAt = now;
       // Mail moved: search results and folder tallies may be stale from
       // here on — flush the mail-derived cache keys BEFORE any client can
       // react, then re-warm them so the next SPA refresh / bootstrap call
-      // hits fresh entries.
-      flushTool('searchMessages');
-      flushTool('listFolders');
-      broadcastMail(count);
+      // hits fresh entries. WP 4.2: when the journal knows the scope,
+      // only the overlapping keys flush (unknown scope = today's whole-
+      // tool flush).
+      flushMailScopes(changed);
+      broadcastMail(count, changed, rich);
       prewarmBootstrap();
+    } else {
+      lastPollAt = now;
     }
   } catch (err) {
     lastPollError = String(err?.message ?? err);
     console.warn(`[talaria] poll failed: ${lastPollError}`);
   }
+}
+
+/**
+ * Flush the mail-derived keys for one change: scoped when the journal
+ * told us which account/folder moved, the whole-tool flush of today when
+ * the scope is unknown. getRecentMessages is included either way — the
+ * 60 s poller never flushed it and the digest would go stale.
+ * @param {Array<{accountId: string, folderPath: string}> | null} changed
+ */
+function flushMailScopes(changed) {
+  if (!changed || changed.length === 0) {
+    flushTool('searchMessages');
+    flushTool('getRecentMessages');
+    flushTool('listFolders');
+    return;
+  }
+  flushWhere('searchMessages', (args) => scopeOverlaps(args, changed));
+  flushWhere('getRecentMessages', (args) => scopeOverlaps(args, changed));
+  flushWhere('listFolders', (args) => scopeOverlaps(args, changed));
 }
 
 /**
@@ -573,14 +835,24 @@ const app = Fastify({
   trustProxy: true,
 });
 
-app.get('/health', async () => {
-  const commonpost = await probeCommonpost();
-  return { ok: true, commonpost, uptime: process.uptime() };
-});
-app.get('/api/health', async () => {
-  const commonpost = await probeCommonpost();
-  return { ok: true, commonpost, uptime: process.uptime() };
-});
+app.get('/health', async () => healthPayload(await probeCommonpost()));
+app.get('/api/health', async () => healthPayload(await probeCommonpost()));
+
+/**
+ * The WP 4.7 health answer: liveness + the commonpost probe, plus the
+ * sidecar version and image tag when known (Settings About reads them).
+ * Absent fields stay absent — the SPA hides what the sidecar doesn't say.
+ * @param {{reachable: boolean, port: number|null, serverInfo: Record<string, unknown>|null, error?: string}} commonpost
+ */
+function healthPayload(commonpost) {
+  return {
+    ok: true,
+    commonpost,
+    uptime: process.uptime(),
+    ...(SIDECAR_VERSION ? { version: SIDECAR_VERSION } : {}),
+    ...(IMAGE_TAG ? { imageTag: IMAGE_TAG } : {}),
+  };
+}
 
 app.post('/api/tools/call', async (req, reply) => {
   const body = /** @type {any} */ (req.body ?? {});
@@ -678,6 +950,45 @@ app.get('/api/cache', async () => {
   return { ok: true, ...cacheSnapshot() };
 });
 
+/**
+ * WP 4.5: the offline body cache's GET endpoint — a query string, NOT a
+ * path segment (IMAP folder URIs contain / and %2F through proxies is
+ * fragile). The upstream args are PINNED here: bodyFormat html (the
+ * schema default markdown drops remote images) and maxBodyChars 200 000
+ * mirroring the SPA (+ bodyOffset paging) — otherwise the browser cache
+ * would silently store truncated bodies. The ADDON's payload is served
+ * as received: sanitization stays client-side on every render, so the
+ * remote-image consent keeps working offline and cached bytes never
+ * diverge from what a consent change should show. Workbox runtime-caches
+ * this path (CacheFirst) in the SPA's service worker.
+ */
+app.get('/api/message', async (req, reply) => {
+  const query = /** @type {Record<string, unknown>} */ (req.query ?? {});
+  const folder = typeof query.folder === 'string' ? query.folder : '';
+  const id = typeof query.id === 'string' ? query.id : '';
+  if (!folder || !id) {
+    return reply
+      .code(400)
+      .send({ ok: false, error: 'body must be ?folder=<encoded>&id=<encoded>[&offset=<n>]' });
+  }
+  const offset = Number(query.offset ?? 0);
+  const args = {
+    messageId: id,
+    folderPath: folder,
+    bodyFormat: 'html',
+    maxBodyChars: 200_000,
+    ...(Number.isFinite(offset) && offset > 0 ? { bodyOffset: offset } : {}),
+  };
+  try {
+    const value = await callToolData('getMessage', args);
+    return reply.header('cache-control', 'public, max-age=1209600').send({ ok: true, data: value });
+  } catch (err) {
+    const kind = /** @type {any} */ (err)?.kind;
+    const code = kind === 'rpc' ? 200 : 502; // tool-level failure is a valid answer
+    return reply.code(code).send({ ok: false, error: err?.message ?? String(err) });
+  }
+});
+
 app.get('/events', (req, reply) => {
   reply.hijack();
   const res = reply.raw;
@@ -694,6 +1005,9 @@ app.get('/events', (req, reply) => {
     heartbeatMs: SSE_HEARTBEAT_MS,
     pollError: lastPollError,
     ts: new Date().toISOString(),
+    // WP 4.1: present ONLY when the journal is live — the fallback hello
+    // is byte-identical to the pre-journal one.
+    ...journalHelloFields(journal.state),
   });
   sseClients.add(res);
   req.raw.on('close', () => sseClients.delete(res));
@@ -743,7 +1057,7 @@ app.setErrorHandler((err, req, reply) => {
 
 const healthTimer = setInterval(() => void probeCommonpost(true), HEALTH_CACHE_MS);
 const heartbeatTimer = setInterval(sseHeartbeat, SSE_HEARTBEAT_MS);
-const pollTimer = setInterval(pollUnread, SSE_POLL_MS);
+startPollTimer(SSE_POLL_MS); // WP 4.1: 60 s now; 5 min if the journal wakes up
 const prewarmTimer = setInterval(prewarmBootstrap, PREWARM_MS);
 for (const t of [healthTimer, heartbeatTimer, pollTimer, prewarmTimer]) t.unref?.();
 
@@ -754,6 +1068,7 @@ async function main() {
   console.log(
     `[talaria] commonpost ${cp.reachable ? `reachable on 127.0.0.1:${cp.port}` : 'UNREACHABLE'} serverInfo=${JSON.stringify(cp.serverInfo)}`,
   );
+  void probeJournal(); // WP 4.1: silent when absent — the poll keeps running
   await pollUnread();
   prewarmBootstrap(); // the first visitor of the day gets a warm bootstrap
 

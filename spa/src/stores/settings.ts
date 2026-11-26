@@ -52,6 +52,15 @@ export interface SettingsSnapshot {
   showAppBadge: boolean;
   /** WP 2.23: reading typography scale — only `.register-prose` consumes it. */
   readerTextScale: ReaderTextScale;
+  /* ---- Tier 4 ---- */
+  /** WP 4.3: opt-in push enrichment (sender + subject reach the lock
+   *  screen). Default OFF — the count-only payload is the privacy default;
+   *  posted at subscribe time and refreshed by re-subscribing. */
+  richPush: boolean;
+  /** WP 4.5: keep opened records for offline (PWA on phones, flaky
+   *  connections). Default OFF — bodies persist in the browser profile's
+   *  disk storage (README + Settings privacy notice). */
+  offlineBodyCache: boolean;
 }
 
 const STORAGE_KEY = "talaria.settings";
@@ -70,6 +79,8 @@ const DEFAULTS: SettingsSnapshot = {
   showComposer: true,
   showAppBadge: true,
   readerTextScale: "m",
+  richPush: false,
+  offlineBodyCache: false,
 };
 
 function isValidThemeId(id: unknown): id is string {
@@ -115,6 +126,11 @@ function load(): SettingsSnapshot {
           parsed.readerTextScale === "s" || parsed.readerTextScale === "l"
             ? parsed.readerTextScale
             : DEFAULTS.readerTextScale,
+        richPush: parsed.richPush === undefined ? DEFAULTS.richPush : parsed.richPush === true,
+        offlineBodyCache:
+          parsed.offlineBodyCache === undefined
+            ? DEFAULTS.offlineBodyCache
+            : parsed.offlineBodyCache === true,
       };
     }
   } catch {
@@ -194,6 +210,8 @@ export const useSettingsStore = defineStore("settings", {
         showComposer: this.showComposer,
         showAppBadge: this.showAppBadge,
         readerTextScale: this.readerTextScale,
+        richPush: this.richPush,
+        offlineBodyCache: this.offlineBodyCache,
       };
     },
 
@@ -257,6 +275,32 @@ export const useSettingsStore = defineStore("settings", {
       this.readerTextScale = scale;
       persist(this.snapshot());
       this.apply();
+    },
+
+    /** WP 4.5: the offline body cache opt-in (a transport switch only —
+     *  the GET route the workbox runtime cache intercepts). */
+    setOfflineBodyCache(on: boolean) {
+      this.offlineBodyCache = on;
+      persist(this.snapshot());
+    },
+
+    /** WP 4.3: the opt-in push enrichment. When a subscription exists, the
+     *  stored record is refreshed by re-POSTing it (the backend's
+     *  addSubscription rewrites the record with the new flag). The backend
+     *  import stays lazy — the settings store must not close a module
+     *  cycle with the api layer. */
+    async setRichPush(on: boolean) {
+      this.richPush = on;
+      persist(this.snapshot());
+      try {
+        const { getBackend } = await import("../api");
+        const push = getBackend()?.push;
+        if (typeof push?.setRich === "function") {
+          await push.setRich(on);
+        }
+      } catch {
+        /* a failed refresh re-POSTs on the next subscribe; the flag is stored */
+      }
     },
 
     /** Consent gate for remote images (tracking pixels are always stripped). */

@@ -182,6 +182,45 @@ export function flushTool(tool) {
 }
 
 /**
+ * The parsed arguments behind one cache key (`tool::canonicalJson(args)`).
+ * @param {string} key
+ * @returns {Record<string, unknown>}
+ */
+export function argsFromKey(key) {
+  const idx = key.indexOf('::');
+  if (idx < 0) return {};
+  try {
+    const args = JSON.parse(key.slice(idx + 2));
+    return args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Scope-aware flush (WP 4.2, journal-ready): drop every entry of one tool
+ * whose arguments match a predicate — e.g. only the keys whose query was
+ * scoped to the folder/account that actually changed. The predicate is
+ * guarded: a throwing or falsy answer KEEPS the entry (fail towards the
+ * conservative side — a stale entry is worse than a missed optimization).
+ * @param {string} tool
+ * @param {(args: Record<string, unknown>, key: string) => boolean} predicate
+ */
+export function flushWhere(tool, predicate) {
+  const prefix = `${tool}::`;
+  for (const key of store.keys()) {
+    if (!key.startsWith(prefix)) continue;
+    let drop = false;
+    try {
+      drop = predicate(argsFromKey(key), key) === true;
+    } catch {
+      drop = false;
+    }
+    if (drop) store.delete(key);
+  }
+}
+
+/**
  * Flush the mail-derived keys after a successful W1 write: search results,
  * the recent page and folder tallies can all change behind a move, a
  * read/flag change, a new folder or a filter run. Called from the

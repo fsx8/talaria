@@ -34,9 +34,14 @@ RUN cd sidecar && pnpm install --frozen-lockfile --prod
 # ---- runtime: per-arch, no RUN steps (nothing to emulate) ----
 FROM node:26-slim
 WORKDIR /app
+# WP 4.7: the deployed image tag, surfaced by /api/health (docker.yml passes
+# the metadata-action version; a bare `docker build` can pass --build-arg).
+ARG TALARIA_IMAGE_TAG=dev
 ENV NODE_ENV=production \
-    TALARIA_PUBLIC_DIR=/app/public
+    TALARIA_PUBLIC_DIR=/app/public \
+    TALARIA_IMAGE_TAG=${TALARIA_IMAGE_TAG}
 COPY --from=build /app/sidecar/node_modules ./node_modules
+COPY sidecar/package.json ./package.json
 COPY sidecar/src ./src
 COPY --from=build /app/sidecar/public ./public
 RUN mkdir -p /app/data && chown -R node:node /app

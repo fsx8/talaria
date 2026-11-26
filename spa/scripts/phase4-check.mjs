@@ -190,6 +190,22 @@ if (MODE === "mock") {
   ));
   result.checks.mockCapabilityDisabledNote = await page.isVisible("text=disabled in Thunderbird's add-on settings");
 
+  // WP 4.7: ops/status honesty — the feed status block announces the
+  // simulated cadence, the rail footer carries the quiet agate line, and
+  // the answer-cache widget renders (the demo snapshot is honestly empty).
+  result.checks.mockFeedStatus = await page.isVisible('[data-testid="feed-status"]');
+  result.checks.mockFeedStatusText = ((await page.$eval('[data-testid="feed-status"]', (el) => el.textContent)) ?? "")
+    .includes("60 s poll");
+  result.checks.mockRailFeedLine = await page.isVisible('aside [data-testid="feed-line"]');
+  result.checks.mockCacheWidget = await page.isVisible('[data-testid="cache-widget"]');
+  result.checks.mockCacheWidgetText = ((await page.$eval('[data-testid="cache-widget"]', (el) => el.textContent)) ?? "")
+    .includes("cached answers: 0");
+  await page.evaluate(() => {
+    document.querySelector('[data-testid="cache-widget"]')?.scrollIntoView({ block: "center" });
+  });
+  await page.waitForTimeout(300);
+  await shot(page, "mock-ops-status");
+
   // WP 6.2: the agenda's honest chips render on the fixture days.
   await page.getByRole("tab", { name: "Agenda" }).first().click();
   await page.waitForFunction(() => document.body.innerText.includes("Today"), { timeout: 10_000 });

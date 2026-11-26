@@ -1,6 +1,6 @@
 {
   "name": "talaria",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Talaria — the unofficial Thunderbird web client sidecar: reverse-proxies the commonpost JSON-RPC addon API, hosts the built SPA, serves SSE live events and VAPID web push.",
   "license": "MPL-2.0",

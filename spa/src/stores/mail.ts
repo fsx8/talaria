@@ -7,6 +7,7 @@ import { BackendError, getBackend } from "../api";
 import type { BodyChunk, MessageHeaders, MessageRef } from "../api/backend-interface";
 import type { BootstrapData, DateRange, Folder, GroupRow, MailEvent, MessageDetail, MessageSummary, SearchResult } from "../api/types";
 import { parseAddress } from "../composables/format";
+import { evictMessageCache } from "../api/body-cache";
 import { useAccountsStore } from "./accounts";
 import { scheduleBootSnapshotPersist } from "./boot";
 import { isRetryableError, useConnectionStore } from "./connection";
@@ -55,6 +56,25 @@ const MOVE_ECHO_MS = 20_000;
 /** Talaria's own per-call chunk (the addon has no schema cap; 50 keeps
  *  each round-trip snappy on slow links). */
 const UPDATE_CHUNK_SIZE = 50;
+
+/**
+ * WP 4.2: does a scoped mail event touch the register's current scope?
+ * The client-side mirror of the sidecar's scopeOverlaps (journal-ready):
+ * an unknown scope (no `changed`) and All mail overlap everything —
+ * today's whole-scope behavior; otherwise folder equality or containment
+ * (an account-root scope contains its folders). Pure + exported.
+ */
+export function eventOverlapsScope(
+  changed: Array<{ accountId: string; folderPath: string }>,
+  scopeFolder: string | null,
+): boolean {
+  if (!changed || changed.length === 0) return true;
+  if (!scopeFolder) return true; // All mail
+  const under = scopeFolder.endsWith("/") ? scopeFolder : `${scopeFolder}/`;
+  return changed.some(
+    (change) => change.folderPath === scopeFolder || change.folderPath.startsWith(under),
+  );
+}
 
 /** WP 2.7: the inclusive anchor→target window over the loaded page, in
  *  page order. Pure + exported for the range-select tests. Missing ids
@@ -130,6 +150,11 @@ export const useMailStore = defineStore("mail", {
     /** Live SSE state — the folio in the top bar reads this. */
     lastMailEvent: null as MailEvent | null,
     lastMailEventAt: 0,
+    /** WP 4.7: the sidecar feed's honest status, seeded by the `hello`
+     *  event's poll cadence/error (mock mode: the demo hello announces its
+     *  simulated cadence). Null = not announced yet — the UI hides it. */
+    feedPollMs: null as number | null,
+    feedPollError: null as string | null,
 
     /** Monotonic guard: responses of superseded queries are dropped, so a
      *  slow whole-register scan can never overwrite a fresher result. */
@@ -236,6 +261,14 @@ export const useMailStore = defineStore("mail", {
     },
     checkedCount(state): number {
       return state.checkedIds.length;
+    },
+    /** WP 4.7: the quiet agate feed-status line ("live feed: 60 s poll"),
+     *  or the degraded form ("feed degraded: <pollError> — retrying").
+     *  Null when the feed never announced a cadence (hide, don't guess). */
+    feedLine(state): string | null {
+      if (state.feedPollError) return `feed degraded: ${state.feedPollError} — retrying`;
+      if (state.feedPollMs !== null) return `live feed: ${Math.round(state.feedPollMs / 1000)} s poll`;
+      return null;
     },
     /** The checked rows that are actually on the loaded pages. */
     checkedItems(state): MessageRef[] {
@@ -975,6 +1008,9 @@ export const useMailStore = defineStore("mail", {
         const result = await backend.updateMessages(items, { moveTo: target.path });
         const moved = result.updated - result.notFound.length;
         if (moved > 0) {
+          // WP 4.5: the moved bodies are stale in the offline cache —
+          // evicted by id (the captured ids are what the cache holds).
+          void evictMessageCache(items.map((item) => item.id));
           const label = `Filed ${moved > 1 ? `${moved} entries` : "entry"} under ${target.name}`;
           if (opts.undoable === false) {
             toast.ok(label);
@@ -1039,6 +1075,9 @@ export const useMailStore = defineStore("mail", {
             this.pendingMoves.delete(id);
           }
         }
+        // WP 4.5: the restored bodies re-validate under their origins —
+        // evict so the next open re-reads.
+        void evictMessageCache([...origins.keys()]);
         toast.ok("Move undone");
       } catch (cause) {
         toast.err(cause instanceof Error ? cause.message : "The undo failed — the entries stay where they are.");
@@ -1134,6 +1173,8 @@ export const useMailStore = defineStore("mail", {
         const result = await backend.updateMessages(sentToTrash, { trash: true });
         const deleted = result.updated - result.notFound.length;
         if (deleted > 0) {
+          // WP 4.5: deleted bodies are stale in the offline cache.
+          void evictMessageCache(sentToTrash.map((item) => item.id));
           const label = `Deleted ${deleted > 1 ? `${deleted} entries` : "entry"}`;
           if (opts.undoable === false) {
             toast.ok(label);
@@ -1188,6 +1229,8 @@ export const useMailStore = defineStore("mail", {
           );
           for (const id of ids) this.pendingMoves.delete(id);
         }
+        // WP 4.5: the restored bodies re-validate under their origins.
+        void evictMessageCache([...origins.keys()]);
         toast.ok("Delete undone");
       } catch (cause) {
         toast.err(cause instanceof Error ? cause.message : "The undo failed — the entries stay in Trash.");
@@ -1425,6 +1468,10 @@ export const useMailStore = defineStore("mail", {
     onMailEvent(event: MailEvent) {
       this.lastMailEvent = event;
       this.lastMailEventAt = Date.now();
+      // WP 4.7: the hello's feed status lands here once, then rides every
+      // reconnect (and, later, the leader rebroadcast in multi-tab mode).
+      if (event.pollMs !== undefined) this.feedPollMs = event.pollMs;
+      if (event.pollError !== undefined) this.feedPollError = event.pollError;
       // The connect-time hello (and every SSE reconnect) only seeds the
       // folio — refreshing the register on it duplicated the boot search
       // and gated first paint behind a second full scan (Round-2 perf fix).
@@ -1432,6 +1479,21 @@ export const useMailStore = defineStore("mail", {
       // baseline must reconcile into the rail, which the folio now reads.
       if (event.isHello) {
         void useAccountsStore().refreshUnread();
+        return;
+      }
+      // WP 4.2: a SCOPED event refreshes only what it touches — the
+      // current query (typed scope, or the rail's folder scope when
+      // browsing) when it overlaps, the folder tallies otherwise. An
+      // event without `changed` keeps today's full behavior.
+      if (event.changed) {
+        const accounts = useAccountsStore();
+        const scope = (this.searchText ? this.typedScopeFolder : accounts.scopeFolder) ?? null;
+        if (eventOverlapsScope(event.changed, scope)) {
+          this.scheduleRefresh(1_200);
+          void accounts.refreshUnread();
+        } else {
+          void accounts.refreshUnread();
+        }
         return;
       }
       // Re-file the current page promptly; the sidecar's own poll already

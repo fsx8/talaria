@@ -158,6 +158,19 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
 - The first register row may be a draft entry: clicking it opens the
   composer, not the reader (by design — harnesses must not assume row 1 is
   a mail).
+- **Vite dev servers stamp `?t=` on the module graph after an HMR
+  invalidation** (e.g. editing spa/src while a harness's dev server is
+  running): a bare `import("/src/api/index.ts")` in a page then creates a
+  SECOND module instance whose module state the app never sees — the
+  tier2/stage2 harnesses resolve module URLs through the app's own graph
+  (fetch the transformed importer source, reuse its `?t=` stamp) before
+  dynamic imports. Symptom seen live: the WP 2.11 arrival trigger fired
+  into an orphan instance and the register never moved. Restart dev
+  servers after SPA edits instead of trusting them.
+- **`vite preview` binds ::1 only** on this host: node's `fetch` (v4
+  resolver) fails silently against `localhost`. offline-body-check spawns
+  its preview with `--host 127.0.0.1`. Browsers are unaffected (Chromium
+  falls back).
 - `sidebarPane`'s account entries show email addresses per the
   `accountLabel` setting ("identity" is opt-in) — with many accounts on one
   identity name, email mode is the disambiguator.

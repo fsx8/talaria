@@ -109,3 +109,10 @@ jobs:
           MOCK_BASE=http://127.0.0.1:5174 node scripts/stage2-mock-check.mjs
           MODE=mock node scripts/phase4-check.mjs
           node scripts/tier2-mock-check.mjs
+      # WP 4.5: the offline body cache rides the PRODUCTION service worker
+      # (workbox runtimeCaching) — this harness builds the mock bundle and
+      # previews it with the gated /api/message fixture, then replays a
+      # record offline. Runs its own preview server on :5176.
+      - name: run offline body cache harness
+        working-directory: spa
+        run: node scripts/offline-body-check.mjs

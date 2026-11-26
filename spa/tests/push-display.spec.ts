@@ -1,0 +1,128 @@
+import { describe, expect, it } from "vitest";
+import { renderPushDisplay } from "../src/composables/pushCopy";
+import {
+  anyRichSubscriptions,
+  buildEnrichedPayload,
+  deltaSearchArgs,
+  subscriptionRecord,
+} from "../../sidecar/src/push-payload.js";
+import { messageDeepLink } from "../../sidecar/src/folder-token.js";
+
+/**
+ * WP 4.3: push payload shaping — rich and count-only both parse, missing
+ * fields never crash, and the enrichment rides ONLY opt-in records.
+ */
+
+const BASE = { unread: 4, ts: "2026-11-26T10:00:00.000Z" };
+const ROW = {
+  id: "m-9",
+  folderPath: "imap://ada@mail.example/INBOX",
+  author: "Zeynep Aydın <zeynep@druckwerk-nk.de>",
+  subject: "Druckfreigabe für die Banner",
+  date: "2026-11-26T09:59:00.000Z",
+};
+
+describe("deltaSearchArgs (WP 4.3)", () => {
+  it("scopes to new-since-last-poll with minimal fields", () => {
+    const args = deltaSearchArgs(1_000_000);
+    expect(args.query).toBe("");
+    expect(args.startDate).toBe(new Date(1_000_000).toISOString());
+    expect(args.maxResults).toBe(3);
+    expect(args.fields).toEqual(["author", "subject", "date"]);
+  });
+
+  it("degrades to a recent window on garbage input", () => {
+    const args = deltaSearchArgs(Number.NaN);
+    expect(Date.parse(String(args.startDate))).toBeGreaterThan(0);
+  });
+});
+
+describe("subscriptionRecord (WP 4.3 back-compat)", () => {
+  it("preserves rich: true on the stored record", () => {
+    const record = subscriptionRecord(
+      { endpoint: "https://push", keys: { p256dh: "k", auth: "a" }, rich: true },
+      "2026-11-26T00:00:00.000Z",
+    );
+    expect(record.rich).toBe(true);
+    expect(record.endpoint).toBe("https://push");
+    expect(record.keys).toEqual({ p256dh: "k", auth: "a" });
+  });
+
+  it("records without rich stay count-only (old records keep working)", () => {
+    const record = subscriptionRecord(
+      { endpoint: "https://push", keys: { p256dh: "k", auth: "a" } },
+      "2026-11-26T00:00:00.000Z",
+    );
+    expect("rich" in record).toBe(false);
+  });
+});
+
+describe("anyRichSubscriptions (WP 4.3 gate)", () => {
+  it("gates the delta search on an opt-in record", () => {
+    expect(anyRichSubscriptions([{ rich: true }])).toBe(true);
+    expect(anyRichSubscriptions([{}])).toBe(false);
+    expect(anyRichSubscriptions([])).toBe(false);
+    expect(anyRichSubscriptions(undefined)).toBe(false);
+  });
+});
+
+describe("buildEnrichedPayload (WP 4.3)", () => {
+  it("merges sender/subject/messageRef/url from the delta row", () => {
+    const payload = buildEnrichedPayload(BASE, ROW, (folderPath, id) => messageDeepLink(folderPath, id));
+    expect(payload.unread).toBe(4);
+    expect(payload.ts).toBe(BASE.ts);
+    expect(payload.sender).toContain("zeynep@druckwerk-nk.de");
+    expect(payload.subject).toContain("Druckfreigabe");
+    expect(payload.messageRef).toEqual({ id: "m-9", folderPath: ROW.folderPath });
+    expect(payload.url).toBe(messageDeepLink(ROW.folderPath, "m-9"));
+    expect(payload.url).toMatch(/^\/f\/[0-9a-z]{8}\/m-9$/);
+  });
+
+  it("missing fields degrade per field — never crash", () => {
+    const payload = buildEnrichedPayload(BASE, { id: "x" }, () => "/f/tok/x");
+    expect(payload.sender).toBeUndefined();
+    expect(payload.subject).toBeUndefined();
+    expect(payload.messageRef).toBeUndefined();
+    expect(payload.url).toBeUndefined();
+    expect(buildEnrichedPayload(BASE, undefined, () => "/f/tok/x")).toEqual(BASE);
+    expect(buildEnrichedPayload(BASE, "junk", () => "/f/tok/x")).toEqual(BASE);
+  });
+
+  it("a throwing deep-link builder loses only the url", () => {
+    const payload = buildEnrichedPayload(BASE, ROW, () => {
+      throw new Error("token failure");
+    });
+    expect(payload.messageRef).toEqual({ id: "m-9", folderPath: ROW.folderPath });
+    expect(payload.url).toBeUndefined();
+  });
+});
+
+describe("renderPushDisplay (WP 4.3 SW mirror)", () => {
+  it("renders the rich body when sender AND subject are present", () => {
+    const display = renderPushDisplay({ ...BASE, sender: "Zeynep", subject: "Druckfreigabe", url: "/f/tok/m-9" });
+    expect(display.body).toBe("Zeynep — Druckfreigabe");
+    expect(display.title).toBe("Talaria — 4 unread");
+    expect(display.url).toBe("/f/tok/m-9");
+    expect(display.unread).toBe(4);
+  });
+
+  it("count-only payloads render exactly today's copy", () => {
+    const display = renderPushDisplay({ unread: 4, ts: BASE.ts });
+    expect(display.body).toBe("New mail arrived in the register");
+    expect(display.url).toBeNull();
+    const test = renderPushDisplay({ unread: 2, ts: BASE.ts, test: true });
+    expect(test.body).toBe("2 unread in the register — test notification");
+    const zero = renderPushDisplay({ unread: 0, ts: BASE.ts });
+    expect(zero.body).toBe("The register was updated");
+    expect(zero.title).toBe("Talaria");
+  });
+
+  it("missing/garbage fields never crash the renderer", () => {
+    expect(renderPushDisplay({}).body).toBe("The register was updated");
+    expect(renderPushDisplay({ unread: "many", sender: 5, subject: null }).body).toBe(
+      "The register was updated",
+    );
+    expect(renderPushDisplay({ sender: "Only sender" }).body).toBe("The register was updated");
+    expect(renderPushDisplay({ url: "https://evil.example" }).url).toBeNull(); // non-deep-link refused
+  });
+});

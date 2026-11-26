@@ -60,6 +60,9 @@ import type {
   TaskInfo,
 } from "./types";
 import { base64ToBytes, bytesToText, decodePart, extractAttachment, parseMimeParts } from "./mime";
+import { createTabCoordinator, type TabCoordinator } from "./tab-coordination";
+import { fetchMessagePayload } from "./body-cache";
+import { useSettingsStore } from "../stores/settings";
 
 /** Every column the register page needs; the sidecar lets us ask for them. */
 const ROW_FIELDS = [
@@ -430,10 +433,12 @@ function mapTask(raw: Record<string, unknown>): TaskInfo {
  *
  * The timestamp is floored to the hour so that identical arguments — and
  * therefore identical sidecar cache keys and /api/bootstrap `recent`
- * prewarm coverage — stay stable within the hour. KEEP THIS FORMULA IN SYNC
- * with `recentQueryArguments` in sidecar/src/index.js.
+ * prewarm coverage — stay stable within the hour. The sync with the
+ * sidecar's `recentStartDate` (sidecar/src/recent-query.js) is ENFORCED
+ * by the computed-value test in tests/query-args.spec.ts (WP 4.4) —
+ * not by comment discipline.
  */
-function recentQueryArguments(now = Date.now()): string {
+export function recentQueryArguments(now = Date.now()): string {
   return new Date(Math.floor((now - 14 * 86_400_000) / 3_600_000) * 3_600_000).toISOString();
 }
 
@@ -477,11 +482,29 @@ export function dateRangeToArgs(range: DateRange, now = Date.now()): { startDate
 }
 
 /**
+ * WP 4.4: unscoped typed queries still get a `startDate` bound so the
+ * full-corpus walk (~2.5 s of header enumeration) stays opt-in — the
+ * explicit "All time" range remains the only way to ask for it. The bound
+ * defaults wide (a year: beyond any realistic register window) and is
+ * hour-floored so repeated keystroke queries share one sidecar cache key
+ * within the hour. Scoped typed queries (settings.searchScope or an
+ * explicit folder chip) carry `folderPath` instead and stay unbounded —
+ * a folder walk is cheap by construction.
+ */
+export const TYPED_QUERY_MAX_DAYS = 365;
+
+/** The wide unscoped-typed-query bound, hour-floored. Pure + exported. */
+export function typedQueryStartDate(now = Date.now()): string {
+  return new Date(Math.floor((now - TYPED_QUERY_MAX_DAYS * 86_400_000) / 3_600_000) * 3_600_000).toISOString();
+}
+
+/**
  * Single choke-point builder for every searchMessages/countOnly call —
  * pure, exported for the cache-key tripwire tests (WP 1.3/1.8). The
  * default-view branch MUST stay byte-identical to the sidecar's
- * `recentQueryArgs()` (sidecar/src/index.js) or bootstrap prewarm and the
- * default view diverge into two cache entries.
+ * `recentQueryArgs()` (sidecar/src/recent-query.js, enforced by the
+ * computed-value sync test in tests/query-args.spec.ts) or bootstrap
+ * prewarm and the default view diverge into two cache entries.
  */
 export function searchArgs(query: MessageQuery): Record<string, unknown> {
   const args: Record<string, unknown> = {
@@ -519,6 +542,12 @@ export function searchArgs(query: MessageQuery): Record<string, unknown> {
   const range = query.dateRange ?? "default";
   if (range === "default") {
     if (isDefaultView) args.startDate = recentQueryArguments();
+    // WP 4.4: unscoped typed (entries-mode) queries stay date-bounded so
+    // the full-corpus walk stays opt-in; scoped queries carry folderPath
+    // and are cheap as-is. Grouped modes keep their previous behavior.
+    else if (!isGrouped && !query.scopeFolder && query.text) {
+      args.startDate = typedQueryStartDate();
+    }
   } else {
     Object.assign(args, dateRangeToArgs(range));
   }
@@ -857,48 +886,100 @@ export function createRealBackend(): MailBackend {
    *  are empty), so the second registry can neither leak the stream nor
    *  close it under live subscribers. */
   const connectionListeners = new Set<(up: boolean) => void>();
+  /** WP 4.6: only the elected tab owns an EventSource; the rest are fed
+   *  by its BroadcastChannel rebroadcast. */
   let source: EventSource | null = null;
+  let coordinator: TabCoordinator | null = null;
 
-  /** One shared EventSource for both registries. */
-  function ensureSource() {
-    if (source) return;
-    source = new EventSource("/events");
-    source.addEventListener("hello", (event) => {
-      // The sidecar's authoritative global unread seeds the folio at
-      // connect time (folder tallies alone would undercount until the
-      // first mail event). `isHello` lets the store skip the refresh
-      // burst — a hello is not a change (Round-2 perf).
-      try {
-        const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
-        for (const listener of listeners) {
-          listener({
-            unread: payload.unread,
-            previous: payload.unread,
-            ts: payload.ts,
-            isHello: true,
-          });
-        }
-      } catch {
-        /* malformed hello — the next mail event re-syncs us */
-      }
-    });
-    source.addEventListener("mail", (event) => {
-      try {
-        const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
-        for (const listener of listeners) listener(payload);
-      } catch {
-        /* a malformed event is dropped; the next one re-syncs us */
-      }
-    });
-    // WP 2.12: the browser owns reconnects (the server sends `retry:`);
-    // the banner only says what is true — down on error, up on every
-    // (re)open.
-    source.onopen = () => {
-      for (const cb of connectionListeners) cb(true);
+  /** The normalized connect-time hello (WP 4.7 fields included). Pure and
+   *  idempotent — the leader and its followers both pass through here. */
+  function helloEventOf(payload: MailEvent): MailEvent {
+    return {
+      unread: payload.unread,
+      previous: payload.unread,
+      ts: payload.ts,
+      isHello: true,
+      ...(typeof payload.pollMs === "number" ? { pollMs: payload.pollMs } : {}),
+      ...(payload.pollError !== undefined ? { pollError: payload.pollError } : {}),
     };
-    source.onerror = () => {
-      for (const cb of connectionListeners) cb(false);
-    };
+  }
+
+  function feedHello(payload: MailEvent) {
+    const event = helloEventOf(payload);
+    for (const listener of listeners) listener(event);
+  }
+
+  function feedMail(payload: MailEvent) {
+    for (const listener of listeners) listener(payload);
+  }
+
+  function feedConnection(up: boolean) {
+    for (const cb of connectionListeners) cb(up);
+  }
+
+  /** One shared EventSource for both registries — opened by the leader
+   *  tab only (WP 4.6); followers receive rebroadcasts instead. */
+  function ensureCoordination() {
+    if (coordinator) return;
+    coordinator = createTabCoordinator({
+      openStream() {
+        source = new EventSource("/events");
+        source.addEventListener("hello", (event) => {
+          // The sidecar's authoritative global unread seeds the folio at
+          // connect time (folder tallies alone would undercount until the
+          // first mail event). `isHello` lets the store skip the refresh
+          // burst — a hello is not a change (Round-2 perf).
+          try {
+            const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
+            coordinator?.broadcastEvent("hello", payload);
+            feedHello(payload);
+          } catch {
+            /* malformed hello — the next mail event re-syncs us */
+          }
+        });
+        source.addEventListener("mail", (event) => {
+          try {
+            const payload = JSON.parse((event as MessageEvent).data) as MailEvent;
+            coordinator?.broadcastEvent("mail", payload);
+            feedMail(payload);
+          } catch {
+            /* a malformed event is dropped; the next one re-syncs us */
+          }
+        });
+        // WP 2.12: the browser owns reconnects (the server sends `retry:`);
+        // the banner only says what is true — down on error, up on every
+        // (re)open. WP 4.6: the leader shares both with the followers.
+        source.onopen = () => {
+          coordinator?.broadcastState(true);
+          feedConnection(true);
+        };
+        source.onerror = () => {
+          coordinator?.broadcastState(false);
+          feedConnection(false);
+        };
+      },
+      closeStream() {
+        source?.close();
+        source = null;
+      },
+      onLedEvent(channel, payload) {
+        if (channel === "hello") feedHello(payload as MailEvent);
+        else feedMail(payload as MailEvent);
+      },
+      onLedState(up) {
+        feedConnection(up);
+      },
+    });
+  }
+
+  /** Joint close: when both registries are empty, this tab leaves the
+   *  election (bye + stream close) — a waiting peer promotes at once. */
+  function maybeDisposeCoordination() {
+    if (listeners.size === 0 && connectionListeners.size === 0) {
+      coordinator?.dispose();
+      coordinator = null;
+      source = null;
+    }
   }
 
   /* ---- Stage 2: read-for-export (.eml source, attachment bytes) ---- */
@@ -1006,15 +1087,36 @@ export function createRealBackend(): MailBackend {
             userVisibleOnly: true,
             applicationServerKey: urlBase64ToUint8Array(key),
           }));
+        // WP 4.3: the opt-in rich flag rides the subscribe POST — the
+        // sidecar stores it on the record (re-subscribing refreshes it).
+        const rich = useSettingsStore().richPush;
         const response = await fetch("/push/subscribe", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(subscription.toJSON()),
+          body: JSON.stringify({ ...subscription.toJSON(), rich }),
         });
         if (!response.ok) return "error";
         return "subscribed";
       } catch {
         return "error";
+      }
+    },
+
+    /** WP 4.3: refresh the stored record's rich flag by re-POSTing the
+     *  existing subscription (the record rewrite is the refresh). */
+    async setRich(rich: boolean) {
+      try {
+        const registration = await navigator.serviceWorker.getRegistration();
+        const subscription = await registration?.pushManager.getSubscription();
+        if (!subscription) return false; // nothing stored — enable() posts the flag
+        const response = await fetch("/push/subscribe", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ...subscription.toJSON(), rich }),
+        });
+        return response.ok;
+      } catch {
+        return false;
       }
     },
 
@@ -1135,6 +1237,15 @@ export function createRealBackend(): MailBackend {
     },
 
     async getMessage(id, folderPath) {
+      // WP 4.5: with the offline opt-in, bodies ride the GET route the
+      // workbox runtime cache intercepts (CacheFirst) — opened records
+      // replay offline. The payload is the addon's as received; mapping
+      // and sanitization stay client-side. Any cache-path failure falls
+      // back to the POST proxy below.
+      if (useSettingsStore().offlineBodyCache) {
+        const cached = await fetchMessagePayload(folderPath, id);
+        if (cached) return mapDetail(cached);
+      }
       // HTML bodies come through raw (bodyIsHtml → bodyFormat "html") so the
       // reader's sanitizer can see remote images for the consent gate — the
       // server-side markdown conversion silently drops them.
@@ -1181,7 +1292,21 @@ export function createRealBackend(): MailBackend {
 
     async getMessageBodyChunk(id, folderPath, offset): Promise<BodyChunk> {
       // Same format as getMessage (html) so continuation chunks splice into
-      // the cached body without a format seam.
+      // the cached body without a format seam. WP 4.5: the cached route
+      // carries the offset as a query param when the offline opt-in is on.
+      if (useSettingsStore().offlineBodyCache) {
+        const cached = await fetchMessagePayload(folderPath, id, offset);
+        if (cached) {
+          return {
+            text: stripContentMarkers(str(cached.body)),
+            nextBodyOffset:
+              typeof cached.nextBodyOffset === "number" && cached.nextBodyOffset > offset
+                ? cached.nextBodyOffset
+                : undefined,
+            bodyTruncated: bool(cached.bodyTruncated),
+          };
+        }
+      }
       const data = await call<Record<string, unknown>>("getMessage", {
         messageId: id,
         folderPath,
@@ -1579,39 +1704,63 @@ export function createRealBackend(): MailBackend {
       return (await response.json()) as HealthInfo;
     },
 
+    /** WP 4.7: the sidecar's answer-cache stats (GET /api/cache — tool
+     *  names + ages, no payloads). Null on any failure: the widget hides
+     *  rather than guessing. */
+    async getCacheSnapshot() {
+      try {
+        const response = await fetch("/api/cache");
+        const payload = (await response.json()) as {
+          ok?: boolean;
+          size?: unknown;
+          entries?: unknown;
+        };
+        if (!payload.ok) return null;
+        const entries = Array.isArray(payload.entries)
+          ? payload.entries
+              .filter((e): e is Record<string, unknown> => typeof e === "object" && e !== null)
+              .filter((e) => typeof e.tool === "string" && typeof e.ageMs === "number")
+              .map((e) => ({ tool: e.tool as string, ageMs: e.ageMs as number }))
+          : [];
+        return {
+          size: typeof payload.size === "number" ? payload.size : entries.length,
+          entries,
+        };
+      } catch {
+        return null;
+      }
+    },
+
     onMailEvent(callback: MailEventCallback) {
       listeners.add(callback);
-      ensureSource();
+      ensureCoordination();
       return () => {
         listeners.delete(callback);
         // WP 2.12: the stream closes only when BOTH registries are empty —
         // a live connection listener must neither leak the source nor see
-        // it closed under its feet.
-        if (listeners.size === 0 && connectionListeners.size === 0 && source) {
-          source.close();
-          source = null;
-        }
+        // it closed under its feet. WP 4.6: the closer also LEAVES the
+        // election, so a waiting peer tab promotes immediately.
+        maybeDisposeCoordination();
       };
     },
 
     /** WP 2.12: honest connection state. Shares the mail EventSource (one
-     *  stream, two registries, joint close condition above). */
+     *  stream, two registries, joint close condition above) — and, since
+     *  WP 4.6, the leader election around it. */
     onConnectionChange(cb: (up: boolean) => void) {
       connectionListeners.add(cb);
-      ensureSource();
+      ensureCoordination();
       return () => {
         connectionListeners.delete(cb);
-        if (listeners.size === 0 && connectionListeners.size === 0 && source) {
-          source.close();
-          source = null;
-        }
+        maybeDisposeCoordination();
       };
     },
 
     push,
 
     dispose() {
-      source?.close();
+      coordinator?.dispose();
+      coordinator = null;
       source = null;
       listeners.clear();
       connectionListeners.clear();

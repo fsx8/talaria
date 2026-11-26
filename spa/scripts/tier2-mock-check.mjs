@@ -63,9 +63,30 @@ async function clickMailRow(p) {
   return false;
 }
 
-/** Fire the WP 2.11 mock arrival through the real module export. */
-function fireArrival(p) {
-  return p.evaluate(() => import("/src/api/index.ts").then((m) => m.fireMockArrival()));
+/** Resolve an app module's URL through the app's OWN graph: after an HMR
+ *  invalidation the dev server serves the graph with ?t=<ms> specifiers,
+ *  and a bare import would create a SECOND module instance whose module
+ *  state the app never sees (learned live: the WP 2.11 arrival trigger
+ *  fired into an orphaned instance and the register never moved). */
+async function appModuleUrl(p, modulePath, importerPath) {
+  return p.evaluate(
+    async ({ modulePath: mod, importerPath: imp }) => {
+      const src = await fetch(imp).then((r) => r.text()).catch(() => "");
+      const stamp = src.match(new RegExp(mod.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\?t=(\\d+)"))?.[1];
+      return `${mod}${stamp ? `?t=${stamp}` : ""}`;
+    },
+    { modulePath, importerPath },
+  );
+}
+
+/** Fire the WP 2.11 mock arrival through the real module export. WP 4.2:
+ *  `{ scoped: true }` announces the arrival with its journal scope. */
+async function fireArrival(p, options = {}) {
+  const url = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  return p.evaluate(
+    async ({ url, options }) => import(/* @vite-ignore */ url).then((m) => m.fireMockArrival(options)),
+    { url, options },
+  );
 }
 
 /* ================================================================ *
@@ -170,7 +191,14 @@ function fireArrival(p) {
     return box.top >= 0 && box.bottom <= window.innerHeight + 2;
   });
 
-  // loadMore keeps the register stable (dividers re-group, keys intact)
+  // loadMore keeps the register stable (dividers re-group, keys intact).
+  // The first divider is captured BEFORE the scroll and compared after —
+  // the old "first divider must be Today" reading raced the mock's 45 s
+  // scheduled arrival (only that arrival puts a Today row in the Inbox
+  // scope this block runs under; faster runs read before it fires).
+  const dividersBeforeLoad = await p.$$eval('[data-testid="date-divider"]', (els) =>
+    els.map((el) => el.textContent?.trim()),
+  );
   await p.evaluate(() => {
     const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
     scroller?.dispatchEvent(new Event("scroll"));
@@ -179,7 +207,11 @@ function fireArrival(p) {
   });
   await p.waitForTimeout(2_000);
   result.steps["2.3.dividersAfterLoadMore"] = await p.$$eval('[data-testid="date-divider"]', (els) => els.length);
-  result.steps["2.3.firstDividerStillToday"] = ((await p.$$eval('[data-testid="date-divider"]', (els) => els[0]?.textContent ?? "")) ?? "").trim().startsWith("Today");
+  const dividersAfterLoad = await p.$$eval('[data-testid="date-divider"]', (els) =>
+    els.map((el) => el.textContent?.trim()),
+  );
+  result.steps["2.3.firstDividerStillToday"] =
+    dividersAfterLoad.length > 0 && dividersAfterLoad[0] === dividersBeforeLoad[0];
 
   // back to the top for the chips check
   await p.locator("aside button", { hasText: "All mail" }).first().click();
@@ -674,6 +706,176 @@ function fireArrival(p) {
   await p.waitForTimeout(900);
   result.steps["2.20.verticalNoAction"] = (await p.$$eval(".toast", (els) => els.length)) === rowsBeforeVertical;
   await p.screenshot({ path: join(SHOTS, "220-swipe.png") });
+  await ctx.close();
+}
+
+/* ---- Tier 4 WP 4.6: multi-tab leader election ----
+ * Two pages (one browser context = two tabs on one origin) each start a
+ * TabCoordinator over the real module with fast heartbeats and a fake
+ * stream, on a PRIVATE channel id (the running apps on these pages hold
+ * their own coordinators on "talaria" — the harness election must not
+ * mix with them). Invariants: exactly one leader / exactly one open
+ * stream; the leader's rebroadcast reaches the follower; closing the
+ * leader's page promotes the survivor exactly once. The module URL is
+ * resolved through the app's graph (HMR ?t stamps — see stage2's WP 4.4
+ * block for the same trick). */
+{
+  const { ctx, p: page } = await newPage();
+  const coordUrl = await appModuleUrl(page, "/src/api/tab-coordination.ts", "/src/api/real-backend.ts");
+  const page2 = await ctx.newPage();
+  await page2.goto(BASE, { waitUntil: "domcontentloaded" });
+  await page2.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  for (const p of [page, page2]) {
+    await p.evaluate(async ({ url }) => {
+      const mod = await import(/* @vite-ignore */ url);
+      window.__tab = { role: "?", streamOpen: false, opens: 0, closes: 0, events: [] };
+      window.__coord = mod.createTabCoordinator(
+        {
+          openStream() {
+            window.__tab.opens += 1;
+            window.__tab.streamOpen = true;
+          },
+          closeStream() {
+            window.__tab.closes += 1;
+            window.__tab.streamOpen = false;
+          },
+          onLedEvent(channel, payload) {
+            window.__tab.events.push(`${channel}:${payload?.unread ?? "?"}`);
+          },
+          onLedState() {},
+          onRoleChange(role) {
+            window.__tab.role = role;
+          },
+        },
+        { channelId: "talaria-harness-46", heartbeatMs: 200, staleMs: 600 },
+      );
+    }, { url: coordUrl });
+  }
+  await page.waitForTimeout(1_400); // settle: several heartbeat rounds
+  const a = await page.evaluate(() => ({ ...window.__tab }));
+  const b = await page2.evaluate(() => ({ ...window.__tab }));
+  result.steps["4.6.exactlyOneLeader"] = (a.role === "leader") !== (b.role === "leader");
+  result.steps["4.6.exactlyOneStream"] = (a.streamOpen ? 1 : 0) + (b.streamOpen ? 1 : 0) === 1;
+  // the leader's rebroadcast reaches the follower
+  const [leaderPage, followerPage] = a.role === "leader" ? [page, page2] : [page2, page];
+  const followerBefore = await followerPage.evaluate(() => window.__tab.events.length);
+  await leaderPage.evaluate(() => window.__coord.broadcastEvent("mail", { unread: 12, previous: 11, ts: "t" }));
+  await page.waitForTimeout(400);
+  result.steps["4.6.rebroadcastReachesFollower"] = await followerPage.evaluate(
+    (before) => window.__tab.events.includes("mail:12") && window.__tab.events.length > before,
+    followerBefore,
+  );
+  // kill the leader page → the survivor promotes (a hard close may skip
+  // the bye; the stale prune is the backstop)
+  const survivor = leaderPage === page ? page2 : page;
+  await leaderPage.close();
+  await survivor.waitForFunction(() => window.__tab.role === "leader", { timeout: 6_000 });
+  const s = await survivor.evaluate(() => ({ ...window.__tab }));
+  result.steps["4.6.survivorPromotes"] = s.role === "leader" && s.streamOpen === true;
+  result.steps["4.6.noLeakedStream"] = s.closes === s.opens - 1;
+  await survivor.evaluate(() => window.__coord.dispose());
+  await page2.close();
+  await ctx.close();
+}
+
+/* ---- Tier 4 WP 4.2: journal-ready scoped refresh ----
+ * The mock announces arrivals WITH their journal scope ({scoped: true});
+ * spies on the backend's reads prove the decision: a disjoint scoped
+ * arrival patches the tallies WITHOUT re-running the register query, an
+ * overlapping one re-runs it, an unscoped one keeps today's full
+ * behavior. (One browser context per block — fresh localStorage.) */
+{
+  const { ctx, p: page } = await newPage();
+  // settle the boot (its own query + the demo hello's tally refresh must
+  // be done before the spies snapshot their baseline)
+  await page.waitForTimeout(1_600);
+  const apiUrl = await appModuleUrl(page, "/src/api/index.ts", "/src/App.vue");
+  await page.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    window.__spies = { searches: 0, folders: 0 };
+    const os = b.searchMessages.bind(b);
+    const of = b.listFolders.bind(b);
+    b.searchMessages = async (q) => {
+      window.__spies.searches += 1;
+      return os(q);
+    };
+    b.listFolders = async (a) => {
+      window.__spies.folders += 1;
+      return of(a);
+    };
+  }, { url: apiUrl });
+  const counts = () => page.evaluate(() => ({ ...window.__spies }));
+
+  // baseline: an UNSCOPED arrival refreshes register + tallies (today)
+  const c0 = await counts();
+  await fireArrival(page);
+  await page.waitForTimeout(2_600);
+  const c1 = await counts();
+  result.steps["4.2.unscopedRefreshes"] = c1.searches === c0.searches + 1 && c1.folders >= c0.folders + 1;
+
+  // scope the register to Sent — the arrival lands in account1's Inbox
+  await page.locator("aside button", { hasText: "Sent" }).first().click();
+  await page.waitForTimeout(1_400);
+  const c2 = await counts();
+  await fireArrival(page, { scoped: true });
+  await page.waitForTimeout(2_600);
+  const c3 = await counts();
+  result.steps["4.2.disjointSkipsQuery"] = c3.searches === c2.searches;
+  result.steps["4.2.disjointPatchesTallies"] = c3.folders === c2.folders + 1;
+
+  // scope to Inbox — the scoped arrival overlaps → the query re-runs
+  await page.locator("aside button", { hasText: "Inbox" }).first().click();
+  await page.waitForTimeout(1_400);
+  const c4 = await counts();
+  await fireArrival(page, { scoped: true });
+  await page.waitForTimeout(2_600);
+  const c5 = await counts();
+  result.steps["4.2.overlapRerunsQuery"] = c5.searches === c4.searches + 1;
+  await ctx.close();
+}
+
+/* ---- Tier 4 WP 4.3: push enrichment copy + deep-link routing ----
+ * The REAL push-sw.js executes in the page with a self shim; the copy
+ * branches are asserted against synthesized payloads (rich, count-only,
+ * zero, garbage — missing fields must never crash). The rich-push
+ * settings toggle is a push-capable-backend surface — honestly hidden
+ * in mock mode (the mock has no push). */
+{
+  const { ctx, p: page } = await newPage();
+  const swSource = await page.evaluate(async () => (await fetch("/push-sw.js")).text());
+  const displays = await page.evaluate(
+    ({ src, payloads }) => {
+      const fakeSelf = { addEventListener() {}, __talariaPushDisplay: null, navigator: {} };
+      new Function("self", src)(fakeSelf);
+      if (typeof fakeSelf.__talariaPushDisplay !== "function") return null;
+      return payloads.map((p) => fakeSelf.__talariaPushDisplay(p));
+    },
+    {
+      src: swSource,
+      payloads: [
+        { unread: 4, ts: "t", sender: "Zeynep Aydın", subject: "Druckfreigabe für die Banner", url: "/f/tok12345/m-9" },
+        { unread: 4, ts: "t" },
+        { unread: 0, ts: "t" },
+        { sender: 5, subject: null, url: "https://evil.example" },
+      ],
+    },
+  );
+  result.steps["4.3.swDisplayExposed"] = Array.isArray(displays) && displays.length === 4;
+  result.steps["4.3.richCopy"] =
+    displays?.[0]?.body === "Zeynep Aydın — Druckfreigabe für die Banner" &&
+    displays?.[0]?.url === "/f/tok12345/m-9" &&
+    displays?.[0]?.title === "Talaria — 4 unread";
+  result.steps["4.3.countOnlyCopy"] = displays?.[1]?.body === "New mail arrived in the register";
+  result.steps["4.3.zeroCopy"] = displays?.[2]?.body === "The register was updated";
+  result.steps["4.3.garbageSafe"] =
+    displays?.[3]?.body === "The register was updated" && displays?.[3]?.url === null;
+  result.steps["4.3.swRoutes"] =
+    swSource.includes("focused.navigate") &&
+    swSource.includes("talaria-navigate") &&
+    swSource.includes("setAppBadge");
+  result.steps["4.3.mockHidesRichToggle"] =
+    (await page.$$eval('[data-testid="rich-push-toggle"]', (els) => els.length)) === 0;
   await ctx.close();
 }
 

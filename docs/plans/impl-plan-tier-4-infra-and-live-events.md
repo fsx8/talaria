@@ -345,10 +345,22 @@ sidecars → re-run level 3.
 
 - 4.1: upstream the journal into commonpost's tool surface, or ship a
   sibling experiment endpoint? (Recommend: upstream first.)
+  **RESOLVED FOR THIS TIER (owner decision 2026-11-25, fallback-only):
+  the addon-side port is DEFERRED** — the sidecar journal client landed
+  with automatic fallback (probe → absent is cached for the process
+  lifetime; today's 60 s poll continues; `hello` gains `journal: true`
+  only when live). The pending port step (patch-against-0.26.1 +
+  install checklist) lives in `docs/local/ops-notes-tier4.md`.
 - 4.1: reconciliation tick once the journal works — 5 min, or drop the poll
-  and trust reconnect replay?
+  and trust reconnect replay? (Landed: 5 min while the journal is live,
+  60 s otherwise.)
 - 4.2: is the per-account probe intermediate worth building at all if 4.1 is
-  near, or is it a throwaway?
+  near, or is it a throwaway? **RESOLVED (owner decision 2026-11-25):
+  SKIPPED** — owner usage (occasional sessions + manual Sync now) makes
+  it unnecessary; the plan's own open question flagged it as a possible
+  throwaway once 4.1 exists. Real scopes ship journal-ready instead
+  (flushWhere + the `changed` payload), exercised in vitest + the mock
+  harness with synthetic scoped events.
 - 4.3: desktop-only deep links, or phone cold-start routing too? (Affects
   Tier 2 routing design.)
 - 4.5: acceptable on shared computers, or should the opt-in default differ

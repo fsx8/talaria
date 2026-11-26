@@ -1,6 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { countArgs, dateRangeToArgs, floorToHour, searchArgs } from "../src/api/real-backend";
+import {
+  countArgs,
+  dateRangeToArgs,
+  floorToHour,
+  recentQueryArguments,
+  searchArgs,
+  typedQueryStartDate,
+} from "../src/api/real-backend";
 import { createMockBackend } from "../src/api/mock-backend";
+// WP 4.4: THE sync enforcement — the sidecar's pure module is imported
+// directly (plain ESM outside vitest's root; the constraint is "no import
+// side effects", and recent-query.js has none — never import index.js,
+// whose module scope fails fast).
+import { RECENT_ROW_FIELDS, recentQueryArgs, recentStartDate } from "../../sidecar/src/recent-query.js";
 
 /** WP 1.3/1.8: the pure arg builders. The frozen-formula tripwire guards
  *  the cache-key contract: the default view's startDate MUST keep matching
@@ -124,5 +136,78 @@ describe("mock countMessages (WP 1.8 mock parity)", () => {
     const scoped = await backend.countMessages({ text: "Rechnung" });
     expect(scoped.count).toBeLessThan(counted.count);
     expect(scoped.count).toBeGreaterThan(0);
+  });
+});
+
+/* ---- WP 4.4: the enforced sync invariant + the scoped fast path ---- */
+
+describe("the startDate sync invariant (WP 4.4, computed values)", () => {
+  it("sidecar recentStartDate and SPA recentQueryArguments agree exactly", () => {
+    // Two independent sources of truth, one formula: equality at a fixed
+    // instant (± the hour floor they share) is the contract. The sides
+    // differ in shape/number formatting, so only computed values compare.
+    for (const now of [Date.parse("2026-01-01T00:07:00.000Z"), Date.parse("2026-06-15T23:58:12.000Z"), Date.now()]) {
+      expect(recentStartDate(now)).toBe(recentQueryArguments(now));
+    }
+  });
+
+  it("sidecar recentQueryArgs fields equal the SPA default-view fields", () => {
+    const sidecar = recentQueryArgs();
+    const spa = searchArgs({ text: "", maxResults: 50, offset: 0 });
+    expect(sidecar.fields).toEqual(spa.fields);
+    expect(sidecar.fields).toEqual([...RECENT_ROW_FIELDS]);
+  });
+
+  it("the whole sidecar arg object equals the SPA default-view args", () => {
+    // Same hour → identical cache keys (the existing tripwire above pins
+    // the SPA shape; this pins the sidecar side to the same shape).
+    const sidecar = recentQueryArgs();
+    const spa = searchArgs({ text: "", maxResults: 50, offset: 0 });
+    expect(sidecar.query).toBe(spa.query);
+    expect(sidecar.maxResults).toBe(spa.maxResults);
+    expect(sidecar.offset).toBe(spa.offset);
+    expect(sidecar.startDate).toBe(spa.startDate);
+  });
+});
+
+describe("typed-query bounds + scoped fast path (WP 4.4)", () => {
+  it("an unscoped typed query carries the wide hour-floored bound", () => {
+    const args = searchArgs({ text: "invoice" });
+    expect(args.startDate).toBe(typedQueryStartDate());
+    expect(args.scopeFolder).toBeUndefined();
+    // Wide = much further back than the default view's 14 days.
+    expect(Date.parse(String(args.startDate))).toBeLessThan(
+      Date.parse(recentQueryArguments()),
+    );
+    // Stable within the hour (same rule as the default view).
+    expect(typedQueryStartDate(Date.parse("2026-11-25T10:07:00.000Z"))).toBe("2025-11-25T10:00:00.000Z");
+  });
+
+  it("a scoped typed query carries folderPath and NO bound (folder walks are cheap)", () => {
+    const args = searchArgs({ text: "invoice", scopeFolder: "imap://demo/Inbox" });
+    expect(args.folderPath).toBe("imap://demo/Inbox");
+    expect(args.startDate).toBeUndefined();
+    expect(args.query).toBe("invoice");
+  });
+
+  it("an explicit date range always wins over the wide bound", () => {
+    const args = searchArgs({ text: "invoice", dateRange: "7d" });
+    expect(args.startDate).toBe(dateRangeToArgs("7d").startDate);
+    const all = searchArgs({ text: "invoice", dateRange: "all" });
+    expect(all.startDate).toBeUndefined();
+  });
+
+  it("the default view keeps the frozen 14-day formula (unchanged)", () => {
+    const args = searchArgs({ text: "" });
+    expect(args.startDate).toBe(recentQueryArguments());
+    expect(Object.keys(args).sort()).toEqual(["fields", "maxResults", "offset", "query", "startDate"]);
+  });
+
+  it("countArgs inherits the same bound logic (consistent counts)", () => {
+    const unscoped = countArgs({ text: "invoice" });
+    expect(unscoped.startDate).toBe(typedQueryStartDate());
+    const scoped = countArgs({ text: "invoice", scopeFolder: "imap://demo/Inbox" });
+    expect(scoped.folderPath).toBe("imap://demo/Inbox");
+    expect(scoped.startDate).toBeUndefined();
   });
 });

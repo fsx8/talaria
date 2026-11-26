@@ -13,6 +13,8 @@
 import type { AttachmentPayload, ComposeTarget, CreateFolderResult, DraftFields, DraftResult, MailBackend, MessageHeaders, MessagePatch, MessageRef, MessageSource, Recipient, SavedSearchCondition, SendFields, UpdateResult } from "./backend-interface";
 import { ACCOUNT_PALETTE_SIZE, parseUnsubscribeInfo } from "./real-backend";
 import { base64ToBytes } from "./mime";
+import { fetchMessagePayload } from "./body-cache";
+import { useSettingsStore } from "../stores/settings";
 import type {
   Account,
   AttachmentInfo,
@@ -1245,13 +1247,14 @@ const FORBIDDEN_TOOLS = new Set(["displayMessage", "deleteFolder", "renameFolder
 /** WP 2.11: the live backend's arrival trigger lives here so the harnesses
  *  can fire a demo arrival deterministically (45 s/120 s timers are too
  *  slow and too flaky). A real exported trigger — importable, testable —
- *  never a window shim. */
-const mockArrivalTriggers: Array<() => void> = [];
+ *  never a window shim. WP 4.2: `{ scoped: true }` announces the arrival
+ *  WITH its journal scope (the real journal always does). */
+const mockArrivalTriggers: Array<(options?: { scoped?: boolean }) => void> = [];
 
 /** Fire one demo arrival on the current mock backend. No-op when no mock
  *  backend has been created yet. */
-export function __talariaMockArrive(): void {
-  for (const trigger of mockArrivalTriggers) trigger();
+export function __talariaMockArrive(options?: { scoped?: boolean }): void {
+  for (const trigger of mockArrivalTriggers) trigger(options);
 }
 
 export interface MockBackendOptions {
@@ -1348,8 +1351,9 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
    *  scheduled and the harness-triggered arrivals reach every listener). */
   const mailListeners = new Set<MailEventCallback>();
 
-  /** Inject one demo arrival into the register and announce it. */
-  function fireArrival(seed: { subject: string; author: string; accountId: string }) {
+  /** Inject one demo arrival into the register and announce it. WP 4.2:
+   *  `scoped` rides the journal scope of the arrival's folder. */
+  function fireArrival(seed: { subject: string; author: string; accountId: string; scoped?: boolean }) {
     const account = compiled.accounts.find((a) => a.id === seed.accountId);
     const inbox = compiled.folders.find((f) => f.accountId === seed.accountId && f.kind === "inbox");
     if (!account || !inbox) return;
@@ -1381,7 +1385,12 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
     inbox.total += 1;
     inbox.unread += 1;
     const unread = countUnread();
-    const event: MailEvent = { unread, previous: lastUnread, ts: new Date().toISOString() };
+    const event: MailEvent = {
+      unread,
+      previous: lastUnread,
+      ts: new Date().toISOString(),
+      ...(seed.scoped ? { changed: [{ accountId: seed.accountId, folderPath: inbox.path }] } : {}),
+    };
     lastUnread = unread;
     for (const listener of mailListeners) listener(event);
   }
@@ -1389,11 +1398,12 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
   /** WP 2.11: the harness trigger registry — last backend wins (one app
    *  instance per run). */
   mockArrivalTriggers.length = 0;
-  mockArrivalTriggers.push(() => {
+  mockArrivalTriggers.push((options?: { scoped?: boolean }) => {
     fireArrival({
       subject: "[wernerstudio/atelier-api] Zeynep merged PR #412 into main",
       author: "GitHub <notifications@github.com>",
       accountId: "account1",
+      scoped: options?.scoped === true,
     });
   });
 
@@ -1756,6 +1766,39 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
     },
 
     async getMessage(id, folderPath) {
+      // WP 4.5: the honest equivalent of the real transport switch — in
+      // the PREVIEW build (production bundle over demo data) the body
+      // rides the GET route, exercising the workbox runtime cache exactly
+      // as production does. Dev harnesses keep the in-memory register:
+      // dev has no service worker, and the dev /api proxy must never see
+      // demo ids.
+      if (useSettingsStore().offlineBodyCache && import.meta.env.PROD) {
+        const cached = await fetchMessagePayload(folderPath, id);
+        if (cached) {
+          const text = (value: unknown, fallback = ""): string =>
+            typeof value === "string" ? value : fallback;
+          return {
+            id: text(cached.id) || id,
+            folderPath: text(cached.folderPath) || folderPath,
+            subject: text(cached.subject, "(no subject)"),
+            author: text(cached.author),
+            recipients: text(cached.recipients),
+            ccList: text(cached.ccList),
+            date: text(cached.date),
+            tags: Array.isArray(cached.tags)
+              ? cached.tags.filter((t): t is string => typeof t === "string")
+              : [],
+            body: text(cached.body),
+            bodyFormat: cached.bodyIsHtml === true ? ("html" as const) : ("markdown" as const),
+            attachments: [],
+            authentication: undefined,
+            bodyTruncated: cached.bodyTruncated === true,
+            ...(typeof cached.nextBodyOffset === "number" && cached.nextBodyOffset > 0
+              ? { nextBodyOffset: cached.nextBodyOffset }
+              : {}),
+          } satisfies MessageDetail;
+        }
+      }
       const row = compiled.messages.get(id);
       if (!row || row.summary.folderPath !== folderPath) {
         throw new Error("Message not found in the demo register.");
@@ -2351,10 +2394,28 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
       };
     },
 
+    /** WP 4.7: the honest equivalent of the sidecar's answer-cache stats —
+     *  the demo register computes every answer in memory and caches
+     *  nothing, so the snapshot is truthfully empty. */
+    async getCacheSnapshot() {
+      return { size: 0, entries: [] };
+    },
+
     onMailEvent(callback: MailEventCallback) {
       // WP 2.11: the listeners live in a set at the backend level so the
       // demo arrivals (scheduled AND harness-triggered) reach them all.
       mailListeners.add(callback);
+      // WP 4.7: the honest equivalent of the real backend's connect-time
+      // hello — one seed announcing the simulated feed cadence, so the
+      // feed-status line renders with the same shape in both modes.
+      const unread = countUnread();
+      callback({
+        unread,
+        previous: unread,
+        ts: new Date().toISOString(),
+        isHello: true,
+        pollMs: 60_000,
+      });
       // Two scheduled demo arrivals make the folio flip observable in dev.
       const timers: ReturnType<typeof setTimeout>[] = [
         setTimeout(() => {

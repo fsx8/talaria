@@ -16,6 +16,7 @@ import type {
   BackendKind,
   BootstrapData,
   CalendarInfo,
+  CacheSnapshotInfo,
   ContactDetail,
   ContactSearchResult,
   EventInfo,
@@ -247,6 +248,11 @@ export interface PushBackend {
   enable(): Promise<"subscribed" | "denied" | "error">;
   /** Unsubscribe in the browser and drop the record server-side. */
   disable(): Promise<void>;
+  /** WP 4.3: refresh the stored record's rich flag (re-POST of the
+   *  existing subscription). False when there is nothing to refresh —
+   *  the next enable() posts the flag anyway. Optional (feature-detect:
+   *  mock mode has no push surface at all). */
+  setRich?(rich: boolean): Promise<boolean>;
 }
 
 /** WP 1.9: the "new since last visit" digest query — same rows/envelope as
@@ -388,7 +394,11 @@ export interface MailBackend {
    *  app's one confirm dialog, offered ONLY when the register is scoped
    *  to that folder. The backend maps the folder kind onto the tool. */
   emptyFolder?(folderPath: string): Promise<{ ok: boolean }>;
-  getHealth(): Promise<HealthInfo>;
+   getHealth(): Promise<HealthInfo>;
+  /** WP 4.7: the sidecar's answer-cache stats (no payloads) for the
+   *  Settings About widget. Optional — consumers feature-detect and hide
+   *  the widget where the backend doesn't answer. */
+  getCacheSnapshot?(): Promise<CacheSnapshotInfo | null>;
   /** Subscribe to new-mail events; returns an unsubscribe function. */
   onMailEvent(callback: MailEventCallback): () => void;
   /** WP 2.12: honest connection state for the live-update stream —

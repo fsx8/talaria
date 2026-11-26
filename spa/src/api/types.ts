@@ -213,6 +213,21 @@ export interface MailEvent {
   previous: number;
   ts: string;
   isHello?: boolean;
+  /** WP 4.7: the sidecar's poll cadence from the `hello` seed — drives the
+   *  honest feed-status line (rail footer + Settings). Absent = unknown. */
+  pollMs?: number;
+  /** WP 4.7: the sidecar's last poll error (`hello`); null = healthy. */
+  pollError?: string | null;
+  /** WP 4.2: the journal's changed scopes when known — absent means
+   *  "scope unknown" and keeps today's whole-scope refresh behavior. */
+  changed?: Array<{ accountId: string; folderPath: string }>;
+}
+
+/** WP 4.7: the sidecar's answer-cache stats (`GET /api/cache`) — tool names
+ *  and ages only, never payloads. Rendered by the Settings About widget. */
+export interface CacheSnapshotInfo {
+  size: number;
+  entries: Array<{ tool: string; ageMs: number }>;
 }
 
 /** One-call boot payload from `GET /api/bootstrap` (Round-2 perf): the
@@ -236,6 +251,10 @@ export interface HealthInfo {
     serverInfo?: { name?: string; version?: string };
   };
   uptime?: number;
+  /** WP 4.7: sidecar package version (hidden when the sidecar doesn't say). */
+  version?: string;
+  /** WP 4.7: deployed image tag (Docker ARG → ENV; hidden when absent). */
+  imageTag?: string;
 }
 
 /** A synthetic demo arrival announced by the mock backend. */

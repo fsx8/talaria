@@ -73,6 +73,25 @@ function shot(name) {
 const healthRes = await fetch(`${BASE}/api/health`);
 result.health = { status: healthRes.status, body: await healthRes.json() };
 
+// ---- 0b. WP 4.7: ops/status honesty — the health answer's shape and the
+// Settings surfaces that render it (feed status, cache widget, version).
+// Asserting SHAPE, not values (latencies and cache contents vary).
+result.opsStatus = {};
+result.opsStatus.healthVersion = /^\d+\.\d+\.\d+/.test(String(result.health.body?.version ?? ""));
+result.opsStatus.healthImageTag = typeof result.health.body?.imageTag === "string" && result.health.body.imageTag.length > 0;
+result.opsStatus.cacheAnswer = null;
+try {
+  const cacheRes = await fetch(`${BASE}/api/cache`);
+  const cacheJson = await cacheRes.json();
+  result.opsStatus.cacheAnswer =
+    cacheJson?.ok === true &&
+    typeof cacheJson.size === "number" &&
+    Array.isArray(cacheJson.entries) &&
+    cacheJson.entries.every((e) => typeof e.tool === "string" && typeof e.ageMs === "number");
+} catch (err) {
+  result.errors.push("cache fetch: " + String(err).slice(0, 120));
+}
+
 // ---- 1. deep link /settings (SPA fallback + routed view) ----
 await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('section[aria-label="Settings"] h2');
@@ -160,6 +179,26 @@ await page.locator('.dropdown-content button', { hasText: "Talaria Night" }).cli
 await page.waitForTimeout(300);
 result.themeSwitch.inboxDark = await themeColors();
 await shot("inbox-talaria-dark.png");
+
+// ---- 6.5 WP 4.7: the feed status block + cache widget render against the
+// live sidecar (shape, not values). Scoped to a fresh context so the
+// theme churn above can't interfere.
+{
+  const ctx47 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const p47 = await ctx47.newPage();
+  p47.on("pageerror", (err) => result.errors.push("4.7 pageerror: " + String(err).slice(0, 120)));
+  await p47.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
+  await p47.waitForSelector('[data-testid="feed-status"]', { timeout: 30_000 });
+  await p47.waitForTimeout(600);
+  result.opsStatus.feedStatusText = ((await p47.$eval('[data-testid="feed-status"]', (el) => el.textContent)) ?? "").trim();
+  // the live sidecar's hello announces the 60 s poll cadence
+  result.opsStatus.feedStatusAnnouncesCadence = result.opsStatus.feedStatusText.includes("60 s poll");
+  result.opsStatus.cacheWidgetRenders = await p47.isVisible('[data-testid="cache-widget"]');
+  result.opsStatus.cacheWidgetText = ((await p47.$eval('[data-testid="cache-widget"]', (el) => el.textContent)) ?? "").trim();
+  result.opsStatus.sidecarVersionRow = ((await p47.evaluate(() => document.body.innerText)) ?? "").includes("Sidecar");
+  result.opsStatus.railFeedLine = await p47.isVisible('aside [data-testid="feed-line"]');
+  await ctx47.close();
+}
 
 // ---- 7. mobile settings ----
 const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } });
