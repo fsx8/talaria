@@ -11,6 +11,7 @@ import MoveMenu from "./MoveMenu.vue";
 import { byteSize, clockTime, dayMonthFormat, initials, parseAddress } from "../composables/format";
 import type { MessageDetail } from "../api/types";
 import type { MessageRef } from "../api/backend-interface";
+import { useDelayedFlag } from "../composables/pending";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
@@ -27,6 +28,12 @@ import { useMailStore } from "../stores/mail";
 const mail = useMailStore();
 const accounts = useAccountsStore();
 const compose = useComposeStore();
+
+/* The pending vocabulary: the transcript's skeleton is earned (a cached,
+ * instant thread never flashes one), and the section itself now renders
+ * while the fetch walks — a slow conversation reads as pending lines
+ * instead of popping into the sheet later (composables/pending.ts). */
+const threadPending = useDelayedFlag(() => mail.threadLoading);
 
 const openIds = ref<Set<string>>(new Set());
 
@@ -131,12 +138,18 @@ function listStamp(iso: string): string {
 </script>
 
 <template>
-  <section v-if="mail.threadSummaries.length > 1 || mail.threadError" class="mt-6 border-t border-base-300 pt-3" aria-label="Conversation">
+  <section
+    v-if="mail.threadSummaries.length > 1 || mail.threadError || mail.threadLoading"
+    class="mt-6 border-t border-base-300 pt-3"
+    aria-label="Conversation"
+  >
     <div class="flex items-baseline gap-2">
-      <h3 class="text-[12px] font-semibold">
+      <h3 v-if="mail.threadSummaries.length > 0" class="text-[12px] font-semibold">
         Thread · {{ mail.threadSummaries.length }} messages
       </h3>
-      <!-- WP 2.6: reply to the newest member of this conversation -->
+      <h3 v-else class="text-[12px] font-semibold text-base-content/55">Thread</h3>
+      <!-- WP 2.6: reply to the newest member of this conversation
+           (item 5: icon-only; the glyph names it) -->
       <button
         v-if="replyNewestVisible"
         type="button"
@@ -146,9 +159,9 @@ function listStamp(iso: string): string {
         @click="compose.openReplyToThread(false)"
       >
         <IconGlyph name="reply" :size="12" />
-        Reply to newest
       </button>
       <button
+        v-if="mail.threadSummaries.length > 1"
         class="btn btn-ghost btn-xs ml-auto"
         :aria-expanded="allOpen"
         @click="expandAll"
@@ -162,8 +175,8 @@ function listStamp(iso: string): string {
       <button class="underline hover:text-base-content" @click="retryThread">Try again</button>
     </p>
 
-    <!-- loading skeleton -->
-    <div v-else-if="mail.threadLoading && mail.thread.length === 0" class="mt-2 space-y-1.5" aria-hidden="true">
+    <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
+    <div v-else-if="threadPending" class="mt-2 space-y-1.5" aria-hidden="true" data-testid="thread-pending">
       <div v-for="i in 3" :key="i" class="skeleton h-3" :style="{ width: `${50 + ((i * 17) % 40)}%` }" />
       <span class="sr-only">Loading conversation…</span>
     </div>
@@ -267,7 +280,7 @@ function listStamp(iso: string): string {
       </li>
     </ol>
 
-    <p class="agate mt-2">
+    <p v-if="mail.threadSummaries.length > 0" class="agate mt-2">
       The thread spans folders as filed — replies stay where Thunderbird keeps them.
     </p>
   </section>

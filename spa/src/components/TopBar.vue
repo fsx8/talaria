@@ -11,6 +11,7 @@ import SearchOperatorHelp from "./SearchOperatorHelp.vue";
 import ThemeMenu from "./ThemeMenu.vue";
 import { clockTime, groupCount, listDate, senderName } from "../composables/format";
 import { getBackend } from "../api";
+import { useDelayedFlag } from "../composables/pending";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { loadRecentDigest, trackLastVisit } from "../stores/boot";
@@ -193,6 +194,9 @@ function onSearchKeydown(event: KeyboardEvent) {
       return;
     }
   }
+  // Enter COMMITS the search (review fix): the suggest panel closes with
+  // the commit instead of floating over the results.
+  if (event.key === "Enter") closeSuggest();
   if (event.key === "Escape") clearSearch();
 }
 
@@ -235,6 +239,11 @@ const today = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numer
  *  rail. With hidden accounts this is the honest number anyway: the rail
  *  counts visible accounts only. */
 const folioUnread = computed(() => accounts.registerUnread);
+
+/* The pending vocabulary: until the accounts walk lands, the folio shows a
+ * skeleton chip instead of a lying "0" (delayed — a fast sidecar never
+ * flickers it; composables/pending.ts). */
+const folioPending = useDelayedFlag(() => accounts.loading && accounts.accounts.length === 0);
 
 /** The folio flip: the last SSE arrival shows as a stamped correction for a while. */
 const lateEntryVisible = ref(false);
@@ -438,7 +447,16 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             </p>
           </div>
         </details>
+        <!-- folio pending: the tally chip's own shape while the accounts
+             walk runs — never a false "0" -->
         <span
+          v-if="folioPending"
+          class="skeleton h-[26px] w-16 rounded-field"
+          aria-hidden="true"
+          data-testid="folio-pending"
+        />
+        <span
+          v-else-if="accounts.accounts.length > 0"
           class="flex items-center gap-1.5 rounded-field border border-base-300 bg-base-100 px-2 py-1"
           title="Unread across all accounts (Trash and Junk excluded)"
         >

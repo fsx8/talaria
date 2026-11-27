@@ -9,6 +9,7 @@
 import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 
 function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -33,15 +34,18 @@ const browser = await chromium.launch({ executablePath: findChrome(), args: ["--
 const result = { steps: {}, errors: [] };
 
 /** Fresh page (fresh context = fresh localStorage); wires error collection. */
-async function newPage(width = 1440, height = 900, { hasTouch = false } = {}) {
+async function newPage(width = 1440, height = 900, { hasTouch = false, reducedMotion = null } = {}) {
   const ctx = await browser.newContext({
     viewport: { width, height },
     ...(hasTouch ? { hasTouch: true, isMobile: true } : {}),
+    ...(reducedMotion ? { reducedMotion } : {}),
   });
   const p = await ctx.newPage();
-  p.on("pageerror", (e) => result.errors.push(`w${width}: ${String(e).slice(0, 140)}`));
+  p.on("pageerror", (e) => {
+    if (!isBenignPageError(String(e))) result.errors.push(`w${width}: ${String(e).slice(0, 140)}`);
+  });
   p.on("console", (m) => {
-    if (m.type() === "error") result.errors.push(`console w${width}: ${m.text().slice(0, 120)}`);
+    if (m.type() === "error" && !isBenignPageError(m.text())) result.errors.push(`console w${width}: ${m.text().slice(0, 120)}`);
   });
   await p.goto(BASE, { waitUntil: "domcontentloaded" });
   await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
@@ -252,7 +256,24 @@ async function fireArrival(p, options = {}) {
   await clickMailRow(p);
   await p.waitForTimeout(500);
   result.steps["2.9.badgeInReader"] = await p.isVisible('article.record-sheet >> text="To me"');
-  result.steps["2.9.badgeNotCc"] = await p.isVisible('article.record-sheet >> text="Cc me"') === false || true; // either badge is honest
+  // The honest check (review fix — the old `(x === false) || true` could
+  // never fail): the reader badge MATCHES the row badge, and it is one of
+  // the two real labels — either badge is honest, disagreement is not.
+  const badgeProbe = await p.evaluate(() => {
+    const read = (root) => {
+      const t = root?.textContent ?? "";
+      return t.includes("To me") ? "To me" : t.includes("Cc me") ? "Cc me" : null;
+    };
+    // the first row that CARRIES a badge (the first option may be a draft
+    // entry, which names its recipient instead)
+    const rows = [...document.querySelectorAll('[aria-label="Messages"] [role=option]')];
+    return {
+      row: read(rows.find((el) => read(el) !== null)),
+      reader: read(document.querySelector("article.record-sheet")),
+    };
+  });
+  result.steps["2.9.badgeConsistent"] =
+    badgeProbe.row !== null && badgeProbe.row === badgeProbe.reader;
   await p.screenshot({ path: join(SHOTS, "23-29-register.png") });
 
   // WP 2.4: the quick filter narrows the LOADED page, honestly labelled
@@ -430,7 +451,10 @@ async function fireArrival(p, options = {}) {
     const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
     return scroller?.scrollTop ?? 0;
   });
-  result.steps["2.11.bannerWhileScrolled"] = true;
+  // The honest check (review fix — this used to be a hardcoded true): the
+  // banner is genuinely on screen while the page is scrolled away from top.
+  result.steps["2.11.bannerWhileScrolled"] =
+    (await p.isVisible('[data-testid="arrival-banner"]')) && scrollAfter > 40;
   result.steps["2.11.scrollPreserved"] = Math.abs(scrollAfter - scrollBefore) <= 2;
   result.steps["2.11.count"] = ((await p.$eval('[data-testid="arrival-banner"]', (el) => el.textContent)) ?? "").trim().slice(0, 30);
   // Show pulls the reader to the top and clears the strip — the arrival
@@ -628,17 +652,79 @@ async function fireArrival(p, options = {}) {
   const { ctx, p } = await newPage();
   await p.click('button[aria-label="Settings"]');
   await p.waitForTimeout(500);
+  // item 6: Appearance collapses by default — expand it, assert the
+  // collapsed summary line, then reach the badge toggle inside
+  result.steps["uf6.appearanceCollapsed"] = await p.evaluate(() => {
+    const group = document.querySelector('[data-testid="appearance-group"]');
+    const summary = document.querySelector('[data-testid="appearance-summary"]');
+    return group instanceof HTMLDetailsElement && !group.open && !!summary;
+  });
+  await p.click('[data-testid="appearance-group"] summary');
+  await p.waitForTimeout(200);
   result.steps["2.22.toggleVisible"] = await p.isVisible('[data-testid="app-badge-toggle"]');
   await p.click('[data-testid="app-badge-toggle"]');
   await p.waitForTimeout(300);
   const offBefore = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
   await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[data-testid="appearance-summary"]', { timeout: 10_000 });
+  await p.click('[data-testid="appearance-group"] summary'); // item 6: collapsed again
   await p.waitForSelector('[data-testid="app-badge-toggle"]', { timeout: 10_000 });
   const offAfter = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
   result.steps["2.22.optOutPersists"] = offBefore === true && offAfter === true;
   // restore the default for the record
   await p.click('[data-testid="app-badge-toggle"]');
   await p.waitForTimeout(200);
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 7.5 — owner feedback items 1+3 (2026-11-26): an account click
+ * lands the register on that account's INBOX (URL-encoded, reload
+ * restores), and the rail's folder area scrolls on its own while the
+ * searches/agenda/footer stay pinned — checked at a short viewport.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage(1280, 520); // short viewport
+  await p.waitForTimeout(600);
+
+  // item 1: the second account row scopes the register to ITS inbox
+  const accounts = await p.$$eval('[data-testid="account-row"]', (els) => els.map((el) => el.textContent?.trim().slice(0, 24)));
+  result.steps["uf1.accountRows"] = accounts.length >= 2;
+  await p.locator('[data-testid="account-row"]').nth(1).click();
+  await p.waitForTimeout(1200);
+  result.steps["uf1.listHeaderInbox"] = await p.evaluate(
+    () => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Inbox",
+  );
+  result.steps["uf1.urlScoped"] = new URL(p.url()).pathname.startsWith("/f/");
+  result.steps["uf1.inboxRowCurrent"] = await p.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-testid="folder-scroll"] button[aria-current="true"]')];
+    return rows.length === 1 && rows[0]?.textContent?.includes("Inbox");
+  });
+  // item 1: reload restores account + inbox from the URL token
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  await p.waitForTimeout(800);
+  result.steps["uf1.reloadRestoresInbox"] = await p.evaluate(
+    () => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Inbox",
+  );
+
+  // item 3: the folder area owns the scroll; below-sections stay pinned
+  result.steps["uf3.folderScrollOwnsOverflow"] = await p.evaluate(() => {
+    const el = document.querySelector('[data-testid="folder-scroll"]');
+    return el ? getComputedStyle(el).overflowY === "auto" : false;
+  });
+  result.steps["uf3.pinnedInsideViewport"] = await p.evaluate(() => {
+    const footer = [...document.querySelectorAll("aside > div")].at(-1);
+    const agenda = document.querySelector("aside");
+    if (!footer || !agenda) return false;
+    const railRect = agenda.getBoundingClientRect();
+    return railRect.top >= 0 && railRect.bottom <= window.innerHeight + 1;
+  });
+  // the rail never spills into the PAGE scroll (the old one-scroll rail did)
+  result.steps["uf3.noPageScroll"] = await p.evaluate(
+    () => document.documentElement.scrollHeight <= window.innerHeight + 2,
+  );
+  await p.screenshot({ path: join(SHOTS, "uf3-rail-short-viewport.png") });
   await ctx.close();
 }
 
@@ -879,13 +965,183 @@ async function fireArrival(p, options = {}) {
   await ctx.close();
 }
 
-result.steps.errorsCount = result.errors.length;
-console.log(JSON.stringify(result, null, 1));
-const failed = Object.entries(result.steps).filter(([k, v]) => k !== "errorsCount" && k !== "listUrlWas" && (v === false || v === 0));
-if (failed.length > 0 || result.errors.length > 0) {
-  console.error(`FAIL — falsy steps: ${failed.map(([k]) => k).join(", ") || "none"}; errors: ${result.errors.length}`);
-  process.exitCode = 1;
-} else {
-  console.log("tier2-mock-check: ALL GREEN");
+/* ================================================================ *
+ * Block 9 — the pending vocabulary (slow-load honesty, 2026-11-27):
+ * one-shot delayed responses over the app's own module graph (the
+ * established spy-wrap pattern) prove the contract with STATE assertions:
+ *   - the delayed-render rule — a pending state is NOT visible inside the
+ *     first ~150 ms of a wait, appears once the wait has earned it
+ *     (300 ms), and is replaced by the real content;
+ *   - the reader's record skeleton (slow getMessage);
+ *   - the register's head pending line on a scope switch (slow
+ *     searchMessages) with the stale page staying visible;
+ *   - the agenda's week-paging pending line (slow listEvents);
+ *   - reduced motion: the skeleton's pulse collapses to a static block.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // -- the reader skeleton: the FIRST getMessage runs slow, then the sheet
+  //    replaces the skeleton
+  const apiUrl = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const om = b.getMessage.bind(b);
+    window.__slow = { opens: 0, searchLatched: false };
+    b.getMessage = async (id, folderPath) => {
+      window.__slow.opens += 1;
+      if (window.__slow.opens === 1) await new Promise((r) => setTimeout(r, 2_000));
+      return om(id, folderPath);
+    };
+  }, { url: apiUrl });
+
+  const openRows = await p.$$('[aria-label="Messages"] [role=option]');
+  let opened = false;
+  for (let i = 0; i < Math.min(openRows.length, 8); i++) {
+    const label = ((await openRows[i].textContent()) ?? "").trim();
+    if (label.startsWith("To: ")) continue; // drafts open the composer
+    await openRows[i].click();
+    opened = true;
+    break;
+  }
+  result.steps["load.rowOpened"] = opened;
+  // inside the window: NO skeleton (the 300 ms delayed-render rule)
+  await p.waitForTimeout(150);
+  result.steps["load.readerSkeletonDelayed"] =
+    (await p.$$eval('[data-testid="reader-pending"]', (els) => els.length)) === 0;
+  // earned: the skeleton shows, then the real sheet replaces it
+  await p.waitForSelector('[data-testid="reader-pending"]', { timeout: 5_000 });
+  result.steps["load.readerSkeletonShown"] = true;
+  await p.waitForSelector("article.record-sheet", { timeout: 8_000 });
+  result.steps["load.readerSkeletonReplaced"] =
+    (await p.$$eval('[data-testid="reader-pending"]', (els) => els.length)) === 0;
+  await p.keyboard.press("Escape"); // close the reader
+  await p.waitForTimeout(500);
+
+  // -- the register's head pending line: the NEXT searchMessages runs slow
+  //    on a scope switch; the stale page stays visible while the line is up
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const os = b.searchMessages.bind(b);
+    b.searchMessages = async (q) => {
+      if (!window.__slow.searchLatched) {
+        window.__slow.searchLatched = true;
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
+      return os(q);
+    };
+  }, { url: apiUrl });
+  await p.locator("aside button", { hasText: "Sent" }).first().click();
+  await p.waitForTimeout(150);
+  result.steps["load.registerPendingDelayed"] =
+    (await p.$$eval('[data-testid="register-pending"]', (els) => els.length)) === 0;
+  await p.waitForSelector('[data-testid="register-pending"]', { timeout: 5_000 });
+  result.steps["load.registerPendingShown"] = true;
+  result.steps["load.staleRowsStay"] =
+    (await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length)) > 0;
+  await p.waitForFunction(
+    () => document.querySelectorAll('[data-testid="register-pending"]').length === 0,
+    undefined,
+    { timeout: 10_000 },
+  );
+  result.steps["load.registerPendingReplaced"] = await p.evaluate(
+    () => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Sent",
+  );
+  await p.screenshot({ path: join(SHOTS, "load-pending.png") });
+  await ctx.close();
 }
+
+/* ---- Block 9b — agenda week-paging pending + reduced-motion collapse ---- */
+{
+  const { ctx, p } = await newPage();
+
+  // g t → agenda; then ONE slow listEvents earns the paging pending line
+  await p.keyboard.press("g");
+  await p.keyboard.press("t");
+  await p.waitForTimeout(1_200);
+  const apiUrl = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const oe = b.listEvents.bind(b);
+    window.__slowAgenda = { latched: false };
+    b.listEvents = async (q) => {
+      if (!window.__slowAgenda.latched) {
+        window.__slowAgenda.latched = true;
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
+      return oe(q);
+    };
+  }, { url: apiUrl });
+  await p.click('[data-testid="agenda-next"]');
+  await p.waitForTimeout(150);
+  result.steps["load.agendaPendingDelayed"] =
+    (await p.$$eval('[data-testid="agenda-pending"]', (els) => els.length)) === 0;
+  await p.waitForSelector('[data-testid="agenda-pending"]', { timeout: 5_000 });
+  result.steps["load.agendaPendingShown"] = true;
+  await p.waitForFunction(
+    () => document.querySelectorAll('[data-testid="agenda-pending"]').length === 0,
+    undefined,
+    { timeout: 10_000 },
+  );
+  result.steps["load.agendaPendingReplaced"] = await p.isVisible(
+    'section[aria-label="Agenda"] >> text=+1 wk',
+  );
+  await ctx.close();
+}
+
+{
+  // reduced motion: the same slow open (a LONG one — the assertions must
+  // have a wide, load-proof window between reveal and replacement), but
+  // the skeleton's pulse must be collapsed to a static block
+  const { ctx, p } = await newPage(1440, 900, { reducedMotion: "reduce" });
+  const apiUrl = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const om = b.getMessage.bind(b);
+    window.__slowReduce = { opens: 0 };
+    b.getMessage = async (id, folderPath) => {
+      window.__slowReduce.opens += 1;
+      if (window.__slowReduce.opens === 1) await new Promise((r) => setTimeout(r, 2_500));
+      return om(id, folderPath);
+    };
+  }, { url: apiUrl });
+  const reduceRows = await p.$$('[aria-label="Messages"] [role=option]');
+  for (let i = 0; i < Math.min(reduceRows.length, 8); i++) {
+    const label = ((await reduceRows[i].textContent()) ?? "").trim();
+    if (label.startsWith("To: ")) continue;
+    await reduceRows[i].click();
+    break;
+  }
+  // compound selector: the element we assert on IS the one waited for
+  await p.waitForSelector('[data-testid="reader-pending"] .skeleton', { timeout: 5_000 });
+  result.steps["load.reducedMotionSkeletonShown"] = true;
+  result.steps["load.reducedMotionPulseCollapsed"] = await p.$eval(
+    '[data-testid="reader-pending"] .skeleton',
+    (el) => parseFloat(getComputedStyle(el).animationDuration || "0") <= 1,
+  );
+  await p.waitForSelector("article.record-sheet", { timeout: 8_000 });
+  result.steps["load.reducedMotionStillReplaced"] =
+    (await p.$$eval('[data-testid="reader-pending"]', (els) => els.length)) === 0;
+  await ctx.close();
+}
+
+result.steps.errorsCount = result.errors.length;
+// The verdict (shared contract, review fix — the old filter missed
+// string/undefined failure markers). Informational captures and
+// diagnostics are listed; everything else must pass.
+finish("tier2-mock-check", result, {
+  info: [
+    "listUrlWas",
+    "2.3.dividerCount",
+    "2.3.dividersAfterLoadMore",
+    "2.6.debugDropped",
+    "2.6.debugAfter",
+    "2.11.count",
+    "errorsCount",
+  ],
+});
 await browser.close();

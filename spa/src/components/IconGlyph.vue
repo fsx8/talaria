@@ -40,6 +40,10 @@ export type IconName =
   | "repeat"
   | "gear"
   | "check"
+  | "check-square"
+  | "file-text"
+  | "filter"
+  | "code"
   | "download"
   | "print"
   | "image"
@@ -196,8 +200,28 @@ defineProps<{ name: IconName; size?: number }>();
       <path d="M4.5 17h11a4.5 4.5 0 0 0 4.5-4.5v-1" />
     </template>
     <template v-else-if="name === 'gear'">
+      <!-- item 6: a proper cog — toothed ring + hub (the old glyph was a
+           bare circle with spokes and read as a brightness dial) -->
       <circle cx="12" cy="12" r="3" />
-      <path d="M12 3.2v2.4M12 18.4v2.4M5.1 5.1l1.7 1.7M17.2 17.2l1.7 1.7M3.2 12h2.4M18.4 12h2.4M5.1 18.9l1.7-1.7M17.2 6.8l1.7-1.7" />
+      <path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5.28 5.28l1.7 1.7M17.02 17.02l1.7 1.7M18.72 5.28l-1.7 1.7M6.98 17.02l-1.7 1.7" />
+      <circle cx="12" cy="12" r="6.4" />
+    </template>
+    <template v-else-if="name === 'check-square'">
+      <rect x="4" y="4" width="16" height="16" rx="1.5" />
+      <path d="m8.5 12.5 2.5 2.5 5-5.5" />
+    </template>
+    <template v-else-if="name === 'file-text'">
+      <path d="M7.5 3.5h6L18 8v10.5a1.5 1.5 0 0 1-1.5 1.5h-9a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 7.5 3.5z" />
+      <path d="M13.5 3.5V8H18" />
+      <path d="M9.5 13h5M9.5 16h5" />
+    </template>
+    <template v-else-if="name === 'filter'">
+      <path d="M4.5 5h15l-5.8 6.8V19l-3.4-1.8v-5.4z" />
+    </template>
+    <template v-else-if="name === 'code'">
+      <path d="m8.5 8-4 4 4 4" />
+      <path d="m15.5 8 4 4-4 4" />
+      <path d="M13.25 5.5 10.75 18.5" />
     </template>
     <template v-else-if="name === 'check'">
       <path d="m5 12.5 4.5 4.5L19 7.5" />

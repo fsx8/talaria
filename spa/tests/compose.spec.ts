@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 import { useAccountsStore } from "../src/stores/accounts";
 import { useCapabilitiesStore } from "../src/stores/capabilities";
-import { newestNonDraft, useComposeStore } from "../src/stores/compose";
+import { forwardQuoteHtml, newestNonDraft, replyQuoteHtml, useComposeStore } from "../src/stores/compose";
 import { useMailStore } from "../src/stores/mail";
 import { getBackend } from "../src/api";
 import type { Account, Folder, MessageSummary } from "../src/api/types";
@@ -389,6 +389,108 @@ describe("plain-text mode (WP 5.3)", () => {
     expect(args.isHtml).toBeUndefined();
     const html = draftCallArgs({ body: "<p>rich</p>", isHtml: true }, "draft-9", true);
     expect(html.isHtml).toBe(true);
+  });
+});
+
+describe("quote fidelity (review fix: raw ISO dates + raw markdown in quotes)", () => {
+  const detail = (overrides: Partial<Parameters<typeof forwardQuoteHtml>[0]> = {}) => ({
+    author: "Mareike Sander <mareike@sander-bauhaus.example>",
+    date: "2026-11-25T14:32:00Z",
+    subject: "Logo refresh",
+    recipients: "ada@wernerstudio.example",
+    body: "<p>Original text</p>",
+    bodyFormat: "html" as const,
+    bodyTruncated: false,
+    ...overrides,
+  });
+
+  it("formats the quote header date — never the raw ISO instant", () => {
+    const html = replyQuoteHtml(detail());
+    expect(html).toContain("wrote:");
+    expect(html).not.toContain("2026-11-25T");
+    const fwd = forwardQuoteHtml(detail());
+    expect(fwd).not.toContain("2026-11-25T");
+  });
+
+  it("an HTML body passes its sanitized markup through", () => {
+    const html = replyQuoteHtml(detail({ body: "<p>Keep <strong>this</strong></p><script>alert(1)</script>" }));
+    expect(html).toContain("<blockquote>");
+    expect(html).not.toContain("<script");
+  });
+
+  it("a markdown body is quoted as ESCAPED TEXT — no raw `**` source interpreted as HTML", () => {
+    const html = replyQuoteHtml(
+      detail({ body: "**bold** stays literal\nsecond line <em>not markup</em>", bodyFormat: "markdown" }),
+    );
+    // the literal source characters survive (escaped), never become markup
+    expect(html).toContain("**bold** stays literal");
+    expect(html).toContain("&lt;em&gt;not markup&lt;/em&gt;");
+    expect(html).not.toContain("<em>");
+    // line breaks stay visible in the HTML draft
+    expect(html).toContain("<br />");
+  });
+
+  it("a plain-text body quotes the same way (escaped, br-joined)", () => {
+    const html = forwardQuoteHtml(detail({ body: "Line one.\nLine two.", bodyFormat: "text" }));
+    expect(html).toContain("Line one.<br />Line two.");
+    expect(html).toContain("-------- Original Message --------");
+  });
+
+  it("the truncation note still rides a truncated body", () => {
+    const html = replyQuoteHtml(detail({ bodyTruncated: true }));
+    expect(html).toContain("The full original is longer");
+  });
+});
+
+describe("send() cleanup (review fix: a filing failure must not un-send)", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    setActivePinia(createPinia());
+    seedAccount();
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function openSendable() {
+    // Mirrors openSendableComposer (WP 7.1): probe the singleton mock with
+    // sendMail listed, then open the composer.
+    const compose = useComposeStore();
+    const backend = getBackend();
+    const accounts = useAccountsStore();
+    const [mockAccounts, mockFolders] = await Promise.all([backend.listAccounts(), backend.listFolders(null)]);
+    const grouped: Record<string, Folder[]> = {};
+    for (const folder of mockFolders) (grouped[folder.accountId] ??= []).push(folder);
+    accounts.applySnapshot(mockAccounts, grouped);
+    const caps = useCapabilitiesStore();
+    const report = await backend.getCapabilityReport!();
+    vi.spyOn(backend, "getCapabilityReport").mockResolvedValue({
+      ...report,
+      tools: [...report.tools, "sendMail"],
+      mode: "read-write",
+    });
+    caps.report = null;
+    caps.probeFailed = false;
+    await caps.probe();
+    compose.openNew();
+    compose.to = [{ name: "", email: "mareike@sander-bauhaus.example" }];
+    compose.subject = "Filing failure draft";
+    compose.setBody("<p>Sent, but the draft filing will fail.</p>");
+    return compose;
+  }
+
+  it("a draft-filing failure keeps the send successful and says so honestly", async () => {
+    const compose = await openSendable();
+    const mail = useMailStore();
+    // The cleanup's move-to-Trash explodes after the send succeeded.
+    vi.spyOn(mail, "moveTo").mockRejectedValue(new Error("IMAP boom"));
+    const { useToastStore } = await import("../src/stores/toast");
+    const toast = useToastStore();
+    expect(await compose.send()).toBe(true); // the send itself succeeded
+    expect(toast.items.some((t) => (t.text ?? "").includes("Sent — filing the draft copy failed"))).toBe(true);
+    // The generic send-failure surface never fired.
+    expect(toast.items.some((t) => /The send failed\./.test(t.text ?? ""))).toBe(false);
+    expect(toast.items.some((t) => /could not be saved/.test(t.text ?? ""))).toBe(false);
   });
 });
 

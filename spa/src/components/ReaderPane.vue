@@ -3,7 +3,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { computed, nextTick, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
@@ -15,6 +14,9 @@ import type { AttachmentInfo, MessageRef } from "../api";
 import { getBackend } from "../api";
 import { parseIcsSummary, type IcsSummary } from "../api/ics";
 import { countRemoteImages, isTrackingPixel } from "../api/mime";
+import { sanitizeMailHtml } from "../api/sanitize";
+import { useDelayedFlag } from "../composables/pending";
+import { isSenderWhitelisted, senderDomainOf } from "../composables/senderDomain";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
@@ -27,25 +29,22 @@ const settings = useSettingsStore();
 const toast = useToastStore();
 const compose = useComposeStore();
 
-// Sanitized rendering: markdown from the sidecar is converted, then stripped
-// through DOMPurify. Remote images are consent-gated (Stage 2): blocked by
-// default, per-message "Load images" opt-in, "always" / "never ask" in
-// Settings → Privacy. Tracking-pixel-sized images (≤2px) stay stripped even
-// when allowed — no read-receipts over Access. Inline cid: images (WP 2.1)
-// are PARTS of the message, not remote fetches: they render outside the
-// consent gate and are excluded from the blocked-image count.
-DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-  if (node.tagName === "A") {
-    node.setAttribute("target", "_blank");
-    node.setAttribute("rel", "noopener noreferrer");
-  }
-  if (node.tagName === "IMG") {
-    // Privacy hygiene: lazy, no Referer leak, no janky decode.
-    node.setAttribute("loading", "lazy");
-    node.setAttribute("decoding", "async");
-    node.setAttribute("referrerpolicy", "no-referrer");
-  }
-});
+/* The record-skeleton is earned, not flashed: a cached or fast record
+ * never shows it (the 300 ms rule — composables/pending.ts). The
+ * nothing-selected branch still hides INSTANTLY on selection, so a slow
+ * open shows a quiet sheet, never the empty state blinking back. */
+const detailPending = useDelayedFlag(() => mail.detailLoading);
+
+// Sanitized rendering: the HTML gate lives in api/sanitize.ts (item 8:
+// inline style attributes pass with their content sanitized; scripts,
+// handlers, forms and <style> tags stay dead). Remote images are
+// consent-gated (Stage 2) with the per-sender-domain whitelist (owner
+// decision, item 7): blocked by default, per-message "Load images"
+// opt-in, "always allow from <domain>", "always" / "never ask" in
+// Settings → Privacy. Tracking-pixel-sized images (≤2px) stay stripped
+// even when allowed — no read-receipts over Access. Inline cid: images
+// (WP 2.1) are PARTS of the message, not remote fetches: they render
+// outside the consent gate and are excluded from the blocked-image count.
 
 function escapeHtml(text: string): string {
   return text
@@ -58,12 +57,30 @@ function escapeHtml(text: string): string {
 /* ---- Stage 2: the remote-image consent gate ---- */
 
 /** silent = keep stripping without a placeholder ("never ask"); blocked =
- *  strip + placeholder + per-message button; allowed = render (minus pixels). */
+ *  strip + placeholder + per-message buttons; allowed = render (minus
+ *  pixels). Owner decision (item 7): a per-sender-domain whitelist joins
+ *  the per-message consent — a whitelisted sender's domain loads without
+ *  asking, exact match only. */
 const remoteImages = computed<"silent" | "blocked" | "allowed">(() => {
   const detail = mail.selectedDetail;
   if (!detail || settings.neverAskRemoteImages) return "silent";
-  if (settings.alwaysLoadRemoteImages || mail.remoteImagesAllowedFor(detail.id)) return "allowed";
+  if (
+    settings.alwaysLoadRemoteImages ||
+    isSenderWhitelisted(settings.remoteImageDomains, detail.author) ||
+    mail.remoteImagesAllowedFor(detail.id)
+  ) {
+    return "allowed";
+  }
   return "blocked";
+});
+
+/** The sender's domain for the "Always allow from …" offer (null when the
+ *  From line parses to nothing usable — the offer then stays honest and
+ *  simply doesn't render; the images load anyway once whitelisted, since
+ *  the gate checks the whitelist before the card ever shows). */
+const senderDomain = computed<string | null>(() => {
+  const detail = mail.selectedDetail;
+  return detail ? senderDomainOf(detail.author) : null;
 });
 
 /** Remote, non-pixel images in the raw body — the number the card reports. */
@@ -76,6 +93,13 @@ const blockedImageCount = computed<number>(() => {
 function allowImages() {
   const detail = mail.selectedDetail;
   if (detail) mail.allowRemoteImages(detail.id);
+}
+
+/** Owner decision (item 7): remember this sender's domain — its images
+ *  load without asking from now on (exact domain match only). */
+function allowSenderDomain() {
+  const domain = senderDomain.value;
+  if (domain) settings.allowSenderDomain(domain);
 }
 
 /** Markdown/plain → HTML, before sanitization (for image counting). */
@@ -111,6 +135,11 @@ const canInlineImages = computed(() => typeof getBackend().getMessageInlineImage
 /** cid → blob-object URL for the open record (revoked on selection change). */
 const cidImages = ref<Record<string, string>>({});
 
+/** True while the inline parts fetch: the splicer marks those images
+ *  "arriving" instead of "missing" — a slow part fetch reads as pending,
+ *  never as unrecoverable (the pending vocabulary at the part level). */
+const cidLoading = ref(false);
+
 function revokeCidImages() {
   for (const url of Object.values(cidImages.value)) URL.revokeObjectURL(url);
   cidImages.value = {};
@@ -124,6 +153,7 @@ watch(
     if (!detail || !canInlineImages.value || mail.selectedId !== id) return;
     if (!/src=["']cid:/i.test(rawBodyHtml(detail))) return;
     const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+    cidLoading.value = true;
     try {
       const images = await getBackend().getMessageInlineImages!(detail.id, folderPath);
       if (mail.selectedId !== detail.id) return; // the reader moved on
@@ -136,6 +166,8 @@ watch(
       cidImages.value = map;
     } catch {
       /* no splice — the body renders its alt texts; honest */
+    } finally {
+      cidLoading.value = false;
     }
   },
   { immediate: true },
@@ -178,6 +210,11 @@ function spliceCidImages(html: string): string {
         // the loaded-pixel stripper must never eat it.
         img.setAttribute("data-cid-spliced", cid);
         img.removeAttribute("data-cid-missing");
+      } else if (cidLoading.value) {
+        // the part's fetch is still in flight — "arriving", not "missing"
+        img.removeAttribute("src");
+        img.setAttribute("data-cid-loading", cid);
+        img.removeAttribute("data-cid-missing");
       } else {
         img.removeAttribute("src");
         img.setAttribute("data-cid-missing", cid);
@@ -193,18 +230,15 @@ const bodyHtml = computed(() => {
   const detail = mail.selectedDetail;
   if (!detail) return "";
   const raw = rawBodyHtml(detail);
-  const sanitized = DOMPurify.sanitize(raw, {
-    // img passes the sanitizer; the consent pass below strips every
-    // non-cid image when remote images are not allowed. cid: URIs are
-    // only meaningful on img src — hrefs are cleaned in the same pass.
-    FORBID_TAGS: ["style", "form", "input"],
-    FORBID_ATTR: ["style", "srcset"],
-    ALLOWED_URI_REGEXP: /^(?:https?|mailto|cid):/i,
-  });
+  const sanitized = sanitizeMailHtml(raw);
   let html = remoteImages.value === "allowed" ? stripTrackingPixels(sanitized) : consentPass(sanitized);
   html = spliceCidImages(html);
   return html;
 });
+
+/** Item 8: table-heavy mail bodies escape the 68ch prose measure — the
+ *  register's reading width stays for text mails (DESIGN.md). */
+const bodyHasTables = computed(() => /<table[\s>]/i.test(bodyHtml.value));
 
 /** Agate note for inline parts the raw source didn't carry. */
 const cidMissingVisible = computed(() => /<img [^>]*data-cid-missing/i.test(bodyHtml.value));
@@ -624,8 +658,8 @@ function printSheet() {
       </p>
     </div>
 
-    <!-- loading -->
-    <div v-else-if="mail.detailLoading" class="w-full space-y-4 px-6 py-6" aria-hidden="true">
+    <!-- loading (delayed: earned only past the 300 ms window) -->
+    <div v-else-if="detailPending" class="w-full space-y-4 px-6 py-6" aria-hidden="true" data-testid="reader-pending">
       <div class="skeleton h-4 w-2/3" />
       <div class="skeleton h-3 w-1/3" />
       <div class="space-y-2 pt-4">
@@ -651,21 +685,26 @@ function printSheet() {
       <div class="px-5 pb-5 pt-4 md:px-7">
         <!-- toolbar: wraps when the column runs narrow (the counter and
              Print must stay inside the viewport — never squeezed into
-             multi-line crumbs) -->
+             multi-line crumbs). Item 5: the unambiguous controls render
+             icon-only; every one carries aria-label + title. -->
         <div class="mb-3 flex flex-wrap items-center gap-1">
           <button
             class="btn btn-ghost btn-sm gap-0.5 px-2 disabled:opacity-40"
             :disabled="!mail.prevId"
+            aria-label="Previous record"
+            title="Previous (k)"
             @click="mail.selectPrev()"
           >
-            <IconGlyph name="chevron-left" :size="14" /> Prev
+            <IconGlyph name="chevron-left" :size="14" />
           </button>
           <button
             class="btn btn-ghost btn-sm gap-0.5 px-2 disabled:opacity-40"
             :disabled="!mail.nextId"
+            aria-label="Next record"
+            title="Next (j)"
             @click="mail.selectNext()"
           >
-            Next <IconGlyph name="chevron-right" :size="14" />
+            <IconGlyph name="chevron-right" :size="14" />
           </button>
 
           <!-- W1 organize: reversible, confirmation-free toggles + filing -->
@@ -681,7 +720,6 @@ function printSheet() {
               @click="toggleRead"
             >
               <IconGlyph :name="isRead ? 'mail' : 'mail-open'" :size="14" />
-              <span class="hidden md:inline">{{ isRead ? "Unread" : "Read" }}</span>
             </button>
             <button
               class="btn btn-ghost btn-sm gap-1 px-2"
@@ -693,7 +731,6 @@ function printSheet() {
               @click="toggleFlag"
             >
               <IconGlyph name="flag" :size="14" />
-              <span class="hidden md:inline">{{ isFlagged ? "Unflag" : "Flag" }}</span>
             </button>
             <MoveMenu :items="currentRef" />
             <!-- WP 4.1: tag editing beside the filing picker -->
@@ -709,7 +746,6 @@ function printSheet() {
               @click="mail.archiveItems(currentRef)"
             >
               <IconGlyph name="archive" :size="14" />
-              <span class="hidden md:inline">Archive</span>
             </button>
             <!-- WP 7.2: delete to Trash — reversible, undo from the slip;
                  hidden in the Discarded scopes (one semantics per surface) -->
@@ -722,7 +758,6 @@ function printSheet() {
               @click="mail.deleteItems(currentRef)"
             >
               <IconGlyph name="trash" :size="14" />
-              <span class="hidden md:inline">Delete</span>
             </button>
           </template>
 
@@ -737,7 +772,6 @@ function printSheet() {
               @click="compose.openReply(false)"
             >
               <IconGlyph name="reply" :size="14" />
-              <span class="hidden lg:inline">Reply</span>
             </button>
             <button
               class="btn btn-ghost btn-sm gap-1 px-2"
@@ -746,7 +780,6 @@ function printSheet() {
               @click="compose.openReply(true)"
             >
               <IconGlyph name="reply-all" :size="14" />
-              <span class="hidden lg:inline">All</span>
             </button>
             <button
               class="btn btn-ghost btn-sm gap-1 px-2"
@@ -755,7 +788,6 @@ function printSheet() {
               @click="compose.openForward()"
             >
               <IconGlyph name="forward" :size="14" />
-              <span class="hidden lg:inline">Forward</span>
             </button>
           </template>
 
@@ -770,7 +802,6 @@ function printSheet() {
             @click="exportEml"
           >
             <IconGlyph name="download" :size="14" />
-            <span class="hidden md:inline">Export</span>
           </button>
           <button
             v-if="canExport"
@@ -779,8 +810,7 @@ function printSheet() {
             aria-label="View message source"
             @click="openSource"
           >
-            <IconGlyph name="book" :size="14" />
-            <span class="hidden md:inline">Source</span>
+            <IconGlyph name="code" :size="14" />
           </button>
           <button
             class="btn btn-ghost btn-sm gap-1 px-2"
@@ -789,7 +819,6 @@ function printSheet() {
             @click="printSheet"
           >
             <IconGlyph name="print" :size="14" />
-            <span class="hidden md:inline">Print</span>
           </button>
 
           <span v-if="position" class="agate ml-auto flex-none whitespace-nowrap">{{ position }}</span>
@@ -897,20 +926,24 @@ function printSheet() {
             <button
               type="button"
               class="btn btn-ghost btn-xs mt-1.5"
+              aria-label="Copy headers"
+              title="Copy headers"
               @click="copyHeaders"
             >
               <IconGlyph name="check" :size="12" />
-              Copy
             </button>
           </div>
         </details>
 
         <hr class="my-4 border-base-300" />
 
-        <!-- Stage 2: the remote-image consent card -->
+        <!-- Stage 2 + item 7: the remote-image consent card. Two offers:
+             load once for this record, or remember the sender's domain
+             (exact match; tracked pixels from whitelisted senders WILL
+             load — the copy says so). -->
         <div
           v-if="blockedImageCount > 0"
-          class="mb-3 flex items-center gap-2 rounded-field border border-base-300 bg-base-200 px-3 py-2 print:hidden"
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-field border border-base-300 bg-base-200 px-3 py-2 print:hidden"
         >
           <IconGlyph name="image-off" :size="15" class="text-base-content/55" />
           <span class="min-w-0 flex-1 text-[12.5px] text-base-content/70">
@@ -919,10 +952,19 @@ function printSheet() {
           <button class="btn btn-outline btn-xs flex-none" @click="allowImages">
             Load images
           </button>
+          <button
+            v-if="senderDomain"
+            class="btn btn-outline btn-xs flex-none"
+            :title="`Images from ${senderDomain} load without asking from now on — exact domain match, tracked pixels included.`"
+            data-testid="whitelist-sender"
+            @click="allowSenderDomain"
+          >
+            Always allow from {{ senderDomain }}
+          </button>
         </div>
 
         <!-- body -->
-        <div class="register-prose" v-html="bodyHtml" />
+        <div class="register-prose" :class="{ 'prose-wide': bodyHasTables }" v-html="bodyHtml" />
 
         <p v-if="cidMissingVisible" class="agate mt-2 text-base-content/55" role="note">
           Some inline images could not be recovered from this copy of the message.

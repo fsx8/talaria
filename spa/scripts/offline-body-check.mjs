@@ -18,6 +18,7 @@ import { mkdirSync, readdirSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const spaDir = resolve(here, "..");
@@ -80,7 +81,9 @@ console.log("preview up on", BASE);
 const browser = await chromium.launch({ executablePath: findChrome(), args: ["--no-sandbox"] });
 const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await context.newPage();
-page.on("pageerror", (err) => result.errors.push(String(err).slice(0, 140)));
+page.on("pageerror", (err) => {
+  if (!isBenignPageError(String(err))) result.errors.push(String(err).slice(0, 140));
+});
 
 // First load registers the SW; wait until it CONTROLS the page (a
 // client-side fetch only rides the runtime cache once claimed).
@@ -140,6 +143,26 @@ const cacheUrls = await page.evaluate(async () => {
 result.steps.cacheEntryStored = cacheUrls.length >= 1;
 result.steps.cacheUrlShape = cacheUrls.every((u) => u.includes("/api/message?folder=") && u.includes("id="));
 
+/* ---- the negative case (review fix A2): a tool FAILURE answers 502 and
+ * the CacheFirst runtime cache must NOT store it — the fixture answers 502
+ * {ok:false} for any id containing "fail". Fetch the failing body through
+ * the SW, then prove the cache grew by ZERO entries and the app surfaced
+ * the error instead of caching it. */
+const cacheCountBefore = cacheUrls.length;
+await page.evaluate(async () => {
+  await fetch("/api/message?folder=imap://fixture%2Ffail/INBOX&id=fail-1", { cache: "no-store" }).catch(() => {});
+});
+const failureProbe = await page.evaluate(async (before) => {
+  const cache = await caches.open("talaria-message-bodies");
+  const urls = (await cache.keys()).map((r) => r.url);
+  return {
+    count: urls.length,
+    poisoned: urls.some((u) => u.includes("id=fail-1")),
+    beforeCount: before,
+  };
+}, cacheCountBefore);
+result.steps.failureNotCached = failureProbe.count === cacheCountBefore && !failureProbe.poisoned;
+
 /* ---- offline replay ---- */
 await context.setOffline(true);
 await page.goto(deepLink, { waitUntil: "domcontentloaded" }).catch(() => {});
@@ -153,13 +176,8 @@ await page.screenshot({ path: join(SHOTS, "45-offline-replay.png") });
 // Back online for the record.
 await context.setOffline(false);
 result.steps.errorsCount = result.errors.length;
-console.log(JSON.stringify(result, null, 1));
-const failed = Object.entries(result.steps).filter(([k, v]) => k !== "errorsCount" && (v === false || v === 0));
-if (failed.length > 0 || result.errors.length > 0) {
-  console.error(`FAIL — falsy steps: ${failed.map(([k]) => k).join(", ")}; errors: ${result.errors.length}`);
-  process.exitCode = 1;
-} else {
-  console.log("offline-body-check: ALL GREEN");
-}
+// The verdict (shared contract, review fix — the old filter missed
+// string/undefined failure markers; all steps here are booleans).
+finish("offline-body-check", result, { info: ["errorsCount"] });
 await browser.close();
 preview.kill("SIGTERM");

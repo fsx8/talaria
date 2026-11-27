@@ -6,6 +6,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 
 const BASE = process.env.MOCK_BASE ?? "http://localhost:5174";
 
@@ -48,9 +49,11 @@ process.on("uncaughtException", (err) => {
     process.exit(1);
   }, 1_200);
 });
-page.on("pageerror", (err) => result.errors.push(String(err).slice(0, 140)));
+page.on("pageerror", (err) => {
+  if (!isBenignPageError(String(err))) result.errors.push(String(err).slice(0, 140));
+});
 page.on("console", (msg) => {
-  if (msg.type() === "error") result.errors.push(`console: ${msg.text().slice(0, 110)}`);
+  if (msg.type() === "error" && !isBenignPageError(msg.text())) result.errors.push(`console: ${msg.text().slice(0, 110)}`);
 });
 
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
@@ -61,7 +64,7 @@ result.steps.demoLabel = await page.isVisible("text=Demo data");
 /* keyboard */
 await page.keyboard.press("j");
 await page.waitForTimeout(700);
-result.steps.kb_selected = await page.$eval('[aria-label="Messages"] [role=option][aria-selected="true"]', (el) => el.textContent?.trim().slice(0, 40)).catch(() => null);
+result.steps.kb_selected = (await page.$('[aria-label="Messages"] [role=option][aria-selected="true"]')) !== null;
 await page.keyboard.press("Escape");
 await page.keyboard.press("?");
 await page.waitForTimeout(400);
@@ -102,7 +105,7 @@ await page.waitForSelector('button:has-text("Demo Rechnungen")', { timeout: 15_0
 result.steps.savedPersisted = await page.isVisible('button:has-text("Demo Rechnungen")');
 await page.click('button:has-text("Demo Rechnungen")', { button: "right" });
 await page.waitForSelector('button:has-text("Demo Rechnungen")', { state: "detached", timeout: 15_000 });
-result.steps.savedRemoved = true;
+result.steps.savedRemoved = (await page.locator('button:has-text("Demo Rechnungen")').count()) === 0;
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(600);
 
@@ -161,7 +164,10 @@ const emlText = readFileSync(emlPath).toString("utf-8");
 result.steps.mockEml = {
   filename: eml.suggestedFilename(),
   bytes: emlText.length,
+  // Honest MIME: a blank line separates headers from body (the fabricated
+  // source used to drop it).
   hasHeaders: /^Message-ID:/m.test(emlText) && /Subject:/m.test(emlText),
+  hasHeaderBodySeparator: /\r\n\r\n/.test(emlText),
 };
 
 /* attachment download (mock bytes) */
@@ -227,7 +233,8 @@ for (let i = 0; i < totalInputs; i++) {
   }, i);
   await page.waitForTimeout(150);
 }
-result.steps.restored = await page.$$eval('.card:has(h3:text("Accounts")) label input:checked', (els) => els.length);
+result.steps.restored =
+  (await page.$$eval('.card:has(h3:text("Accounts")) label input:checked', (els) => els.length)) === totalInputs;
 
 /* ---- Tier 1 search group (WP 1.1–1.6): body search, attachment chips,
  * date ranges, tag chips, dedup badge, list modes ---- */
@@ -257,16 +264,16 @@ await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
 
 // WP 1.2: the PDF chip matches attachments and the rows name the files.
-await page.click('button[aria-pressed]:has-text("PDF")');
+await page.click('button[aria-pressed][aria-label="Messages with a PDF attachment"]');
 await page.waitForTimeout(900);
 result.steps.pdfChipPressed = await page.$$eval('[aria-pressed="true"]', (els) =>
-  els.some((b) => (b.textContent ?? "").trim() === "PDF"),
+  els.some((b) => b.getAttribute("aria-label") === "Messages with a PDF attachment"),
 );
 result.steps.pdfRowsNameFiles = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.some((r) => (r.textContent ?? "").includes("Matched:")),
 );
 result.steps.pdfFooterNote = await page.isVisible("text=Matched among the last 500 messages with attachments");
-await page.click('button[aria-pressed="true"]:has-text("PDF")');
+await page.click('button[aria-pressed="true"][aria-label="Messages with a PDF attachment"]');
 await page.waitForTimeout(600);
 
 // WP 1.3: the range presets change the page and their label.
@@ -311,7 +318,7 @@ await page.waitForTimeout(700);
 // WP 1.5: the list modes — group rows carry count badges, Select hides,
 // a sender row re-files the search as from:, a conversation row opens.
 result.steps.selectVisibleEntries = await page.isVisible('button[aria-label="Select entries for batch actions"]');
-await page.click('summary[aria-label="List mode"]');
+await page.click('summary[aria-label^="List mode"]');
 await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
 await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Senders")');
 await page.waitForTimeout(900);
@@ -326,7 +333,7 @@ await page.waitForTimeout(900);
 result.steps.senderClickFillsSearch = (await page.$eval("#talaria-search", (el) => el.value)).startsWith("from:");
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
-await page.click('summary[aria-label="List mode"]');
+await page.click('summary[aria-label^="List mode"]');
 await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
 await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Conversations")');
 await page.waitForTimeout(900);
@@ -335,7 +342,7 @@ await page.waitForTimeout(900);
 result.steps.conversationOpensReader = await page.isVisible("article.record-sheet");
 await page.keyboard.press("Escape");
 await page.waitForTimeout(400);
-await page.click('summary[aria-label="List mode"]');
+await page.click('summary[aria-label^="List mode"]');
 await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
 await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Entries")');
 await page.waitForTimeout(900);
@@ -377,7 +384,7 @@ await page.waitForTimeout(600);
 result.steps.previewButtons = await page.$$eval('article.record-sheet button[aria-label^="Preview"]', (els) => els.length);
 await page.click('button[aria-label^="Preview"]');
 await page.waitForSelector('[aria-label^="Preview of"]', { timeout: 10_000 });
-result.steps.previewOpened = true;
+result.steps.previewOpened = await page.isVisible('[aria-label^="Preview of"]');
 result.steps.previewFallback = await page.isVisible("text=Open in new tab");
 await page.keyboard.press("Escape");
 await page.waitForTimeout(400);
@@ -386,7 +393,7 @@ const downloads = [];
 page.on("download", (d) => downloads.push(d.suggestedFilename()));
 await page.click('button:has-text("Save all")');
 await page.waitForTimeout(2_500);
-result.steps.saveAllDownloads = downloads.length;
+result.steps.saveAllDownloads = downloads.length === 2;
 result.steps.saveAllToast = await page.$$eval(".toast", (els) =>
   els.some((t) => /Saved 2 attachments/.test(t.textContent ?? "")),
 );
@@ -410,9 +417,11 @@ await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(900);
 result.steps.virtualSection = await page.isVisible("aside >> text=Virtual folders");
-result.steps.virtualSeeds = await page.$$eval("aside button", (els) =>
+const virtualSeedNames = await page.$$eval("aside button", (els) =>
   ["Invoices", "Print jobs"].filter((name) => els.some((b) => (b.textContent ?? "").trim().includes(name))),
 );
+result.steps.virtualSeeds = virtualSeedNames.length === 2;
+result.steps.virtualSeedsFound = virtualSeedNames;
 // click a virtual folder → the register re-runs its conditions
 await page.locator("aside button", { hasText: "Invoices" }).first().click();
 await page.waitForTimeout(1_200);
@@ -449,7 +458,7 @@ await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.locator("aside button", { hasText: "Inbox" }).first().click();
 await page.waitForTimeout(1_000);
-const unreadBtn = page.locator('section[aria-label="Message list"] button', { hasText: "Unread" }).first();
+const unreadBtn = page.locator('section[aria-label="Message list"] button[aria-label="Only unread entries"]').first();
 await unreadBtn.click();
 await page.waitForTimeout(900);
 await page.fill("#talaria-search", "Logo");
@@ -461,7 +470,7 @@ await page.fill('[aria-label="Name for the saved search"]', "Unread Logo in Inbo
 await page.click('button:has-text("Keep")');
 await page.waitForTimeout(400);
 // reset the working state (filters off, All mail) — the run must restore the capture
-await page.click('section[aria-label="Message list"] button >> text=Unread').catch(() => {});
+await page.click('section[aria-label="Message list"] button[aria-label="Only unread entries"]').catch(() => {});
 await page.locator("aside button", { hasText: "All mail" }).first().click();
 await page.waitForTimeout(1_000);
 const headBefore = await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
@@ -472,7 +481,7 @@ result.steps["2.15.headAfterRun"] = await page.$eval('section[aria-label="Messag
 result.steps["2.15.scopeRestored"] = result.steps["2.15.headAfterRun"] === "Inbox";
 result.steps["2.15.unreadFilterLit"] = await page.$$eval(
   'section[aria-label="Message list"] button[aria-pressed]',
-  (els) => els.some((el) => el.getAttribute("aria-pressed") === "true" && (el.textContent ?? "").includes("Unread")),
+  (els) => els.some((el) => el.getAttribute("aria-pressed") === "true" && el.getAttribute("aria-label") === "Only unread entries"),
 );
 result.steps["2.15.queryRestored"] = (await page.$eval("#talaria-search", (el) => el.value)) === "Logo";
 // the agate suffix names the capture
@@ -568,5 +577,34 @@ result.steps["4.4.scopedRowsInFolder"] = await page.evaluate((path) => {
   return rows.length > 0 && rows.every((r) => r.getAttribute("data-folder-path") === path);
 }, inboxPath);
 
-console.log(JSON.stringify(result, null, 1));
+// The verdict (shared contract, review fix): true / "captured" pass;
+// everything else — including undefined steps and failure-marker strings —
+// fails. Informational captures (counts, labels, debug dumps) are listed.
+finish("stage2-mock-check", result, {
+  info: [
+    "mockRows",
+    "savedDebug",
+    "mockEml.filename",
+    "mockEml.bytes",
+    "mockAttListed",
+    "mockAtt.filename",
+    "mockAtt.bytes",
+    "mockAccounts",
+    "mockVisibility.firstLabel",
+    "mockVisibility.rowsBefore",
+    "mockVisibility.rowsAfter",
+    "mockGuardrail.stillVisible",
+    "rangeLabelDefault",
+    "rangeLabelAllTime",
+    "rangeAllTimeRows",
+    "rangeTodayLabel",
+    "previewButtons",
+    "virtualScopeHead",
+    "virtualSeedsFound",
+    "2.15.capturePreview",
+    "2.15.headBeforeRun",
+    "2.15.headAfterRun",
+    "4.4.unscopedRows",
+  ],
+});
 await browser.close();

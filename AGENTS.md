@@ -109,7 +109,9 @@ v1.65.1-noble).
   it that way (or add explicit auth as a deliberate feature), never bind it
   to a public interface.
 - Remote images in bodies are stripped by default; per-message "Load images"
-  consent only.
+  consent; a per-sender-domain whitelist can remember a sender (exact domain
+  match only, stored client-side) — tracked pixels from whitelisted senders
+  will load.
 - Clean-room rule: **no AGPL code** from Bulwark/plMail/MailFlow (patterns +
   screenshots-as-inspiration are fine). MPL-2.0 project license (stormbox
   component reuse is MPL-clean).
@@ -129,14 +131,34 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
 - **No change feed** in the addon: SSE is 60 s poll-based. The change
   journal (`getChangesSince`/`waitForNewMail`, MIT, from
   StefanoSalsano/thunderbird-mcp-rag) is the planned upgrade — port it
-  addon-side, wrap as SSE in the sidecar, keep the SPA contract.
+  addon-side, wrap as SSE in the sidecar, keep the SPA contract. (The
+  sidecar half shipped dormant in Tier 4; it probes at boot and
+  self-activates if the addon ever offers the journal.)
 - **`forwardMessage mode:"draft"` AND `replyToMessage mode:"draft"` hang on
-  IMAP** (commonpost v0.26.1; reply verified live 2026-11-24 on a freshly
-  restarted Thunderbird) and the hang **wedges TB's whole compose service**
-  — even plain `saveDraft` stops answering until TB restarts. Talaria
-  composes reply AND forward drafts client-side via `saveDraft` (quotes in
-  the editor), and the sidecar refuses both tools outright so no path can
-  re-trigger the wedge. Do not call them.
+  IMAP** (upstream: commonpost/thunderbird-mcp#233; reply verified live
+  2026-11-24 on a freshly restarted Thunderbird) and the hang **wedges
+  TB's whole compose service** — even plain `saveDraft` stops answering
+  until TB restarts. v0.26.2 (2026-11-25, live here) only mitigates:
+  timed-out saves abort instead of ghosting, errors name the folder —
+  the add-on still cannot free the stuck connection. **Observed live
+  2026-11-26:** after a >90 s in-flight draft save was orphaned, the
+  addon's JSON-RPC server vanished from the whole failover range
+  (8780–8789) for several minutes while `/api/health` stayed green,
+  then self-recovered without a restart — read a green health check as
+  "the MCP channel is alive", never as "the write path is alive"; and
+  never abandon an in-flight save (the harnesses poll instead of
+  crashing for exactly this reason). Talaria composes
+  reply AND forward drafts client-side via `saveDraft` (quotes in the
+  editor), and the sidecar refuses both tools outright (guard at
+  `sidecar/src/index.js` ~line 599) so no path can re-trigger the wedge.
+  Do not call them. WP 7.4 lifts the guard only after a version actually
+  closing #233 ships and passes the live probe-then-adopt check.
+- **The addon auto-updates itself** (manifest `update_url` →
+  commonpost.github.io/thunderbird-mcp/updates.json): new releases
+  hot-land in the profile and reload without a Thunderbird restart —
+  observed 2026-11-26, 0.26.1 → 0.26.2 while running. After any addon
+  release, re-check `/api/health` `serverInfo.version` and re-run the
+  real harness line; do not assume the pinned version from an old note.
 - **Addon is stateless**: `initialize` does not gate `tools/call`; treat
   `success:true` as "accepted", never durable — read back before trusting
   (IMAP moves settle async under new message ids; drafts APPEND slowly,

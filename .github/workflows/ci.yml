@@ -88,11 +88,12 @@ jobs:
       - name: dev server (mock, :5173)
         working-directory: spa
         run: |
-          pnpm exec vite --port 5173 &
+          pnpm exec vite --port 5173 --host 127.0.0.1 --strictPort &
           for i in $(seq 1 40); do
-            curl -sf -o /dev/null http://localhost:5173 && break
+            curl -sf -o /dev/null http://127.0.0.1:5173 && break
             sleep 2
           done
+          curl -sf -o /dev/null http://127.0.0.1:5173 || { echo "dev server :5173 never came up"; exit 1; }
       - name: dev server (mock, :5174)
         working-directory: spa
         run: |
@@ -101,6 +102,7 @@ jobs:
             curl -sf -o /dev/null http://127.0.0.1:5174 && break
             sleep 2
           done
+          curl -sf -o /dev/null http://127.0.0.1:5174 || { echo "dev server :5174 never came up"; exit 1; }
       - name: run mock harnesses
         working-directory: spa
         run: |

@@ -14,6 +14,7 @@ import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useToastStore } from "../stores/toast";
 import { useSettingsStore, type AccountLabelMode, type Density, type ReaderTextScale, type SearchScope } from "../stores/settings";
+import { themeEntry } from "../theming";
 import { useUiStore } from "../stores/ui";
 
 /**
@@ -139,6 +140,17 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
     ],
   },
   {
+    // Review fix: delete/permanence tools are not calendar or contacts —
+    // they get their own group (presentation stays probe-gated).
+    label: "Send & permanence",
+    rows: [
+      { name: "deleteMessages", label: "Delete messages", disabledLabel: "disabled in Thunderbird's add-on settings" },
+      { name: "emptyTrash", label: "Empty Trash", disabledLabel: "disabled in Thunderbird's add-on settings" },
+      { name: "emptyJunk", label: "Empty Junk", disabledLabel: "disabled in Thunderbird's add-on settings" },
+      { name: "displayMessage", label: "Open in Thunderbird's window", disabledLabel: "disabled in Thunderbird's add-on settings" },
+    ],
+  },
+  {
     label: "Calendar & contacts",
     rows: [
       { name: "listCalendars", label: "List calendars" },
@@ -148,10 +160,6 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
       { name: "listAddressBooks", label: "List address books" },
       { name: "searchContacts", label: "Search contacts" },
       { name: "getContact", label: "Read a contact" },
-      { name: "deleteMessages", label: "Delete messages", disabledLabel: "disabled in Thunderbird's add-on settings" },
-      { name: "emptyTrash", label: "Empty Trash", disabledLabel: "disabled in Thunderbird's add-on settings" },
-      { name: "emptyJunk", label: "Empty Junk", disabledLabel: "disabled in Thunderbird's add-on settings" },
-      { name: "displayMessage", label: "Open in Thunderbird's window", disabledLabel: "disabled in Thunderbird's add-on settings" },
     ],
   },
 ];
@@ -236,6 +244,17 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
   if (!settings.showActions) return "organize-hidden";
   return compose.available && settings.showComposer ? "organize-drafts" : "organize";
 });
+
+/* ---- Item 6 (owner feedback): the Appearance group COLLAPSES by
+ *  default; its summary names the current choices so the collapsed card
+ *  still answers "what am I looking at". ---- */
+const appearanceOpen = ref(false);
+
+const densityLabel = computed(() => densities.find((d) => d.value === settings.density)?.label ?? settings.density);
+const themeName = computed(() => themeEntry(settings.resolvedThemeId)?.name ?? settings.resolvedThemeId);
+const appearanceSummary = computed(
+  () => `Theme: ${themeName.value} · Density: ${densityLabel.value}`,
+);
 </script>
 
 <template>
@@ -258,11 +277,22 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
 
     <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
       <div class="mx-auto w-full max-w-[680px] px-4 pb-10 pt-4">
-        <!-- Appearance -->
-        <div class="card border border-base-300 bg-base-100">
-          <div class="card-body gap-4 p-4 md:p-5">
-            <h3 class="card-title text-[13px] font-semibold">Appearance</h3>
-
+        <!-- Appearance — COLLAPSED by default (item 6): the summary names
+             the current theme and density so the closed card still says
+             what it holds. -->
+        <details class="card border border-base-300 bg-base-100" :open="appearanceOpen || undefined" data-testid="appearance-group">
+          <summary
+            class="card-body cursor-pointer list-none gap-1 p-4 md:p-5 [&::-webkit-details-marker]:hidden"
+            aria-label="Appearance — expand or collapse"
+            @click.prevent="appearanceOpen = !appearanceOpen"
+          >
+            <div class="flex items-center gap-2">
+              <IconGlyph name="chevron-down" :size="13" :class="appearanceOpen ? '' : '-rotate-90'" class="text-base-content/55 transition-transform" />
+              <h3 class="card-title flex-1 text-[13px] font-semibold">Appearance</h3>
+            </div>
+            <p class="agate pl-6 text-base-content/60" data-testid="appearance-summary">{{ appearanceSummary }}</p>
+          </summary>
+          <div class="card-body gap-4 border-t border-base-300 p-4 md:p-5">
             <!-- theme -->
             <fieldset class="space-y-2">
               <legend class="text-[12.5px] font-medium">Theme</legend>
@@ -336,6 +366,34 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
 
             <hr class="border-base-300" />
 
+            <!-- WP 2.22: the PWA app-icon badge (feature-detected; the
+                 control stays, the API quietly does nothing where absent) -->
+            <label
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
+              :class="settings.showAppBadge ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+            >
+              <span class="min-w-0">
+                <span class="block text-[12.5px] font-medium">Unread badge on the app icon</span>
+                <span class="agate block">Mirrors the folio count onto the installed app's icon where the browser supports it. Purely cosmetic.</span>
+              </span>
+              <input
+                class="toggle toggle-primary toggle-sm flex-none"
+                type="checkbox"
+                :checked="settings.showAppBadge"
+                :aria-label="settings.showAppBadge ? 'The app icon badge is on' : 'The app icon badge is off'"
+                data-testid="app-badge-toggle"
+                @change="settings.setShowAppBadge(($event.target as HTMLInputElement).checked)"
+              />
+            </label>
+          </div>
+        </details>
+
+        <!-- Reading & mail (item 6): the reader and the actions the
+             register offers, one group. -->
+        <div class="card mt-4 border border-base-300 bg-base-100">
+          <div class="card-body gap-4 p-4 md:p-5">
+            <h3 class="card-title text-[13px] font-semibold">Reading &amp; mail</h3>
+
             <!-- WP 2.23: the reader's prose scale — the register never scales -->
             <fieldset class="space-y-2">
               <legend class="text-[12.5px] font-medium">Reading text size</legend>
@@ -368,33 +426,6 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
             </fieldset>
 
             <hr class="border-base-300" />
-
-            <!-- WP 2.22: the PWA app-icon badge (feature-detected; the
-                 control stays, the API quietly does nothing where absent) -->
-            <label
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-              :class="settings.showAppBadge ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
-            >
-              <span class="min-w-0">
-                <span class="block text-[12.5px] font-medium">Unread badge on the app icon</span>
-                <span class="agate block">Mirrors the folio count onto the installed app's icon where the browser supports it. Purely cosmetic.</span>
-              </span>
-              <input
-                class="toggle toggle-primary toggle-sm flex-none"
-                type="checkbox"
-                :checked="settings.showAppBadge"
-                :aria-label="settings.showAppBadge ? 'The app icon badge is on' : 'The app icon badge is off'"
-                data-testid="app-badge-toggle"
-                @change="settings.setShowAppBadge(($event.target as HTMLInputElement).checked)"
-              />
-            </label>
-          </div>
-        </div>
-
-        <!-- Actions (W1 organize, Round 3) -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
-          <div class="card-body gap-4 p-4 md:p-5">
-            <h3 class="card-title text-[13px] font-semibold">Actions</h3>
 
             <fieldset class="space-y-2" :disabled="!mail.canOrganize">
               <legend class="sr-only">Organize actions</legend>
@@ -639,6 +670,45 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               consent lasts for the session, then the record asks again.
             </p>
 
+            <!-- Owner decision (item 7): the per-sender-domain whitelist —
+                 "Always allow from <domain>" from the consent card lands here;
+                 entries load images WITHOUT asking, tracked pixels included. -->
+            <div
+              v-if="settings.remoteImageDomains.length"
+              class="space-y-1.5"
+              data-testid="remote-image-whitelist"
+            >
+              <h4 class="agate font-semibold uppercase tracking-[0.08em] text-base-content/55">
+                Senders whose images always load
+              </h4>
+              <div
+                v-for="domain in settings.remoteImageDomains"
+                :key="domain"
+                class="flex items-center gap-2 rounded-field border border-base-300 px-3 py-1.5"
+              >
+                <IconGlyph name="image" :size="13" class="flex-none text-base-content/55" />
+                <span class="min-w-0 flex-1 truncate text-[12.5px]">{{ domain }}</span>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-xs btn-circle flex-none"
+                  :aria-label="`Forget ${domain} — ask for consent again`"
+                  :title="`Forget ${domain}`"
+                  @click="settings.removeSenderDomain(domain)"
+                >
+                  <IconGlyph name="close" :size="12" />
+                </button>
+              </div>
+              <p class="agate text-base-content/55">
+                Exact domain match only — github.com never covers mail.github.com.
+                Removing an entry asks for consent again on the next record.
+              </p>
+            </div>
+            <p v-else class="agate text-base-content/55">
+              No sender is remembered yet — “Always allow from …” in the record sheet
+              adds a domain here. Its images then load without asking, tracked pixels
+              included; remove an entry to ask again.
+            </p>
+
             <!-- WP 4.3: the push enrichment opt-in (count-only is the default) -->
             <hr class="border-base-300" />
             <label
@@ -673,7 +743,7 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
             >
               <span class="min-w-0">
                 <span class="block text-[12.5px] font-medium">Keep opened records for offline</span>
-                <span class="agate block">Opened records stay readable without a connection (PWA on a phone, flaky links). The record texts persist in this browser's profile storage — up to 100 entries, oldest evicted. Filing or deleting a record clears its copy.</span>
+                <span class="agate block">Opened records stay readable without a connection (PWA on a phone, flaky links). The record texts persist in this browser's profile storage — up to 100 entries, oldest evicted. Filing or deleting a record clears its copy; switching this off clears all of them.</span>
               </span>
               <input
                 class="toggle toggle-primary toggle-sm flex-none"
@@ -800,18 +870,16 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
           </div>
         </div>
 
-        <!-- About / status -->
+        <!-- Status (item 6): the live ops facts — versions, backend
+             health, feed cadence, cache. -->
         <div class="card mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-3 p-4 md:p-5">
-            <h3 class="card-title text-[13px] font-semibold">About &amp; status</h3>
+            <h3 class="card-title text-[13px] font-semibold">Status</h3>
 
             <!-- minmax(0,1fr): the value column must shrink below the
                  longest line (truncate handles the rest) — an auto minimum
                  here blew the card past the phone viewport -->
             <dl class="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5">
-              <dt class="agate w-28 text-right">Version</dt>
-              <dd class="text-[12.5px] tabular">Talaria v{{ appVersion }}</dd>
-
               <template v-if="health?.version">
                 <dt class="agate w-28 text-right">Sidecar</dt>
                 <dd class="min-w-0 text-[12.5px] tabular">
@@ -885,6 +953,15 @@ const posture = computed<"read-only" | "organize" | "organize-drafts" | "organiz
               </p>
               <p v-else class="agate" role="status">Reading the cache stats…</p>
             </div>
+          </div>
+        </div>
+
+        <!-- About (item 6): the app version and the honest posture notice. -->
+        <div class="card mt-4 border border-base-300 bg-base-100">
+          <div class="card-body gap-3 p-4 md:p-5">
+            <h3 class="card-title text-[13px] font-semibold">About</h3>
+
+            <p class="text-[12.5px] tabular">Talaria v{{ appVersion }}</p>
 
             <div class="alert alert-soft py-2.5" role="note">
               <IconGlyph name="book" :size="16" class="text-base-content/60" />

@@ -89,6 +89,29 @@ export async function evictMessageCache(ids: string[]): Promise<void> {
 }
 
 /**
+ * Which cached URLs go when the offline-body opt-in is turned OFF: all of
+ * them. The toggle's promise ("records are not kept offline") is only true
+ * if disabling drops what earlier sessions cached. Pure + exported so the
+ * decision is testable without a Cache API.
+ */
+export function planBodyPurge(urls: string[]): string[] {
+  return [...urls];
+}
+
+/** Purge the whole message-body cache (offline opt-in turned off). */
+export async function purgeMessageCache(): Promise<void> {
+  try {
+    const cache = await caches.open(MESSAGE_BODY_CACHE);
+    const keys = await cache.keys();
+    for (const url of planBodyPurge(keys.map((request) => request.url))) {
+      await cache.delete(url);
+    }
+  } catch {
+    /* no Cache API — nothing to purge */
+  }
+}
+
+/**
  * Fetch-through the GET route (the workbox runtime cache intercepts the
  * fetch transparently). Returns null on any failure — the caller falls
  * back to its normal path.

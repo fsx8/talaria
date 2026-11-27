@@ -3,7 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { defineStore } from "pinia";
+import { purgeMessageCache } from "../api/body-cache";
 import type { Account } from "../api/types";
+import { normalizeWhitelistDomain } from "../composables/senderDomain";
 import { resolveThemeId, themeEntry } from "../theming";
 
 /**
@@ -42,6 +44,10 @@ export interface SettingsSnapshot {
   alwaysLoadRemoteImages: boolean;
   /** Remote images: keep stripping silently, hide the per-message button. */
   neverAskRemoteImages: boolean;
+  /** Remote images: sender domains whose images load without asking
+   *  (owner decision, item 7). Lowercased entries WITHOUT the @; exact
+   *  matching only — a parent never covers its subdomains. */
+  remoteImageDomains: string[];
   /** Accounts hidden from the rail, the register and the tallies (client-side). */
   hiddenAccountIds: string[];
   /* ---- Stage 3 (W2 drafts) ---- */
@@ -75,6 +81,7 @@ const DEFAULTS: SettingsSnapshot = {
   searchScope: "all",
   alwaysLoadRemoteImages: false,
   neverAskRemoteImages: false,
+  remoteImageDomains: [],
   hiddenAccountIds: [],
   showComposer: true,
   showAppBadge: true,
@@ -117,6 +124,18 @@ function load(): SettingsSnapshot {
           parsed.alwaysLoadRemoteImages === undefined ? DEFAULTS.alwaysLoadRemoteImages : parsed.alwaysLoadRemoteImages === true,
         neverAskRemoteImages:
           parsed.neverAskRemoteImages === undefined ? DEFAULTS.neverAskRemoteImages : parsed.neverAskRemoteImages === true,
+        remoteImageDomains: Array.isArray(parsed.remoteImageDomains)
+          ? [
+              // Dedupe on the normalized form; normalizeWhitelistDomain drops
+              // unusable entries (empty, spaced, no dot) from old snapshots.
+              ...new Set(
+                parsed.remoteImageDomains
+                  .filter((d): d is string => typeof d === "string")
+                  .map(normalizeWhitelistDomain)
+                  .filter((d): d is string => d !== null),
+              ),
+            ]
+          : DEFAULTS.remoteImageDomains,
         hiddenAccountIds: Array.isArray(parsed.hiddenAccountIds)
           ? parsed.hiddenAccountIds.filter((id): id is string => typeof id === "string")
           : DEFAULTS.hiddenAccountIds,
@@ -206,6 +225,7 @@ export const useSettingsStore = defineStore("settings", {
         searchScope: this.searchScope,
         alwaysLoadRemoteImages: this.alwaysLoadRemoteImages,
         neverAskRemoteImages: this.neverAskRemoteImages,
+        remoteImageDomains: [...this.remoteImageDomains],
         hiddenAccountIds: [...this.hiddenAccountIds],
         showComposer: this.showComposer,
         showAppBadge: this.showAppBadge,
@@ -277,11 +297,15 @@ export const useSettingsStore = defineStore("settings", {
       this.apply();
     },
 
-    /** WP 4.5: the offline body cache opt-in (a transport switch only —
-     *  the GET route the workbox runtime cache intercepts). */
+    /** WP 4.5: the offline body cache opt-in. Turning it OFF purges the
+     *  cached bodies: the toggle's promise ("records are not kept offline")
+     *  must hold for copies earlier sessions cached, not only for future
+     *  writes (the GET route is skipped when the flag is off — that alone
+     *  would leave the old entries on disk). */
     setOfflineBodyCache(on: boolean) {
       this.offlineBodyCache = on;
       persist(this.snapshot());
+      if (!on) void purgeMessageCache();
     },
 
     /** WP 4.3: the opt-in push enrichment. When a subscription exists, the
@@ -312,6 +336,26 @@ export const useSettingsStore = defineStore("settings", {
     /** "Never ask": keep stripping silently and hide the per-message button. */
     setNeverAskRemoteImages(on: boolean) {
       this.neverAskRemoteImages = on;
+      persist(this.snapshot());
+    },
+
+    /** Remote images: remember a sender's domain (normalized, lowercased,
+     *  without the @). Idempotent; a subdomain is its own entry. */
+    allowSenderDomain(raw: string) {
+      const domain = normalizeWhitelistDomain(raw);
+      if (!domain) return;
+      if (this.remoteImageDomains.some((entry) => entry === domain)) return;
+      this.remoteImageDomains = [...this.remoteImageDomains, domain];
+      persist(this.snapshot());
+    },
+
+    /** Remote images: forget one sender domain (by exact stored entry or
+     *  any spelling that normalizes to it). */
+    removeSenderDomain(raw: string) {
+      const domain = normalizeWhitelistDomain(raw);
+      const next = this.remoteImageDomains.filter((entry) => entry !== domain && entry !== raw.toLowerCase().replace(/^@+/, ""));
+      if (next.length === this.remoteImageDomains.length) return;
+      this.remoteImageDomains = next;
       persist(this.snapshot());
     },
 

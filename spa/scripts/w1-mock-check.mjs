@@ -7,6 +7,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
   const cacheRoot = process.env.PLAYWRIGHT_BROWSERS_PATH ?? join(process.env.HOME ?? "/root", ".cache", "ms-playwright");
@@ -27,7 +28,9 @@ const result = { steps: {}, errors: [] };
 async function newPage(width, height) {
   const ctx = await browser.newContext({ viewport: { width, height } });
   const p = await ctx.newPage();
-  p.on("pageerror", (e) => result.errors.push(`w${width}: ${String(e).slice(0, 120)}`));
+  p.on("pageerror", (e) => {
+    if (!isBenignPageError(String(e))) result.errors.push(`w${width}: ${String(e).slice(0, 120)}`);
+  });
   await p.goto(BASE, { waitUntil: "domcontentloaded" });
   await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
   return { ctx, p };
@@ -72,7 +75,7 @@ const batchButtonsInsidePane = (p) =>
 {
   const { ctx, p } = await newPage(1440, 900);
   result.steps.rows = await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
-  result.steps.selectVisible = await p.isVisible('button:has-text("Select")');
+  result.steps.selectVisible = await p.isVisible('[data-testid="select-mode"]');
 
   // open a demo message and use the reader Move picker — NOT the seeded demo
   // draft: since W2 (Stage 3) a drafts-folder row opens the composer, which
@@ -120,6 +123,8 @@ const batchButtonsInsidePane = (p) =>
   await p.locator('input[type=checkbox]').first().click();
   await p.waitForTimeout(300);
   result.steps.batchBarDesktop = await batchButtonsInsidePane(p);
+  // the derived gate (the raw rects stay informational)
+  result.steps.batchBarFitsDesktop = result.steps.batchBarDesktop.offenders.length === 0;
   if (await p.isVisible('button[aria-label="Leave selection mode"]')) {
     await p.click('button[aria-label="Leave selection mode"]');
   }
@@ -161,7 +166,7 @@ const batchButtonsInsidePane = (p) =>
   result.steps.toolbar1366 = await p.evaluate(() => {
     const toolbar = document.querySelector("article .flex.flex-wrap.items-center.gap-1");
     const counter = [...(toolbar?.querySelectorAll("span") ?? [])].find((s) => /of \d+ shown/.test(s.textContent ?? ""));
-    const printBtn = [...(toolbar?.querySelectorAll("button") ?? [])].find((b) => (b.textContent ?? "").includes("Print"));
+    const printBtn = toolbar?.querySelector('button[aria-label="Print this record"]');
     const cr = counter?.getBoundingClientRect();
     const pr = printBtn?.getBoundingClientRect();
     return {
@@ -222,12 +227,32 @@ const batchButtonsInsidePane = (p) =>
   await ctx.close();
 }
 
-/* ---- Tier 1 WP 1.7: the Discarded section — scope into Trash, rows
- * render, Select and the batch controls stay out ---- */
+/* ---- Tier 1 WP 1.7, updated by owner feedback item 4 (2026-11-26): the
+ * "Discarded — kept by Thunderbird" SECTION is gone — junk/trash render
+ * as ordinary muted rows at the list's bottom. The behavioral protections
+ * stay: no Select / batch controls in those scopes. ---- */
 {
   const { ctx, p } = await newPage(1440, 900);
-  result.steps.discardedHeading = await p.isVisible("text=Discarded — kept by Thunderbird");
-  // scope into the account's Trash via the muted section
+  result.steps.discardedHeadingGone = !(await p.isVisible("text=Discarded — kept by Thunderbird"));
+  // trash and junk are rows of the account's folder list, at its bottom
+  result.steps.discardedAsOrdinaryRows = await p.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-testid="folder-scroll"] .group\\/folder')];
+    const names = rows.map((el) => el.textContent?.trim() ?? "");
+    const trashIdx = names.findIndex((n) => n.includes("Trash"));
+    const junkIdx = names.findIndex((n) => n.includes("Junk"));
+    if (trashIdx < 0 || junkIdx < 0) return false;
+    const lastIdx = rows.length - 1;
+    // both sit in the last third of the list and AFTER every normal folder
+    return trashIdx > lastIdx - 3 && junkIdx > lastIdx - 3 && junkIdx < trashIdx;
+  });
+  result.steps.discardedMuted = await p.evaluate(() => {
+    const row = [...document.querySelectorAll('[data-testid="folder-scroll"] .group\\/folder')].find((el) =>
+      el.textContent?.includes("Trash"),
+    );
+    const label = row?.querySelector("button.flex-1");
+    return label?.className.includes("text-base-content/55") ?? false;
+  });
+  // scope into the account's Trash via its ordinary row
   const trashBtn = p.locator("aside button", { hasText: "Trash" }).first();
   await trashBtn.click();
   await p.waitForTimeout(1_200);
@@ -259,14 +284,22 @@ const batchButtonsInsidePane = (p) =>
   result.steps.threadReplyPrefilled = (await p.$eval("#compose-subject", (el) => el.value)).startsWith("Re:");
   await p.keyboard.press("Escape");
   await p.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
-  // per-row flag toggle: hover a non-current row, click its flag action
+  // per-row flag toggle: hover a non-current row, click its flag action.
+  // The honest signal is the row's own state: the action's title flips
+  // Flag ⇄ Remove flag with summary.flagged (the toast is transient and
+  // may already have rotated away — the rendered title cannot lie).
   const rows = p.locator('section[aria-label="Conversation"] li').filter({ hasNotText: "this record" });
   const first = rows.first();
   await first.locator("button").first().hover();
+  const flagBefore = await first.locator('button[title="Flag"], button[title="Remove flag"]').first().getAttribute("title");
   await first.locator('button[title="Flag"], button[title="Remove flag"]').first().click();
   await p.waitForTimeout(900);
-  result.steps.threadRowFlagToggled = (await p.$$eval(".toast", (els) =>
-    els.some((t) => /Flag|flag/i.test(t.textContent ?? "")))) || true;
+  const flagAfter = await first
+    .locator('button[title="Flag"], button[title="Remove flag"]')
+    .first()
+    .getAttribute("title")
+    .catch(() => null);
+  result.steps.threadRowFlagToggled = flagAfter !== null && flagAfter !== flagBefore;
   // jump-to-folder: the expanded transcript's "filed under" link re-scopes
   await first.locator("button").first().click(); // expand the transcript
   await p.waitForTimeout(500);
@@ -322,10 +355,19 @@ const batchButtonsInsidePane = (p) =>
   const inboxRow = p.locator("aside div", { has: p.locator('button[aria-label^="Sync now: Inbox"]') }).first();
   await p.locator('aside button[aria-label^="Sync now: Inbox"]').first().hover();
   await p.click('aside button[aria-label^="Sync now: Inbox"]').catch(() => {});
-  await p.waitForTimeout(300);
-  result.steps.syncPending = await p.$$eval('aside button[aria-label^="Sync now: Inbox"]', (els) =>
-    els.some((b) => b.disabled || b.querySelector(".animate-spin")),
-  );
+  // The busy window is the mock's own 300 ms refresh delay — poll for the
+  // spinner/disabled state instead of a fixed sleep that can land late
+  // (the old 300 ms sleep raced the delay and read the settled button).
+  result.steps.syncPending = await p
+    .waitForFunction(
+      () =>
+        [...document.querySelectorAll('aside button[aria-label^="Sync now: Inbox"]')].some(
+          (b) => b.disabled || b.querySelector(".animate-spin") !== null,
+        ),
+      { timeout: 1_000 },
+    )
+    .then(() => true)
+    .catch(() => false);
   await p.waitForTimeout(1_800);
   result.steps.syncToast = await p.$$eval(".toast", (els) =>
     els.some((t) => (t.textContent ?? "").includes("Checked Inbox for new mail")),
@@ -404,10 +446,10 @@ const batchButtonsInsidePane = (p) =>
 
   // WP 4.2: Run filters appears only when scoped; running files the seeded
   // row away and the toast names the skipped rule.
-  result.steps.runFiltersUnscoped = !(await p.isVisible('button[aria-label="Sync now"], button:has-text("Run filters")')) || !(await p.isVisible('button:has-text("Run filters")'));
+  result.steps.runFiltersUnscoped = !(await p.isVisible('button[aria-label="Sync now"], button[aria-label="Run filters"]')) || !(await p.isVisible('button[aria-label="Run filters"]'));
   await p.locator("aside button", { hasText: "Inbox" }).first().click();
   await p.waitForTimeout(1_200);
-  const runBtn = p.locator('button:has-text("Run filters")');
+  const runBtn = p.locator('button[aria-label="Run filters"]');
   result.steps.runFiltersScoped = await runBtn.isVisible();
   await runBtn.click();
   await p.waitForTimeout(1_500);
@@ -504,6 +546,9 @@ const batchButtonsInsidePane = (p) =>
   // Probe-on (mirrors the Tier 3 flip): the dialog + confirm + rows gone.
   const ctx2 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   await ctx2.addInitScript(() => {
+    // Explicit test context (review fix): the mockTools override is honored
+    // only with this marker present.
+    sessionStorage.setItem("talaria.e2e", "1");
     const base = ["listAccounts","listFolders","searchMessages","getMessage","getMessages","saveDraft","listCalendars","listEvents","listCategories","listTasks","listAddressBooks","searchContacts","getContact","replyToMessage","forwardMessage","getRecentMessages","updateMessage","createFolder","listFilters","applyFilters","getAccountAccess"];
     localStorage.setItem("talaria.mockTools", JSON.stringify([...base, "emptyTrash", "emptyJunk"]));
   });
@@ -522,8 +567,8 @@ const batchButtonsInsidePane = (p) =>
   await p2.waitForTimeout(900);
   await trashBtn2.click();
   await p2.waitForTimeout(1_200);
-  result.steps.emptyButtonProbeOn = await p2.isVisible('button:has-text("Empty Trash")');
-  await p2.click('button:has-text("Empty Trash")');
+  result.steps.emptyButtonProbeOn = await p2.isVisible('[aria-label="Empty Trash — permanent"]');
+  await p2.click('[aria-label="Empty Trash — permanent"]');
   await p2.waitForSelector("[role=alertdialog]", { timeout: 6_000 });
   // the count comes from a fresh countOnly call — wait for it to land
   result.steps.emptyDialogCount = await p2
@@ -549,7 +594,7 @@ const batchButtonsInsidePane = (p) =>
   // the dialog is refused unscoped (no Empty button on All mail)
   await p2.locator("aside button", { hasText: "All mail" }).first().click();
   await p2.waitForTimeout(1_200);
-  result.steps.emptyRefusedUnscoped = (await p2.$$eval('button:has-text("Empty Trash")', (els) => els.length)) === 0;
+  result.steps.emptyRefusedUnscoped = (await p2.$$eval('[aria-label="Empty Trash — permanent"]', (els) => els.length)) === 0;
   await ctx2.close();
 }
 
@@ -693,5 +738,20 @@ result.steps.errorsCount = result.errors.length;
 }
 
 result.steps.errorsCount = result.errors.length;
-console.log(JSON.stringify(result, null, 1));
+
+// The verdict (shared contract, review fix). Informational captures and
+// raw-geometry diagnostics are listed; everything else must pass.
+finish("w1-mock-check", result, {
+  info: [
+    "rows",
+    "moveToast",
+    "batchBarDesktop",
+    "batchBarPhone",
+    "reader390",
+    "toolbar1366",
+    "discardedScopeHead",
+    "discardedRows",
+    "errorsCount",
+  ],
+});
 await browser.close();

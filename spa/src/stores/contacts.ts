@@ -62,7 +62,11 @@ export const useContactsStore = defineStore("contacts", {
     async search(query: string, offset = 0) {
       this.error = null;
       if (offset === 0) {
-        this.loading = this.contacts.length === 0;
+        // Every re-file is visible: the flag stays up on a RE-search too
+        // (rows stay as the stale page; the view's delayed pending line
+        // carries the news once the wait earns it). The skeleton shows
+        // only where there is nothing to show yet.
+        this.loading = true;
         this.query = query;
       } else {
         this.appending = true;

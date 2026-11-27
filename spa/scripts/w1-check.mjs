@@ -5,6 +5,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finishCritical } from "./verdict.mjs";
 
 const BASE = process.env.TALARIA_BASE ?? "http://thunderbird:8942";
 const SHOTS = "../docs/local/screenshots/round3";
@@ -59,8 +60,19 @@ result.steps.testFolder = "discovered";
 
 const folioText = () =>
   page.$eval("header span.tabular", (el) => el.textContent?.trim()).catch(() => null);
-const rowHasDot = () =>
-  page.$eval('[aria-label="Messages"] [role=option]', (el) => el.querySelector(".unread-dot") !== null).catch(() => null);
+let victimSubject = "";
+/** The moved/restored mail's OWN row (by subject) — never "whatever row is
+ *  first": after the sidebar reorder the register shows needle-matching
+ *  rows from several folders, and row 0 is not reliably the victim. */
+const victimRow = () =>
+  page
+    .locator('[aria-label="Messages"] [role=option]')
+    .filter({ hasText: victimSubject })
+    .first();
+const victimHasDot = () =>
+  victimRow()
+    .evaluate((el) => el.querySelector(".unread-dot") !== null)
+    .catch(() => null);
 
 async function shot(name) {
   await page.screenshot({ path: `${SHOTS}/${name}.png` });
@@ -137,7 +149,10 @@ await page.waitForFunction(
 );
 await page.waitForTimeout(1500); // let the virtualizer settle before hitting the row
 
-result.steps.unreadBefore = await rowHasDot();
+result.steps.unreadBefore = await victimHasDot();
+const preSubject = await page
+  .$eval('[aria-label="Messages"] [role=option]', (el) => (el.textContent ?? "").trim())
+  .catch(() => "");
 await shot("w1-mark-as-read-before");
 
 // Hover quick-actions (flag + read toggles, overlay, confirmation-free).
@@ -171,10 +186,12 @@ async function openSheet() {
       await page.waitForTimeout(1_000);
     }
     const count = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
+    const texts = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.map((el) => (el.textContent ?? "").trim()));
     for (let i = 0; i < Math.min(count, 3); i++) {
       await page.locator('[aria-label="Messages"] [role=option]').nth(i).click().catch(() => {});
       try {
         await page.waitForSelector("article.record-sheet", { timeout: 20_000 });
+        victimSubject = (await page.$eval("article h2", (el) => el.textContent?.trim())) ?? texts[i] ?? "";
         return i;
       } catch { /* next row */ }
       const err = await page.isVisible("article, section >> text=Message not found");
@@ -183,10 +200,14 @@ async function openSheet() {
   }
   return -1;
 }
-result.steps.sheetOpenedForRow = await openSheet();
-if (result.steps.sheetOpenedForRow < 0) throw new Error("no row opened the record sheet");
+const openedAtIndex = await openSheet();
+// openSheet returns the row index (0 is a successful open) — normalize for
+// the verdict contract, which only accepts true/"captured".
+result.steps.sheetOpenedForRow = openedAtIndex >= 0;
+if (openedAtIndex < 0) throw new Error("no row opened the record sheet");
 await page.waitForTimeout(2500);
-result.steps.unreadAfterOpen = await rowHasDot();
+if (!victimSubject) victimSubject = preSubject;
+result.steps.unreadAfterOpen = await victimHasDot();
 result.steps.toolbarVisible = await page.isVisible('article button[title="Mark unread"], article button[title="Mark read"]');
 await shot("w1-mark-as-read-reader");
 
@@ -204,15 +225,40 @@ const movingBack = currentPath === TEST_PATH;
 const targetPath = movingBack ? TEST_PATH.replace(/\/Talaria-Test$/, "/INBOX") : TEST_PATH;
 result.steps.movingBackToInbox = movingBack;
 result.steps.rowsBeforeMove = await page.$$eval('[aria-label="Messages"] [role=option]', els => els.length);
-await page.click(`[data-folder-path="${targetPath}"]`);
-await page.waitForTimeout(1500);
-result.steps.toastAfterMove = await page
-  .$eval(".toast", (el) => el.textContent?.trim().slice(0, 80))
-  .catch(() => null);
-// The IMAP move carries copy+expunge semantics — the test mail exists in two
-// identical copies, so the assertion is "one row left the register".
-const rowsAfterMove = await page.$$eval('[aria-label="Messages"] [role=option]', els => els.length);
-result.steps.rowLeftRegister = rowsAfterMove === result.steps.rowsBeforeMove - 1;
+await page.click(`[data-folder-path="${targetPath}"]`).catch(() => {});
+// The move's visible feedback races THREE clocks: the optimistic removal
+// (immediate), the settle refresh re-adding the mail's NEW copy (same text,
+// new id — copy+expunge semantics), and Vue re-rendering the picker's
+// folder list (per-folder unread counts move nodes between Playwright's
+// actionability check and the dispatched click — observed live 2026-11-26
+// as silent no-op clicks). Assert the FIRST feedback signal — count drop
+// or the marginalia toast — and RE-OPEN + RE-CLICK on silence; the later
+// re-entry of the new copy is expected behavior, not a failure.
+let toastSeen = "";
+let moveFeedback = false;
+for (let attempt = 0; attempt < 3 && !moveFeedback; attempt++) {
+  if (attempt > 0) {
+    if (!(await openPicker())) break;
+    await page.click(`[data-folder-path="${targetPath}"]`).catch(() => {});
+  }
+  for (let i = 0; i < 10 && !moveFeedback; i++) {
+    await page.waitForTimeout(500);
+    if (!toastSeen) {
+      toastSeen = await page
+        .$eval(".toast", (el) => el.textContent?.trim().slice(0, 80))
+        .catch(() => "");
+      if (toastSeen.includes("Filed entry under")) moveFeedback = true;
+    }
+    if (!moveFeedback) {
+      const count = await page
+        .$$eval('[aria-label="Messages"] [role=option]', (els) => els.length)
+        .catch(() => -1);
+      if (count >= 0 && count === result.steps.rowsBeforeMove - 1) moveFeedback = true;
+    }
+  }
+}
+result.steps.toastAfterMove = toastSeen;
+result.steps.rowLeftRegister = moveFeedback;
 await shot("w1-moved-toast");
 
 // NOTE: the reverse move is exercised naturally on alternating runs (see
@@ -224,17 +270,20 @@ await shot("w1-moved-toast");
 // shows "Mark read" the copy is already unread → nothing to restore.
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 45_000 });
 await page.waitForTimeout(1000);
-await page.hover('[aria-label="Messages"] [role=option]');
+const vrow = victimRow();
+await vrow.hover();
 await page.waitForTimeout(300);
-const toggleTitle = await page
-  .$eval('[aria-label="Messages"] [role=option] button[title^="Mark"]', (el) => el.getAttribute("title"))
+const toggleTitle = await vrow
+  .locator('button[title^="Mark"]')
+  .first()
+  .getAttribute("title")
   .catch(() => null);
 if (toggleTitle === "Mark unread") {
-  await page.click('[aria-label="Messages"] [role=option] button[title="Mark unread"]');
+  await vrow.locator('button[title="Mark unread"]').first().click();
   await page.waitForTimeout(1500);
 }
 result.steps.rowToggleWas = toggleTitle;
-result.steps.unreadRestored = await rowHasDot();
+result.steps.unreadRestored = await victimHasDot();
 
 // Settings: the Actions section + the show/hide switch round-trip.
 await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
@@ -292,22 +341,35 @@ try {
     // The delete, through the same tool the UI rides.
     await api("updateMessage", { messageIds: [victim.id], folderPath: victim.folderPath, trash: true });
     // Verify in Trash via a scoped search (the stateless-addon rule: read
-    // back before trusting; IMAP settles can take a while — poll a bit).
+    // back before trusting). IMAP settles on this provider can take minutes
+    // (observed 2026-11-26: a >60 s append is normal) and the account owns
+    // ITS OWN trash folder — search every trash folder for the id, not just
+    // the first, and keep polling up to ~2 min.
     const folders = await api("listFolders", {});
-    const trashPath = folders.find((f) => f.type === "trash")?.path;
-    let inTrash = false;
-    for (let attempt = 0; attempt < 6 && !inTrash; attempt++) {
-      await new Promise((r) => setTimeout(r, 4_000));
-      const trashRows = trashPath
-        ? await api("searchMessages", { query: "", folderPath: trashPath, maxResults: 50 })
-        : { messages: [] };
-      inTrash = trashRows.messages.some((m) => m.id === victim.id);
+    const trashPaths = folders.filter((f) => f.type === "trash").map((f) => f.path);
+    let inTrashPath = null;
+    outer: for (let attempt = 0; attempt < 12 && !inTrashPath; attempt++) {
+      await new Promise((r) => setTimeout(r, 10_000));
+      for (const trashPath of trashPaths) {
+        const trashRows = await api("searchMessages", { query: "", folderPath: trashPath, maxResults: 200 });
+        if (trashRows.messages.some((m) => m.id === victim.id)) {
+          inTrashPath = trashPath;
+          break outer;
+        }
+      }
     }
-    result.steps.trashVerifiedInTrash = inTrash;
-    // Restore: re-file from Trash back to the test folder.
-    if (inTrash && trashPath) {
-      await api("updateMessage", { messageIds: [victim.id], folderPath: trashPath, moveTo: TEST_PATH });
-      result.steps.trashRestored = true;
+    result.steps.trashVerifiedInTrash = Boolean(inTrashPath);
+    // Restore: re-file from Trash back to the test folder, then READ BACK —
+    // success:true is acceptance, never durability (the same settle rule).
+    if (inTrashPath) {
+      await api("updateMessage", { messageIds: [victim.id], folderPath: inTrashPath, moveTo: TEST_PATH });
+      let restored = false;
+      for (let attempt = 0; attempt < 12 && !restored; attempt++) {
+        await new Promise((r) => setTimeout(r, 10_000));
+        const back = await api("searchMessages", { query: "", folderPath: TEST_PATH, maxResults: 50 });
+        restored = back.messages.some((m) => m.id === victim.id);
+      }
+      result.steps.trashRestored = restored;
     }
   }
 } catch (err) {
@@ -336,5 +398,14 @@ try {
   result.errors.push("archive round-trip: " + String(err).slice(0, 120));
 }
 
-console.log(JSON.stringify(result, null, 1));
+// The honest real-mode verdict (review fix): non-zero on page errors or a
+// failed critical step. Real mailboxes vary — only the steps that MUST
+// hold on a healthy sidecar gate (folder discovery, the reversible (review fix): non-zero on page errors or a
+// failed critical step. Real mailboxes vary — only the steps that MUST
+// hold on a healthy sidecar gate (folder discovery, the reversible
+// round-trips, the register behaviors). Observations like
+// archiveResolved (null = this account has no Archive) stay informational.
+finishCritical("w1-check", result, {
+  critical: ["sheetOpenedForRow", "toolbarVisible", "pickerVisible", "rowLeftRegister", "unreadRestored", "trashVictimFound", "trashRestored"],
+});
 await browser.close();

@@ -5,6 +5,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 
 function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -22,16 +23,28 @@ function findChrome() {
 }
 
 const browser = await chromium.launch({ executablePath: findChrome(), args: ["--no-sandbox"] });
-const page = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+// Explicit test context (review fix): the mock backend honors the
+// talaria.mockTools localStorage override only when the harness left this
+// marker — a plain demo session always gets the honest live mirror.
+await context.addInitScript(() => {
+  sessionStorage.setItem("talaria.e2e", "1");
+});
+const page = await context.newPage();
+// MOCK_BASE honors the shared dev-server contract (like the other mock
+// harnesses; CI points this at its own :5173 server).
+const BASE = process.env.MOCK_BASE ?? "http://localhost:5173";
 const errors = [];
-page.on("pageerror", (e) => errors.push(String(e).slice(0, 140)));
+page.on("pageerror", (e) => {
+  if (!isBenignPageError(String(e))) errors.push(String(e).slice(0, 140));
+});
 page.on("console", (m) => {
-  if (m.type() === "error") errors.push(`console: ${m.text().slice(0, 120)}`);
+  if (m.type() === "error" && !isBenignPageError(m.text())) errors.push(`console: ${m.text().slice(0, 120)}`);
 });
 
 const result = { steps: {}, errors };
 
-await page.goto("http://localhost:5173", { waitUntil: "domcontentloaded" });
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 
 /* 1. compose new → chips → save (mock saves instantly) */
@@ -121,7 +134,7 @@ await page.keyboard.press("d");
 await page.waitForTimeout(1200);
 await page.locator('[aria-label="Messages"] [role=option]', { hasText: "Mock composer round-trip" }).first().click();
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
-await page.click('.compose-sheet button:has-text("Discard")');
+await page.click('[data-testid="discard-draft"]');
 await page.waitForSelector("text=Discard this draft?", { timeout: 6_000 });
 await page.click('[aria-label="Drafts composer"] button:has-text("Move to Trash")');
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
@@ -226,8 +239,16 @@ await page.waitForTimeout(400);
 result.steps.attachListed = await page.isVisible("text=stage3-attachment.txt");
 await page.click('.compose-sheet button:has-text("Save draft")');
 await page.waitForSelector(".compose-sheet >> text=Draft saved", { timeout: 20_000 });
-const attachDraftId = true;
-result.steps.attachSaved = attachDraftId;
+// The real check (review fix): the SAVED draft carries the attachment —
+// read back through the seam, never a hardcoded marker.
+result.steps.attachSaved = await page.evaluate(async () => {
+  const { getBackend } = await import("/src/api/index.ts");
+  const drafts = await getBackend().searchMessages({ text: "Attachment harness draft" });
+  if (drafts.totalMatches === 0) return false;
+  const row = drafts.messages[0];
+  const detail = await getBackend().getMessage(row.id, row.folderPath);
+  return (detail.attachments?.length ?? 0) > 0;
+});
 await page.keyboard.press("Escape");
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
 await page.keyboard.press("g");
@@ -370,7 +391,7 @@ if (!(await plainRow.isVisible().catch(() => false))) {
 }
 
 /* 9. settings: the composer toggle exists and works in mock */
-await page.goto("http://localhost:5173/settings", { waitUntil: "domcontentloaded" });
+await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
 await page.waitForSelector("text=Drafts composer", { timeout: 15_000 });
 result.steps.settingsTogglePresent = true;
 
@@ -388,7 +409,7 @@ const MOCK_LIVE_TOOLS_FOR_SEND = [
 await page.evaluate((tools) => {
   localStorage.setItem("talaria.mockTools", JSON.stringify([...tools, "sendMail"]));
 }, MOCK_LIVE_TOOLS_FOR_SEND);
-await page.goto("http://localhost:5173/", { waitUntil: "domcontentloaded" });
+await page.goto(`${BASE}/`, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.keyboard.press("c");
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
@@ -428,7 +449,7 @@ await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached"
 await page.evaluate(() => localStorage.removeItem("talaria.mockTools"));
 
 /* ---- Tier 1 WP 2.2/2.3: List-Unsubscribe + raw headers viewer ---- */
-await page.goto("http://localhost:5173", { waitUntil: "domcontentloaded" });
+await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.fill("#talaria-search", "weekly briefing");
 await page.waitForTimeout(900);
@@ -460,7 +481,7 @@ result.steps.headersExpanded = await page.isVisible("article.record-sheet pre");
 result.steps.headersAngleLiteral = await page.$$eval("article.record-sheet pre", (els) =>
   (els[0]?.textContent ?? "").includes("<"),
 );
-result.steps.headersCopyButton = await page.isVisible('article.record-sheet button:has-text("Copy")');
+result.steps.headersCopyButton = await page.isVisible('article.record-sheet button[aria-label="Copy headers"]');
 
 /* ---- Tier 2 WP 2.16: composer focus trap + restore · WP 2.17: draft
  * conflict notice. The mock's stored draft is mutated "server-side"
@@ -563,5 +584,20 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
 }
 
 result.steps.errorsCount = errors.length;
-console.log(JSON.stringify(result, null, 1));
+// The verdict (shared contract, review fix). Informational captures and
+// diagnostic-only composites are listed; everything else must pass.
+finish("stage3-mock-check", result, {
+  info: [
+    "discardToast",
+    "closeGuardRace",
+    "pristineClose",
+    "recipientGuard",
+    "recipientCommit",
+    "demoDraftBody",
+    "forwardDebug",
+    "richDebug",
+    "plainDebug",
+    "errorsCount",
+  ],
+});
 await browser.close();

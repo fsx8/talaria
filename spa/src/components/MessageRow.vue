@@ -202,6 +202,23 @@ const line1 = computed(() => {
   }
   return senderName(props.summary.author);
 });
+
+/** The row option's accessible NAME (review fix): sender/subject/state
+ *  only. Without an explicit label the name accumulated every descendant —
+ *  including the hover action cluster ("Delete entry (moves to Trash) Flag
+ *  Mark read…"). The visuals keep their own texts; this names the row. */
+const rowAriaLabel = computed(() => {
+  if (!props.summary) return "";
+  const state = [
+    props.summary.read ? null : "unread",
+    props.summary.flagged ? "flagged" : null,
+    hasClip.value ? "has attachments" : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const subject = props.summary.subject || "(no subject)";
+  return state ? `${line1.value} — ${subject} (${state})` : `${line1.value} — ${subject}`;
+});
 const dateLabel = computed(() => listDate(props.group?.latestDate ?? props.summary?.date ?? ""));
 const hasClip = computed(() =>
   props.summary ? (props.summary.hasAttachments ?? props.derivedAttachments) : false,
@@ -276,6 +293,7 @@ function toggleFlag() {
     :class="selected ? 'bg-base-300/70' : 'bg-transparent'"
     role="option"
     :aria-selected="selected"
+    :aria-label="rowAriaLabel"
   >
     <!-- the swipe reveal hint (WP 2.20): neutral tint, no red, on the
          edge the gesture opens -->

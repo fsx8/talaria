@@ -19,6 +19,7 @@ import { mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MODE = process.env.MODE ?? "mock";
@@ -74,7 +75,9 @@ async function newPage(width, height, mobile = false) {
     await context.grantPermissions(["notifications"], { origin: BASE });
   }
   const page = await context.newPage();
-  page.on("pageerror", (err) => result.errors.push(String(err).slice(0, 140)));
+  page.on("pageerror", (err) => {
+    if (!isBenignPageError(String(err))) result.errors.push(String(err).slice(0, 140));
+  });
   return { context, page };
 }
 
@@ -293,7 +296,9 @@ if (MODE === "mock") {
   async function realPage(width, height) {
     const p = await context.newPage();
     await p.setViewportSize({ width, height });
-    p.on("pageerror", (err) => result.errors.push(String(err).slice(0, 140)));
+    p.on("pageerror", (err) => {
+      if (!isBenignPageError(String(err))) result.errors.push(String(err).slice(0, 140));
+    });
     return p;
   }
 
@@ -373,7 +378,9 @@ if (MODE === "mock") {
   // mobile real: reader thread (a new page in the same persistent profile)
   const mPage = await realPage(390, 844);
   const m = { page: mPage, context };
-  mPage.on("console", (msg) => { if (msg.type() === "error") result.errors.push("mobile console: " + msg.text().slice(0, 120)); });
+  mPage.on("console", (msg) => {
+    if (msg.type() === "error" && !isBenignPageError(msg.text())) result.errors.push("mobile console: " + msg.text().slice(0, 120));
+  });
   await m.page.goto(BASE, { waitUntil: "domcontentloaded" });
   await m.page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 60_000 });
   result.checks.realThreadMobileOpened = await openRealThread(m.page);
@@ -423,5 +430,18 @@ if (MODE === "mock") {
 }
 
 writeFileSync(join(out, `result-${MODE}.json`), JSON.stringify(result, null, 1));
-console.log(JSON.stringify(result, null, 1));
+// The verdict (shared contract, review fix — this harness used to print
+// JSON and exit 0 in BOTH modes). Informational captures: rendered
+// headings/counts, and the real-mode observations that honestly record
+// "no threaded mail among the top rows" without failing the run.
+finish(`phase4-check (${MODE})`, result, {
+  info: [
+    "mockThreadHeader",
+    "mockDigestHeading",
+    "realThreadOpened",
+    "realThreadMobileOpened",
+    "realContactRows",
+    "realAgendaEntries",
+  ],
+});
 await browser.close();

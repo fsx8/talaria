@@ -6,11 +6,19 @@
 import { computed, onMounted, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
+import { useDelayedFlag } from "../composables/pending";
 import { useAgendaStore, AGENDA_MAX_WEEK_OFFSET } from "../stores/agenda";
 import { useMailStore } from "../stores/mail";
 
 const agenda = useAgendaStore();
 const mail = useMailStore();
+
+/* The pending vocabulary (composables/pending.ts): the first-page skeleton
+ * is earned (a fast calendar never flashes one), and paging a week over an
+ * already-loaded page shows a quiet pending line instead of silently
+ * keeping the old week for seconds. */
+const loadPending = useDelayedFlag(() => agenda.loading);
+const pagingPending = useDelayedFlag(() => agenda.loading && (agenda.events.length > 0 || agenda.tasks.length > 0));
 
 onMounted(() => {
   void agenda.load(true);
@@ -145,8 +153,8 @@ const rangeLabel = computed(() => {
     </div>
 
     <div class="min-h-0 flex-1 overflow-y-auto">
-      <!-- loading skeleton -->
-      <div v-if="agenda.loading && agenda.events.length === 0 && agenda.tasks.length === 0" class="max-w-[720px] space-y-3 px-4 py-4" aria-hidden="true">
+      <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
+      <div v-if="loadPending && agenda.events.length === 0 && agenda.tasks.length === 0" class="max-w-[720px] space-y-3 px-4 py-4" aria-hidden="true" data-testid="agenda-skeleton">
         <div class="skeleton h-3.5 w-40" />
         <div class="skeleton h-10 w-full max-w-[480px]" />
         <div class="skeleton h-10 w-2/3 max-w-[420px]" />
@@ -163,6 +171,12 @@ const rangeLabel = computed(() => {
       </div>
 
       <div v-else class="max-w-[720px] px-4 pb-8 pt-4">
+        <!-- WP 2.19: paging keeps the old week visible while the new one
+             walks — the pending line carries the news (never inside the
+             300 ms window) -->
+        <p v-if="pagingPending" class="pending-line mb-3" role="status" data-testid="agenda-pending">
+          Consulting the calendar…
+        </p>
         <!-- calendar legend: stable chips, one hue per calendar -->
         <div v-if="agenda.eventCalendars.length > 0" class="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1">
           <span v-for="calendar in agenda.eventCalendars" :key="calendar.id" class="flex items-center gap-1.5">

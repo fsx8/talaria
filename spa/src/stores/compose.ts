@@ -7,8 +7,8 @@ import DOMPurify from "dompurify";
 import { getBackend } from "../api";
 import { base64FromBytes } from "../api/mime";
 import type { ComposeTarget, DraftAttachment, DraftFields, Recipient } from "../api/backend-interface";
-import type { AttachmentInfo, MessageSummary } from "../api/types";
-import { parseAddress } from "../composables/format";
+import type { AttachmentInfo, MessageDetail, MessageSummary } from "../api/types";
+import { fullDate, parseAddress } from "../composables/format";
 import { useAccountsStore } from "./accounts";
 import { useCapabilitiesStore } from "./capabilities";
 import { useMailStore } from "./mail";
@@ -18,21 +18,27 @@ import { useToastStore } from "./toast";
 /**
  * The drafts composer (Round 3, Stage 3): reply, reply-all, forward and
  * new mail — all saving as DRAFTS into the identity's Drafts folder.
- * Sending stays outside Talaria by design (sendMail is disabled server-side
- * and the addon's skipReview block refuses direct send behind these tools;
- * this store never even builds a send call).
  *
- * Save routing per mode:
+ * Send + delete are product features since the Tier 3 flip (owner decision
+ * 2026-11-25), gated TWICE: the addon's write-tool gate lives in the TB
+ * profile's user.js (disabledTools), and the UI gate is the tools/list
+ * probe — every send affordance renders only where the probe lists
+ * sendMail (see canSend / capabilities.hasTool). A rollback of either gate
+ * re-hides the affordances without an error surface.
+ *
+ * Save routing per mode (the addon's compose tools stay refused — the
+ * sidecar rejects replyToMessage/forwardMessage outright because
+ * mode:"draft" hangs on IMAP and wedges TB's whole compose service):
  * - new/draft   → saveDraft (draftId rewrites; keepQuote=false — the editor
  *                 holds the full body, so what it shows is what stores)
- * - reply, first save → replyToMessage mode:"draft" (Thunderbird computes
- *                 Re: subject, references, quote, signature — verified live)
- * - reply, later saves → saveDraft with draftId and keepQuote=true
- *                 (replaces only the typed text, keeps the TB quote block)
- * - forward     → saveDraft, quote composed client-side (the addon's
- *                 forwardMessage mode:"draft" hangs on IMAP here — see
- *                 openForward); the composer then behaves exactly like a
- *                 new draft, quote included in the editable body.
+ * - reply/reply-all, first save → saveDraft with the quote composed
+ *                 client-side (openReply); later saves → saveDraft with
+ *                 draftId and keepQuote=true
+ * - forward     → saveDraft, quote composed client-side (openForward); the
+ *                 composer then behaves exactly like a new draft, quote
+ *                 included in the editable body
+ * - send (probe-on) → save → sendMail (skipReview:true) → file the
+ *                 redundant draft to Trash
  *
  * Autosave: debounced (20 s) after any change + on editor blur; failures
  * surface honestly (indicator + toast) — nothing is queued.
@@ -92,47 +98,69 @@ export function sanitizeComposerBody(html: string): string {
   }
 }
 
-/** The forward quote block, built from the READER's sanitized body (the
- *  html pipeline already stripped scripts; images are stripped here). What
+/** The quote header's date: the register's full localized stamp — never the
+ *  raw ISO instant the summary row carries (quote fidelity: what Thunderbird
+ *  shows in its own cites is a formatted date, and so is ours). */
+function quoteDate(iso: string): string {
+  return fullDate(iso);
+}
+
+/** Quote the original body for an HTML draft. HTML bodies pass their
+ *  sanitized markup through (DOMPurify + the file's regex belt, same
+ *  posture as sanitizeComposerBody); markdown/plain bodies are quoted as
+ *  ESCAPED TEXT (pre-wrap via <br /> joins) — quoting their raw source as
+ *  HTML put literal `**` markers into drafts and could swallow `<` as
+ *  markup. */
+function quoteBodyHtml(detail: { body: string; bodyFormat: MessageDetail["bodyFormat"]; bodyTruncated: boolean }): { html: string; truncated: boolean } {
+  const cap = (html: string): string =>
+    html.length > FORWARD_QUOTE_MAX ? `${html.slice(0, FORWARD_QUOTE_MAX)} …` : html;
+  if (detail.bodyFormat === "html") {
+    // Same sanitizer posture as the reader: no scripts, no remote images.
+    const quoted = stripForbiddenLeftovers(
+      DOMPurify.sanitize(detail.body, {
+        FORBID_TAGS: ["img", "style", "form", "input", "link", "meta"],
+        FORBID_ATTR: ["style", "srcset"],
+        ALLOWED_URI_REGEXP: /^(?:https?|mailto):/i,
+      }),
+    ).trim();
+    return { html: cap(quoted), truncated: detail.bodyTruncated };
+  }
+  const text = escapeText(detail.body.trim());
+  return { html: cap(`<p>${text.replaceAll("\n", "<br />")}</p>`), truncated: detail.bodyTruncated };
+}
+
+/** The forward quote block, built from the READER's detail (the html
+ *  pipeline already stripped scripts; images are stripped here). What
  *  the editor shows is exactly what the draft stores — Thunderbird renders
- *  this structure like its own inline forwards. */
-function forwardQuoteHtml(detail: { author: string; date: string; subject: string; recipients: string; body: string; bodyTruncated: boolean }): string {
-  // Same sanitizer posture as the reader: no scripts, no remote images.
-  const quoted = DOMPurify.sanitize(detail.body, {
-    FORBID_TAGS: ["img", "style", "form", "input", "link", "meta"],
-    FORBID_ATTR: ["style", "srcset"],
-    ALLOWED_URI_REGEXP: /^(?:https?|mailto):/i,
-  }).trim();
-  const capped = quoted.length > FORWARD_QUOTE_MAX ? `${quoted.slice(0, FORWARD_QUOTE_MAX)} …` : quoted;
-  const truncation = detail.bodyTruncated ? `<p>[The full original is longer — it stays in the register.]</p>` : "";
+ *  this structure like its own inline forwards. Exported for the seam
+ *  tests (quote fidelity: formatted dates, honest text quoting). */
+export function forwardQuoteHtml(detail: { author: string; date: string; subject: string; recipients: string; body: string; bodyFormat: MessageDetail["bodyFormat"]; bodyTruncated: boolean }): string {
+  const quoted = quoteBodyHtml(detail);
+  const truncation = quoted.truncated ? `<p>[The full original is longer — it stays in the register.]</p>` : "";
   return [
     "<p></p>",
     "<p>-------- Original Message --------</p>",
     `<p>From: ${escapeText(detail.author)}<br />`,
-    `Date: ${escapeText(detail.date)}<br />`,
+    `Date: ${escapeText(quoteDate(detail.date))}<br />`,
     `Subject: ${escapeText(detail.subject)}<br />`,
     `To: ${escapeText(detail.recipients || "(no recipients)")}</p>`,
     truncation,
-    `<blockquote><p>${capped}</p></blockquote>`,
+    `<blockquote>${quoted.html}</blockquote>`,
   ].join("\n");
 }
 
 /** The reply quote block: Thunderbird's classic "On <date>, <author> wrote:"
- *  inline form, built from the READER's sanitized body (same posture as the
- *  forward quote — no scripts, no remote images). */
-function replyQuoteHtml(detail: { author: string; date: string; subject: string; recipients: string; body: string; bodyTruncated: boolean }): string {
-  const quoted = DOMPurify.sanitize(detail.body, {
-    FORBID_TAGS: ["img", "style", "form", "input", "link", "meta"],
-    FORBID_ATTR: ["style", "srcset"],
-    ALLOWED_URI_REGEXP: /^(?:https?|mailto):/i,
-  }).trim();
-  const capped = quoted.length > FORWARD_QUOTE_MAX ? `${quoted.slice(0, FORWARD_QUOTE_MAX)} …` : quoted;
-  const truncation = detail.bodyTruncated ? `<p>[The full original is longer — it stays in the register.]</p>` : "";
+ *  inline form, built from the READER's detail (same posture as the
+ *  forward quote — no scripts, no remote images, honest text quoting).
+ *  Exported for the seam tests. */
+export function replyQuoteHtml(detail: { author: string; date: string; subject: string; recipients: string; body: string; bodyFormat: MessageDetail["bodyFormat"]; bodyTruncated: boolean }): string {
+  const quoted = quoteBodyHtml(detail);
+  const truncation = quoted.truncated ? `<p>[The full original is longer — it stays in the register.]</p>` : "";
   return [
     "<p></p>",
-    `<p>On ${escapeText(detail.date)}, ${escapeText(detail.author)} wrote:</p>`,
+    `<p>On ${escapeText(quoteDate(detail.date))}, ${escapeText(detail.author)} wrote:</p>`,
     truncation,
-    `<blockquote><p>${capped}</p></blockquote>`,
+    `<blockquote>${quoted.html}</blockquote>`,
   ].join("\n");
 }
 
@@ -773,12 +801,20 @@ export const useComposeStore = defineStore("compose", {
         this.sentAt = Date.now();
         toast.ok(`Sent · ${new Date(this.sentAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`);
         // 3. file the redundant draft to Trash (the Sent copy is durable).
+        // BEST-EFFORT and outside the send's try-block on purpose: the mail
+        // IS sent — a filing failure must never flip sendState to "failed"
+        // (the old shared try-block could un-send a sent mail). The honest
+        // note names what actually failed.
         const draftId = this.draftId;
         const draftFolderPath = this.draftFolderPath;
         if (draftId && draftFolderPath) {
           const trash = accounts.trashOfFolderPath(draftFolderPath);
           if (trash) {
-            await mail.moveTo([{ id: draftId, folderPath: draftFolderPath }], trash, { undoable: false });
+            try {
+              await mail.moveTo([{ id: draftId, folderPath: draftFolderPath }], trash, { undoable: false });
+            } catch {
+              toast.err("Sent — filing the draft copy failed. The draft stays in Drafts.");
+            }
           }
         }
         this.close();

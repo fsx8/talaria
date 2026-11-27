@@ -12,6 +12,7 @@
 
 import { useAccountsStore } from "../stores/accounts";
 import { useSettingsStore } from "../stores/settings";
+import { sortFolders } from "./folderOrder";
 import type { Folder } from "../api/types";
 
 export const MOVABLE_KINDS = new Set(["inbox", "sent", "archive", "folder", "savedsearch"]);
@@ -25,13 +26,17 @@ export interface FolderGroup {
   folders: Folder[];
 }
 
-/** The move groups for the CURRENT rail state (visible accounts only). */
+/** The move groups for the CURRENT rail state (visible accounts only).
+ *  Each group's folders carry the rail's classic order (item 2) so the
+ *  picker and the rail agree. */
 export function moveTargets(): FolderGroup[] {
   const accounts = useAccountsStore();
   const settings = useSettingsStore();
   const out: FolderGroup[] = [];
   for (const account of accounts.visibleAccounts) {
-    const folders = (accounts.foldersByAccount[account.id] ?? []).filter((f) => MOVABLE_KINDS.has(f.kind));
+    const folders = sortFolders(
+      (accounts.foldersByAccount[account.id] ?? []).filter((f) => MOVABLE_KINDS.has(f.kind)),
+    );
     if (folders.length === 0) continue;
     const top = folders.find((f) => f.depth === 0);
     out.push({

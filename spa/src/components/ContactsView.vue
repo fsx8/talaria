@@ -6,6 +6,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { groupCount, initials } from "../composables/format";
+import { useDelayedFlag } from "../composables/pending";
 import { downloadVcard } from "../composables/vcard";
 import { useComposeStore } from "../stores/compose";
 import { useContactsStore } from "../stores/contacts";
@@ -16,6 +17,15 @@ const contacts = useContactsStore();
 const mail = useMailStore();
 const ui = useUiStore();
 const compose = useComposeStore();
+
+/* The pending vocabulary (composables/pending.ts): the first-page
+ * skeleton and the contact-card skeleton are earned, the re-search line
+ * rides the head bar in the tally's slot, and the load-more footer line
+ * is delayed like the register's. */
+const listPending = useDelayedFlag(() => contacts.loading && contacts.contacts.length === 0);
+const searchPending = useDelayedFlag(() => contacts.loading && contacts.contacts.length > 0);
+const detailPending = useDelayedFlag(() => contacts.detailLoading);
+const appendingPending = useDelayedFlag(() => contacts.appending);
 
 const searchInput = ref<HTMLInputElement | null>(null);
 let debounce: ReturnType<typeof setTimeout> | null = null;
@@ -123,7 +133,12 @@ function composeTo() {
     <!-- page head -->
     <div class="flex h-10 flex-none items-center gap-2 border-b border-base-300 px-3">
       <h2 class="flex-none text-[13px] font-semibold">Contacts</h2>
-      <span v-if="!contacts.loading" class="agate flex-none">{{ groupCount(contacts.totalKnown) }}</span>
+      <!-- the re-search line rides the tally's slot (nothing inside the
+           300 ms window) -->
+      <span v-if="searchPending" class="pending-line flex-none" role="status" data-testid="contacts-pending">
+        Searching the books…
+      </span>
+      <span v-else-if="!contacts.loading" class="agate flex-none">{{ groupCount(contacts.totalKnown) }}</span>
       <div class="relative ml-auto w-full max-w-[300px] flex-none">
         <label class="input input-sm h-7 w-full items-center gap-0 pl-1.5 pr-0.5">
           <IconGlyph
@@ -212,8 +227,8 @@ function composeTo() {
         class="min-h-0 flex-1 overflow-y-auto overscroll-contain"
         :class="contacts.selectedId ? 'max-md:hidden' : ''"
       >
-        <!-- loading skeleton -->
-        <div v-if="contacts.loading && contacts.contacts.length === 0" class="space-y-3 px-3 py-3" aria-hidden="true">
+        <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
+        <div v-if="listPending && contacts.contacts.length === 0" class="space-y-3 px-3 py-3" aria-hidden="true" data-testid="contacts-skeleton">
           <div v-for="i in 8" :key="i" class="flex items-center gap-3 py-1">
             <div class="skeleton h-7 w-7 rounded-full" />
             <div class="space-y-1.5" :style="{ width: `${40 + ((i * 11) % 35)}%` }">
@@ -277,7 +292,7 @@ function composeTo() {
 
           <!-- pagination foot -->
           <div v-if="contacts.contacts.length > 0" class="px-3 pb-4 pt-2 text-center">
-            <p v-if="contacts.appending" class="agate" role="status">Filing more contacts…</p>
+            <p v-if="appendingPending" class="pending-line" role="status" data-testid="contacts-foot-pending">Filing more contacts…</p>
             <button
               v-else-if="contacts.hasMore"
               class="btn btn-outline btn-sm text-base-content/70"
@@ -313,7 +328,8 @@ function composeTo() {
           </button>
         </div>
 
-        <div v-if="contacts.detailLoading" class="space-y-4 px-6 py-6" aria-hidden="true">
+        <!-- the contact card skeleton (delayed: earned past 300 ms) -->
+        <div v-if="detailPending" class="space-y-4 px-6 py-6" aria-hidden="true" data-testid="contact-detail-skeleton">
           <div class="skeleton h-4 w-1/2" />
           <div class="skeleton h-3 w-1/3" />
           <div class="space-y-2 pt-4">
@@ -371,7 +387,9 @@ function composeTo() {
           </p>
 
           <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-base-300 pt-3">
-            <span class="agate flex-1">Filed under {{ contacts.selectedDetail.addressBookName }}</span>
+            <!-- the full-width line above the buttons: a long book name
+                 must never wrap three lines inside the squeezed flex box -->
+            <span class="agate w-full min-w-0 truncate sm:w-auto sm:max-w-[60%] sm:flex-1" :title="contacts.selectedDetail.addressBookName">Filed under {{ contacts.selectedDetail.addressBookName }}</span>
             <!-- WP 2.18: compose-to (the sheet's Send stays probe-gated) -->
             <button
               v-if="compose.entryVisible && (contacts.selectedDetail.emails.length > 0 || contacts.selectedDetail.email)"

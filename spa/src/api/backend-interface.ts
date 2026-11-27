@@ -335,9 +335,12 @@ export interface MailBackend {
   getBootstrap?(): Promise<BootstrapData>;
   /* ---- W1 organize (Round 3): optional write tier ----
    * Present only when the backend can write; components hide the controls
-   * when absent. Every method is reversible by design — no send, no draft,
-   * no delete crosses this seam (the server-side disabledTools list is the
-   * hard boundary; the mock implements the same three moves in memory). */
+   * when absent. Moves/tags/folders are reversible by design. Since the
+   * Tier 3 flip the permanent tier crosses this seam too (sendMail,
+   * emptyFolder below) — each gated TWICE: the addon's disabledTools list
+   * in the TB profile's user.js, and the UI's tools/list probe (the
+   * affordance renders only where the probe lists the tool; the mock
+   * implements the same moves in memory). */
   /** Set read/flag on, or move, one or more messages. Batched ≤ 50 ids per call. */
   updateMessages?(items: MessageRef[], patch: MessagePatch): Promise<UpdateResult>;
   /** Create a subfolder under `parentPath`; `path` is null until IMAP confirms. */
@@ -359,11 +362,13 @@ export interface MailBackend {
    *  "subject contains" condition, the honest minimal template. */
   createSavedSearch?(name: string, scopePaths: string[], conditions: SavedSearchCondition[]): Promise<CreateFolderResult>;
   /* ---- W2 drafts composer (Round 3, Stage 3) ----
-   * Draft-only: every path files into the identity's Drafts folder. There is
-   * deliberately no send — `sendMail` stays disabled server-side, and the
-   * addon's own skipReview block refuses mode "send" behind these tools.
-   * Present only when the backend can save drafts; components hide the
-   * composer when absent. */
+   * Every compose path files into the identity's Drafts folder via
+   * saveDraft (the addon's reply/forward compose tools are refused by the
+   * sidecar — mode:"draft" hangs on IMAP and wedges TB's compose service;
+   * quotes are composed client-side). Sending is the SEPARATE probe-gated
+   * sendMail below (Tier 3 flip): the Send affordance exists only where
+   * the tools/list probe lists the tool. Components hide the composer when
+   * saveDraft is absent. */
   /** Save (or, with draftId, rewrite) a draft in the identity's Drafts folder.
    *  `keepQuote` only applies with draftId: false replaces the whole body
    *  (WYSIWYG), true replaces just the typed text and keeps Thunderbird's
@@ -384,15 +389,17 @@ export interface MailBackend {
    *  the same probes the posture chip reads. Optional; consumers
    *  feature-detect. */
   getCapabilityReport?(): Promise<CapabilityReport>;
-  /** Direct send (WP 7.1, owner decision 2026-11-24). PROBE-HIDDEN until
-   *  the Tier 3 gate flip lists sendMail in tools/list — the Send button
-   *  exists only where the probe passes. The seam carries the method so a
+  /** Direct send (WP 7.1, owner decision 2026-11-24; flipped live at Tier 3,
+   *  2026-11-25). PROBE-GATED: the Send affordance renders only where the
+   *  tools/list probe lists sendMail — a rollback of the server gate
+   *  re-hides it without an error surface. The seam carries the method so a
    *  post-flip build can call it without a redeploy of the seam itself. */
   sendMail?(fields: SendFields): Promise<SendResult>;
-  /** Empty a Discarded folder permanently (WP 7.3). PROBE-HIDDEN until
-   *  the Tier 3 flip lists emptyTrash/emptyJunk — the affordance is the
-   *  app's one confirm dialog, offered ONLY when the register is scoped
-   *  to that folder. The backend maps the folder kind onto the tool. */
+  /** Empty a Discarded folder permanently (WP 7.3; flipped live at Tier 3).
+   *  PROBE-GATED the same way (emptyTrash/emptyJunk in tools/list) — the
+   *  affordance is the app's one confirm dialog, offered ONLY when the
+   *  register is scoped to that folder. The backend maps the folder kind
+   *  onto the tool. */
   emptyFolder?(folderPath: string): Promise<{ ok: boolean }>;
    getHealth(): Promise<HealthInfo>;
   /** WP 4.7: the sidecar's answer-cache stats (no payloads) for the

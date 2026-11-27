@@ -122,6 +122,10 @@ export const useMailStore = defineStore("mail", {
     /** WP 4.5: the honest count of the CURRENT query (countOnly), or null
      *  when the seam can't count. Never mixed with totalMatches. */
     matchCount: null as number | null,
+    /** WP 4.5: the count's own generation counter — a slow countOnly from a
+     *  query the user already left must never land (same pattern as
+     *  refreshSeq, but a count landing must not cancel a list load). */
+    matchCountSeq: 0,
     /** WP 4.5: batch apply in flight + its head-bar progress. */
     matchAllBusy: false,
     matchAllProgress: "" as string,
@@ -594,6 +598,11 @@ export const useMailStore = defineStore("mail", {
               ? cause.message
               : "Opening the record failed.";
           this.selectedId = previous;
+          // URL and selection must agree (review fix): the deep link was
+          // already pushed for the record that failed to open — replace it
+          // with the reverted selection (the plain list when nothing was
+          // selected before).
+          useUiStore().syncRoute("replace");
           return;
         } finally {
           this.detailLoading = false;
@@ -1314,13 +1323,18 @@ export const useMailStore = defineStore("mail", {
         return;
       }
       if (this.listLoading || this.listAppending) return;
+      const seq = ++this.matchCountSeq;
       try {
         const { count } = await backend.countMessages(
           this.buildArgs({ maxResults: 1, offset: 0 }),
         );
-        // Only a count from the CURRENT query generation may land.
+        // Only a count from the CURRENT query generation may land — a slow
+        // count for a query the user already left is dropped (the comment
+        // used to claim this guard; now the code has it).
+        if (seq !== this.matchCountSeq) return;
         this.matchCount = count;
       } catch {
+        if (seq !== this.matchCountSeq) return;
         this.matchCount = null;
       }
     },

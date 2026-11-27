@@ -11,6 +11,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finishCritical } from "./verdict.mjs";
 
 const BASE = process.env.TALARIA_BASE ?? "http://thunderbird:8942";
 const SHOTS = "../docs/local/screenshots/stage3";
@@ -51,10 +52,32 @@ async function api(name, args) {
   // 120 s: draft appends on rate-limiting IMAP can take a minute+; an
   // aborted in-flight save leaves TB's compose queue stuck, so never
   // give up on a write mid-flight.
-  const res = await page.request.post(`${BASE}/api/tools/call`, { data: { name, arguments: args }, timeout: 120_000 });
-  const payload = await res.json();
-  if (!payload.ok) throw new Error(`${name}: ${payload.error}`);
-  return payload.data;
+  // The addon's JSON-RPC server has twice (2026-11-26/27) vanished from
+  // the whole failover range for several minutes right after a jammed
+  // save, then self-recovered with health staying green. Retry that
+  // transient instead of dying at whichever call hits the window.
+  let lastError = "";
+  // 30 × 45 s ≈ 22 min: the observed recovery window grows with each jam
+  // episode (2026-11-26: ~10 min; 2026-11-27: 7 → 15 → 15+ min across
+  // three episodes, health green throughout — only the tools/call bridge
+  // goes away).
+  for (let attempt = 0; attempt < 30; attempt++) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 45_000));
+    try {
+      const res = await page.request.post(`${BASE}/api/tools/call`, { data: { name, arguments: args }, timeout: 120_000 });
+      const payload = await res.json();
+      if (!payload.ok) {
+        lastError = `${name}: ${payload.error}`;
+        if (/no JSON-RPC server/i.test(payload.error ?? "")) continue;
+        throw new Error(lastError);
+      }
+      return payload.data;
+    } catch (err) {
+      lastError = String(err);
+      if (!/no JSON-RPC server/i.test(lastError)) throw err;
+    }
+  }
+  throw new Error(`${lastError} — the addon's JSON-RPC path stayed down for ~22 min`);
 }
 
 /* Discover the composing identity + its Drafts/Trash folders at runtime —
@@ -223,19 +246,58 @@ await page.waitForTimeout(1500);
   }
 }
 result.steps.draftsRegisterRow = await rowLocator(SETTLED_DRAFT_SUBJECT).isVisible().catch(() => false);
+// Provider reality (2026-11-26): a saveDraft is ACCEPTED long before the
+// IMAP APPEND lands — observed gaps beyond 5 min. Wait for the folder
+// arrival (API poll) before trying to open the row; openRecord's click
+// loop can't conjure a row the register doesn't have yet.
+if (!result.steps.draftsRegisterRow) {
+  const landed = await waitDraft(SETTLED_DRAFT_SUBJECT, DRAFTS, 10);
+  result.steps.draftSeededLanded = Boolean(landed);
+  if (!landed) throw new Error(`settled draft never appended to Drafts: ${SETTLED_DRAFT_SUBJECT}`);
+  // Navigate back into the register view and give the poll a beat.
+  await page.keyboard.press("g");
+  await page.keyboard.press("d");
+  await page.waitForTimeout(8_000);
+}
 await shot("stage3-drafts-folder");
-
 await openRecord(SETTLED_DRAFT_SUBJECT, 60_000);
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 20_000 });
+// The seeded drafts are PLAIN-TEXT drafts (isHtml:false at creation). Since
+// the A1 honesty fix a text draft reopens as bodyFormat "text" → WP 5.3's
+// plain textarea (the rich .compose-prose only renders for HTML drafts —
+// the old "markdown" mapping rendered rich for everything, which was the
+// bug). Branch on the mode and assert the format lock in plain mode.
+const plainMode = await page
+  .waitForSelector('[aria-label="Message body (plain text)"]', { timeout: 5_000 })
+  .then(() => true)
+  .catch(() => false);
+result.steps.reopenedPlainText = plainMode;
+if (!plainMode) await page.waitForSelector(".compose-prose", { timeout: 15_000 });
 result.steps.draftReopens = await page.isVisible("#compose-subject");
 result.steps.draftReopensPrefilled = (await page.$eval("#compose-subject", (el) => el.value)) === SETTLED_DRAFT_SUBJECT;
-result.steps.draftReopensWithBody =
-  ((await page.$eval(".compose-prose", (el) => el.textContent?.length ?? 0)) ?? 0) > 20;
+result.steps.draftReopensWithBody = plainMode
+  ? ((await page.$eval('[aria-label="Message body (plain text)"]', (el) => el.value.length)) ?? 0) > 20
+  : ((await page.$eval(".compose-prose", (el) => el.textContent?.length ?? 0)) ?? 0) > 20;
+if (plainMode) {
+  // WP 5.3 L3: the format locked at first save — the toggle must be off
+  // and disabled with the lock title.
+  const lock = await page.$eval('input[aria-label="Plain-text mode"]', (el) => {
+    const input = el;
+    const label = input.closest("label");
+    return { checked: input.checked, disabled: input.disabled, title: label?.getAttribute("title") ?? "" };
+  }).catch(() => null);
+  result.steps.plainFormatLocked = Boolean(lock && !lock.checked && lock.disabled && lock.title.includes("fixed"));
+}
 
 /* ---- 5. edit the settled draft → draftId rewrite (UI acceptance) ---- */
-await page.click(".compose-prose");
-await page.keyboard.press("Control+End");
-await page.keyboard.type(" Appended in the composer during the edit check.");
+if (plainMode) {
+  const body = await page.$eval('[aria-label="Message body (plain text)"]', (el) => el.value);
+  await page.fill('[aria-label="Message body (plain text)"]', body + " Appended in the composer during the edit check.");
+} else {
+  await page.click(".compose-prose");
+  await page.keyboard.press("Control+End");
+  await page.keyboard.type(" Appended in the composer during the edit check.");
+}
 await saveExplicit();
 await page.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 });
 result.steps.editSaveAccepted = true;
@@ -341,13 +403,21 @@ result.steps.replySaveAccepted = replySaved;
 result.steps.replySaveBlockedByComposeJam = !replySaved;
 await shot("stage3-reply-saved");
 await page.keyboard.press("Escape");
-await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(() => {});
+// A jammed save leaves unsaved edits: Escape raises the close-guard
+// confirm — dismiss it through its primary action instead of assuming
+// the sheet closed (observed live 2026-11-27: the overlay then ate the
+// forward section's clicks).
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(async () => {
+  await page.click("[data-confirm-primary]", { timeout: 10_000 }).catch(() => {});
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(() => {});
+});
 if (!replySaved) {
   // The forward step uses the same wedged compose service — skip it.
   result.steps.composeJamSkippedForward = true;
 }
 
 /* ---- 7. forward flow (client-side quote, editable in the editor) ---- */
+if (replySaved) {
 await page.waitForTimeout(1000);
 await page.click('article button[aria-label="Forward as a draft"]');
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 10_000 });
@@ -361,7 +431,13 @@ await saveExplicit();
 await page.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 });
 result.steps.forwardSaveAccepted = true;
 await page.keyboard.press("Escape");
-await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 });
+await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(async () => {
+  await page.click("[data-confirm-primary]", { timeout: 10_000 }).catch(() => {});
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(() => {});
+});
+} else {
+  await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(() => {});
+}
 
 /* ---- 8. discard: the settled discard-check draft moves to Trash ---- */
 await page.fill("#talaria-search", "");
@@ -371,6 +447,11 @@ await page.keyboard.press("g");
 await page.keyboard.press("d");
 await page.waitForTimeout(1500);
 {
+  // Same provider reality as the settled draft: the discard draft's append
+  // may still be in flight — wait at the API layer before polling the UI.
+  const discardLanded = await waitDraft(SETTLED_DISCARD_SUBJECT, DRAFTS, 10);
+  result.steps.discardSeededLanded = Boolean(discardLanded);
+  if (!discardLanded) throw new Error(`settled discard draft never appended: ${SETTLED_DISCARD_SUBJECT}`);
   const deadline = Date.now() + 4 * 60_000;
   while (Date.now() < deadline) {
     if (await rowLocator(SETTLED_DISCARD_SUBJECT).isVisible().catch(() => false)) break;
@@ -386,7 +467,7 @@ await page.waitForTimeout(1500);
 await rowLocator(SETTLED_DISCARD_SUBJECT).click({ timeout: 30_000 });
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 20_000 });
 result.steps.discardPrefilled = (await page.$eval("#compose-subject", (el) => el.value)) === SETTLED_DISCARD_SUBJECT;
-await page.click('.compose-sheet button:has-text("Discard")');
+await page.click('[data-testid="discard-draft"]');
 await page.waitForSelector("text=Discard this draft?", { timeout: 6_000 });
 await shot("stage3-discard-confirm");
 await page.click('[aria-label="Drafts composer"] button:has-text("Move to Trash")');
@@ -474,10 +555,38 @@ await phone.click(".compose-prose");
 await phone.keyboard.type("phone check");
 await saveExplicit(phone);
 // 90 s: compose latency grows through a session on rate-limiting IMAP.
-await phone.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 90_000 });
+// If the label lags past it, poll the folder before failing — crashing
+// here orphans the in-flight save, and that orphan is exactly what
+// preceded the 2026-11-26 multi-minute JSON-RPC outage (see AGENTS.md).
+try {
+  await phone.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 90_000 });
+} catch {
+  const landed = await waitDraft("phone check", DRAFTS, 5);
+  if (!landed) throw new Error("phone save: no 'Draft saved' label and the draft never landed in Drafts");
+}
 result.steps.phoneSave = true;
 await phone.close();
 
 result.steps.errorsCount = result.errors.length;
-console.log(JSON.stringify(result, null, 1));
+// The honest real-mode verdict (review fix): non-zero on page errors or a
+// failed critical step. Real mailboxes and rate-limiting providers vary —
+// the composer behaviors that MUST hold gate; probe-dependent observations
+// (sendProbedIn, sendOutcome) and honest jam notes stay informational.
+finishCritical("stage3-check", result, {
+  critical: [
+    "composeButton",
+    "editorPresent",
+    "draftsRegisterRow",
+    "draftReopens",
+    "draftReopensPrefilled",
+    "replyButtons",
+    "replyPrefilled",
+    "forwardPrefilled",
+    "forwardQuoteInEditor",
+    "forwardAttachmentsNote",
+    "discardPrefilled",
+    "discardConfirmShown",
+    "phoneSave",
+  ],
+});
 await browser.close();

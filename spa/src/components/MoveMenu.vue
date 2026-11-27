@@ -125,10 +125,14 @@ function close() {
     @toggle="onToggle"
     @keydown="onPanelKeydown"
   >
-    <summary class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/80">
+    <!-- item 5: icon-only — folder-into is the classic move glyph; the
+         label (when one is passed) rides the title/aria instead -->
+    <summary
+      class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/80"
+      :title="label ?? 'Move'"
+      :aria-label="`${label ?? 'Move'} to folder`"
+    >
       <IconGlyph name="folder-in" :size="14" />
-      <span>{{ label ?? "Move" }}</span>
-      <IconGlyph name="chevron-down" :size="12" class="opacity-60" />
     </summary>
 
     <div class="dropdown-content z-30 mt-1 max-h-[400px] w-[288px] overflow-y-auto overscroll-contain rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Move to folder">

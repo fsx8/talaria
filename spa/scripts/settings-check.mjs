@@ -4,6 +4,7 @@ import { readdirSync } from "node:fs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finishCritical } from "./verdict.mjs";
 
 const BASE = process.env.TALARIA_BASE ?? "http://thunderbird:8942";
 const SHOTS = "../docs/local/screenshots/settings";
@@ -102,6 +103,16 @@ result.deepLink = {
 };
 await shot("settings-desktop-talaria-light.png");
 
+// ---- 1b. item 6: Appearance COLLAPSES by default; the summary names the
+// current theme + density, and expanding reveals the controls ----
+result.appearanceGroup = {
+  collapsedByDefault: !(await page.isVisible('[data-testid="appearance-group"] fieldset')),
+  summaryText: ((await page.$eval('[data-testid="appearance-summary"]', (el) => el.textContent)) ?? "").trim(),
+};
+await page.click('[data-testid="appearance-group"] summary');
+await page.waitForTimeout(200);
+result.appearanceGroup.expandsToThemePicker = await page.isVisible('[data-testid="appearance-group"] fieldset');
+
 // ---- 2. theme switching: data-theme + visibly different computed colors ----
 result.themeSwitch.before = await themeColors();
 
@@ -139,6 +150,8 @@ await shot("settings-labels-identity.png");
 await page.reload({ waitUntil: "domcontentloaded" });
 await page.waitForSelector('section[aria-label="Settings"] h2');
 await page.waitForTimeout(300);
+await page.click('[data-testid="appearance-group"] summary'); // item 6: expand after reload
+await page.waitForTimeout(200);
 result.persistence = {
   dataThemeAfterReload: await page.evaluate(() => document.documentElement.dataset.theme),
   stored: await page.evaluate(() => localStorage.getItem("talaria.settings")),
@@ -213,4 +226,20 @@ await mobile.close();
 
 console.log(JSON.stringify(result, null, 1));
 writeFileSync(join(SHOTS, "result.json"), JSON.stringify(result, null, 1));
+// The honest real-mode verdict (review fix): non-zero on page errors or a
+// failed critical step. settings-check keeps per-card observations in
+// themeSwitch/labelMode/persistence/opsStatus objects — the critical set
+// names the booleans that MUST hold on a healthy sidecar.
+finishCritical("settings-check", result, {
+  critical: [
+    "themeSwitch.distinct",
+    "labelMode.changed",
+    "persistence.themePersisted",
+    "persistence.labelsPersisted",
+    "opsStatus.healthVersion",
+    "opsStatus.healthImageTag",
+    "opsStatus.cacheWidgetRenders",
+    "opsStatus.railFeedLine",
+  ],
+});
 await browser.close();

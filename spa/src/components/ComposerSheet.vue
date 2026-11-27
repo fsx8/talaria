@@ -703,24 +703,27 @@ function onSubjectInput(event: Event) {
 
         <!-- footer: the honest contract (notice wraps above the buttons on phones) -->
         <footer class="flex flex-none flex-col gap-2 border-t border-base-300 px-4 py-2.5 sm:flex-row sm:items-center sm:gap-2">
-          <div class="flex flex-none items-center gap-2">
+          <div class="flex flex-none items-center gap-1">
+            <!-- item 5: icon-only — the destructive tint carries the weight;
+                 the title names exactly what happens to THIS draft -->
             <button
               type="button"
               class="btn btn-ghost btn-sm h-8 gap-1 px-2 text-base-content/70 transition-colors hover:text-error"
               :title="compose.draftId ? 'Move this draft to Trash' : 'Close without saving'"
+              :aria-label="compose.draftId ? 'Move this draft to Trash' : 'Discard draft'"
+              data-testid="discard-draft"
               @click="compose.confirmDiscard()"
             >
               <IconGlyph name="trash" :size="14" />
-              <span class="hidden md:inline">Discard</span>
             </button>
             <button
               type="button"
               class="btn btn-ghost btn-sm h-8 gap-1 px-2 text-base-content/70"
               title="Attach files (up to 20 MB in total)"
+              aria-label="Attach files"
               @click="pickAttachments"
             >
               <IconGlyph name="paperclip" :size="14" />
-              <span class="hidden md:inline">Attach</span>
             </button>
             <input ref="attachInput" type="file" multiple class="hidden" @change="onAttachmentsPicked" />
           </div>

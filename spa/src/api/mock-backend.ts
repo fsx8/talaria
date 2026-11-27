@@ -1108,11 +1108,15 @@ function at(day: number, hour?: number, minute = 0, durationMinutes = 60): { sta
 }
 
 const EVENT_SEEDS: Array<{ id: string; calendarId: string; title: string; location?: string; slot: ReturnType<typeof at>; recurring?: boolean; status?: "tentative" | "confirmed" | "cancelled"; showAs?: "busy" | "free"; reminders?: number[] }> = [
-  { id: "e-vorstand", calendarId: "cal-atelier", title: "Vorstandssitzung — Logo R2", location: "Atelier / Meet", slot: at(1, 10, 0, 90), status: "confirmed", showAs: "busy", reminders: [15] },
-  { id: "e-druck", calendarId: "cal-atelier", title: "Druckabnahme Banner", location: "Druckwerk Neukölln", slot: at(2, 14, 0, 90), status: "tentative", showAs: "busy" },
-  { id: "e-geburtstag", calendarId: "cal-atelier", title: "Tuana hat Geburtstag", slot: at(3), recurring: true, showAs: "free" },
+  { id: "e-vorstand", calendarId: "cal-atelier", title: "Vorstandssitzung — Logo R2", location: "Atelier / Meet", slot: at(0, 10, 0, 90), status: "confirmed", showAs: "busy", reminders: [15] },
+  { id: "e-druck", calendarId: "cal-atelier", title: "Druckabnahme Banner", location: "Druckwerk Neukölln", slot: at(0, 14, 0, 90), status: "tentative", showAs: "busy" },
+  { id: "e-geburtstag", calendarId: "cal-atelier", title: "Tuana hat Geburtstag", slot: at(0), recurring: true, showAs: "free" },
   { id: "e-essen", calendarId: "cal-atelier", title: "Familienessen", slot: at(4, 12, 30, 120) },
-  { id: "e-vernissage", calendarId: "cal-atelier", title: "Vernissage Katalog", location: "Sander-Bauhaus Foyer", slot: at(5, 18, 0, 180), status: "cancelled", reminders: [30, 10] },
+  // TODAY evening — the cancelled chip must render on the DEFAULT agenda
+  // page for every run date (at +5 it fell outside the week window unless
+  // the run happened on a Monday/Tuesday — a date-dependent flake the
+  // verdict contract exposed).
+  { id: "e-vernissage", calendarId: "cal-atelier", title: "Vernissage Katalog", location: "Sander-Bauhaus Foyer", slot: at(0, 18, 0, 180), status: "cancelled", reminders: [30, 10] },
   { id: "e-advent", calendarId: "cal-holidays", title: "Erster Advent", slot: at(5) },
 ];
 
@@ -1214,7 +1218,9 @@ function dateRangeCutoff(range: DateRange): { start: string | null; end: string 
 /** The mock's probe fixture: the tools the LIVE deployment lists today
  *  (the enabled 21, send/deletes never enabled). Deliberately the honest
  *  live mirror — WP 7.x flows override it via `options.tools` (tests) or
- *  localStorage "talaria.mockTools" (harnesses probe the post-flip state). */
+ *  the harness-only localStorage "talaria.mockTools" (honored only in an
+ *  explicit test context — sessionStorage "talaria.e2e" — so no demo
+ *  session can reshape the mirror). */
 export const MOCK_LIVE_TOOLS = [
   "listAccounts",
   "listFolders",
@@ -1264,10 +1270,16 @@ export interface MockBackendOptions {
 }
 
 export function createMockBackend(options: MockBackendOptions = {}): MailBackend {
-  /** The probe fixture: an explicit override (tests) or the localStorage
-   *  override (harnesses), else the honest live mirror. */
+  /** The probe fixture: an explicit override (tests), or the localStorage
+   *  override in an EXPLICIT TEST CONTEXT (harnesses), else the honest
+   *  live mirror. The test context is opt-in: a harness leaves
+   *  sessionStorage "talaria.e2e" = "1" via addInitScript before the app
+   *  boots. A plain demo visitor with a stray "talaria.mockTools" key gets
+   *  the honest mirror — the knob must not be reachable from any demo
+   *  session (review fix). */
   const overrideTools = options.tools ?? (() => {
     try {
+      if (sessionStorage.getItem("talaria.e2e") !== "1") return null;
       const raw = localStorage.getItem("talaria.mockTools");
       if (!raw) return null;
       const parsed = JSON.parse(raw);
@@ -1351,13 +1363,17 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
    *  scheduled and the harness-triggered arrivals reach every listener). */
   const mailListeners = new Set<MailEventCallback>();
 
+  /** Monotonic suffix so two arrivals in the same millisecond (a harness
+   *  burst) can never collide on one register id. */
+  let demoArrivalSeq = 0;
+
   /** Inject one demo arrival into the register and announce it. WP 4.2:
    *  `scoped` rides the journal scope of the arrival's folder. */
   function fireArrival(seed: { subject: string; author: string; accountId: string; scoped?: boolean }) {
     const account = compiled.accounts.find((a) => a.id === seed.accountId);
     const inbox = compiled.folders.find((f) => f.accountId === seed.accountId && f.kind === "inbox");
     if (!account || !inbox) return;
-    const id = `demo-${Date.now()}`;
+    const id = `demo-${Date.now().toString(36)}-${demoArrivalSeq++}`;
     const row: CompiledMessage = {
       summary: {
         id,
@@ -1445,6 +1461,17 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
       .join(", ");
   }
 
+  /** The register's preview line from any body: tags stripped, whitespace
+   *  collapsed — a saved HTML draft's preview must never leak raw markup
+   *  into the list (the real addon previews rendered text too). */
+  function previewOf(body: string): string {
+    return body
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 120);
+  }
+
   /** The demo Drafts folder of an account — made on first use. */
   function draftsFolderFor(accountId: string): Folder {
     const existing = compiled.folders.find((f) => f.accountId === accountId && f.kind === "drafts");
@@ -1495,10 +1522,19 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
       if (fields.body !== undefined) {
         row.detail.body = bodyHtml;
         row.detail.bodyFormat = isText ? "text" : "html";
+        // Derived fields ride every body rewrite (the addon's rewrite is a
+        // new IMAP APPEND — the register's row moves with it).
+        row.summary.preview = previewOf(bodyHtml);
+        row.summary.date = new Date().toISOString();
       }
       // WP 5.1: a provided list replaces the draft's set (WYSIWYG); an
       // omitted list keeps whatever the draft already holds.
       if (fields.attachments !== undefined) row.detail.attachments = fields.attachments.map((a) => ({ name: a.name, contentType: a.contentType, size: Math.floor((a.content.length * 3) / 4) }));
+      // the summary's attachment badge follows the draft's ACTUAL set
+      row.summary.hasAttachments = row.detail.attachments.length > 0 ? true : undefined;
+      // An identity switch between saves re-files the draft under the new
+      // account's Drafts folder (the addon files by the From identity).
+      if (row.summary.folderPath !== drafts.path) row.summary.folderPath = drafts.path;
       if (quoteId) draftQuotes.set(row.summary.id, quoteId);
     } else {
       const id = `m-draft-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4)}`;
@@ -1513,7 +1549,7 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
         read: true,
         flagged: false,
         tags: [],
-        preview: (fields.body ?? "").slice(0, 120),
+        preview: previewOf(bodyHtml || (fields.body ?? "")),
         hasAttachments: fields.attachments && fields.attachments.length > 0 ? true : undefined,
       };
       row = {
@@ -1558,7 +1594,13 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
         const saved = savedSearchByPath(query.scopeFolder);
         if (saved) {
           // A virtual folder is not a path scope — its conditions re-run
-          // over the visible corpus (subject contains …).
+          // over the visible corpus (subject contains …). The corpus stays
+          // VISIBLE: Trash and Junk never surface through a saved search
+          // (same posture as the whole-register search below).
+          const trashish = new Set(
+            compiled.folders.filter((f) => f.kind === "trash" || f.kind === "junk").map((f) => f.path),
+          );
+          rows = rows.filter((m) => !trashish.has(m.summary.folderPath));
           for (const condition of saved.conditions) {
             if (condition.field === "subject" && condition.op === "contains") {
               const needle = condition.value.toLowerCase();
@@ -1582,6 +1624,22 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
         const cutoff = dateRangeCutoff(query.dateRange);
         if (cutoff.start !== null) rows = rows.filter((m) => m.summary.date >= cutoff.start!);
         if (cutoff.end !== null) rows = rows.filter((m) => m.summary.date <= cutoff.end!);
+      } else {
+        // Mirror the real wire builder (searchArgs, WP 4.4): the DEFAULT
+        // view bounds to the last 14 days (the full-corpus walk stays
+        // opt-in via "All time"), an unscoped TYPED query gets the wide
+        // 365-day bound, and scoped/grouped queries stay unbounded — a
+        // folder walk is cheap by construction. The demo register used to
+        // show everything on boot, diverging from the live default page.
+        const isDefaultView =
+          !(query.text ?? "") && !query.scopeFolder && !query.unreadOnly &&
+          !query.flaggedOnly && !query.searchBody && !query.tag &&
+          !query.attachmentName && !query.attachmentType && !query.groupBy;
+        const days = isDefaultView ? 14 : (query.text || query.searchBody) && !query.scopeFolder && !query.groupBy ? 365 : null;
+        if (days !== null) {
+          const bound = new Date(Date.now() - days * DAY).toISOString();
+          rows = rows.filter((m) => m.summary.date >= bound);
+        }
       }
       if (!query.scopeFolder) {
         // Mirror the sidecar: whole-register searches skip Trash and Junk.
@@ -1789,7 +1847,11 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
               ? cached.tags.filter((t): t is string => typeof t === "string")
               : [],
             body: text(cached.body),
-            bodyFormat: cached.bodyIsHtml === true ? ("html" as const) : ("markdown" as const),
+            // The GET route pins bodyFormat html (sidecar parity): a
+            // non-HTML cached body is the raw PLAIN part — mapping it as
+            // markdown broke the WP 5.3 draft format lock exactly like the
+            // real-backend bug this mirrors.
+            bodyFormat: cached.bodyIsHtml === true ? ("html" as const) : ("text" as const),
             attachments: [],
             authentication: undefined,
             bodyTruncated: cached.bodyTruncated === true,
@@ -1859,23 +1921,25 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
     /* ---- Stage 2: read-for-export (fabricated raw source, honest bytes) ---- */
 
     /** A minimal RFC 822 rendering of a demo record — enough for the .eml
-     *  export flow to behave exactly as it does against the real sidecar. */
+     *  export flow to behave exactly as it does against the real sidecar.
+     *  Honest MIME: a blank line separates headers from body (the old
+     *  filter-on-empty-string dropped it), and the Content-Type names what
+     *  the body actually is. */
     async getMessageSource(id, folderPath): Promise<MessageSource> {
       const detail = await this.getMessage(id, folderPath);
-      const lines = [
+      const headers = [
         `Message-ID: <${detail.id}>`,
         `Date: ${detail.date}`,
         `From: ${detail.author}`,
         `To: ${detail.recipients || "(undisclosed-recipients)"}`,
-        detail.ccList ? `Cc: ${detail.ccList}` : "",
+        ...(detail.ccList ? [`Cc: ${detail.ccList}`] : []),
         `Subject: ${detail.subject}`,
         "MIME-Version: 1.0",
-        "Content-Type: text/plain; charset=utf-8",
+        `Content-Type: ${detail.bodyFormat === "html" ? "text/html" : "text/plain"}; charset=utf-8`,
         "Content-Transfer-Encoding: 8bit",
-        "",
-        detail.body,
-      ].filter((line) => line !== "");
-      return { bytes: new TextEncoder().encode(lines.join("\r\n")) };
+      ];
+      const source = `${headers.join("\r\n")}\r\n\r\n${detail.body}`;
+      return { bytes: new TextEncoder().encode(source) };
     },
 
     async getAttachment(id, folderPath, attachment): Promise<AttachmentPayload> {
@@ -2245,25 +2309,30 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
         compiled.folders.push(sent);
       }
       const id = `m-sent-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e4)}`;
+      // The Sent copy shows the full recipient picture: To + Bcc in the
+      // recipients header (it is the user's own record — Thunderbird's Sent
+      // copy names the bcc'd addresses too), Cc on its own line.
+      const bccHeader = recipientsHeader(fields.bcc);
       const summary: MessageSummary = {
         id,
         folderPath: sent.path,
         subject: fields.subject || "(no subject)",
         author: from,
-        recipients: (fields.to ?? []).filter((r) => r.email).map((r) => (r.name && r.name !== r.email ? `${r.name} <${r.email}>` : r.email)).join(", "),
-        ccList: "",
+        recipients: [recipientsHeader(fields.to), bccHeader].filter(Boolean).join(", "),
+        ccList: recipientsHeader(fields.cc),
         date: new Date().toISOString(),
         read: true,
         flagged: false,
         tags: [],
-        preview: fields.body.slice(0, 120),
+        preview: previewOf(fields.body),
+        hasAttachments: fields.attachments && fields.attachments.length > 0 ? true : undefined,
       };
       compiled.messages.set(id, {
         summary,
         detail: {
           body: fields.body,
           bodyFormat: "html",
-          attachments: [],
+          attachments: (fields.attachments ?? []).map((a) => ({ name: a.name, contentType: a.contentType, size: Math.floor((a.content.length * 3) / 4) })),
           authentication: undefined,
           bodyTruncated: false,
         },
@@ -2274,12 +2343,15 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
     },
 
     /** WP 6.1: the capability report from the probe fixture + the demo
-     *  accounts. The fixture mirrors the live deployment — send/deletes
-     *  are never listed as enabled (unless a Tier 3 override says so). */
+     *  demo accounts. The fixture mirrors the live deployment — send/deletes
+     *  are never listed as enabled (unless a Tier 3 override says so). The
+     *  access mode mirrors the addon's getAccountAccess answer ("all" —
+     *  verified live 2026-11-26); "drafts"/"read-write" were fabrications
+     *  the live seam never answers. */
     async getCapabilityReport(): Promise<{ tools: string[]; mode: string; accounts: Array<{ id: string; name: string; type: string }> }> {
       return {
         tools: [...probeTools],
-        mode: probeTools.includes("sendMail") ? "read-write" : "drafts",
+        mode: "all",
         accounts: compiled.accounts.map((a) => ({ id: a.id, name: a.label || a.email, type: a.type })),
       };
     },

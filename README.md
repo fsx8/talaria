@@ -137,6 +137,9 @@ Environment contract (all sidecar env vars documented in
   third-party push service configuration beyond the browser vendors'.
 - **Remote-image consent** — bodies render without remote images; a
   per-message "Load images" consent, with tracking pixels always stripped.
+  A per-sender-domain whitelist can remember a sender ("Always allow from
+  <domain>", Settings → Privacy); tracked pixels from whitelisted senders
+  will load.
 - **Themes & settings** — 37 themes (two Talaria identities + daisyUI
   built-ins) with live switching, density, account-label mode, search
   scope, and privacy defaults on a real settings page.
@@ -144,6 +147,20 @@ Environment contract (all sidecar env vars documented in
   screens; responsive from 3-pane desktop down to stacked phone layout.
 - **Virtualized message list** — smooth on five-digit-folder corpora;
   paginate or load more.
+
+## Install as an app
+
+Chrome (desktop and Android): open Talaria, then use the **Install** offer in
+the address bar or the ⋮ menu (**Install app** / **Add to Home screen**). The
+installed app opens in its own window without browser chrome and gets the
+offline shell, push notifications, and the unread badge. iOS has no install
+menu item — use **Share → Add to Home Screen**; the app then opens standalone.
+
+The manifest link carries `crossorigin="use-credentials"` on purpose: Chrome
+fetches manifests without cookies by default, so behind a cookie-gating proxy
+such as Cloudflare Access the manifest request would otherwise be redirected
+to the login page and Chrome would never offer install at all.
+
 
 ## Security notes
 
@@ -166,7 +183,10 @@ Environment contract (all sidecar env vars documented in
   and their honesty are asserted in the regression harnesses.
 - **Remote images in bodies are stripped by default** (DOMPurify) — no
   tracking pixels on your readers. A per-message "Load images" consent
-  exists; 2×2 tracking pixels are stripped even when you consent.
+  exists; 2×2 tracking pixels are stripped even when you consent. A
+  per-sender-domain whitelist can remember a sender (exact domain match
+  only) — tracked pixels from whitelisted senders will load, so whitelist
+  deliberately.
 - **Push notifications carry an unread count only** — sender and subject
   enrichment is opt-in per subscription (Settings → Privacy), because
   that text is visible on the lock screen before you unlock. Clicking a
