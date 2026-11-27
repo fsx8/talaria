@@ -4,6 +4,7 @@ import { readdirSync } from "node:fs";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finishCritical } from "./verdict.mjs";
 
 const BASE = process.env.TALARIA_BASE ?? "http://thunderbird:8942";
 const SHOTS = "../docs/local/screenshots/settings";
@@ -102,6 +103,16 @@ result.deepLink = {
 };
 await shot("settings-desktop-talaria-light.png");
 
+// ---- 1b. item 6: Appearance COLLAPSES by default; the summary names the
+// current theme + density, and expanding reveals the controls ----
+result.appearanceGroup = {
+  collapsedByDefault: !(await page.isVisible('[data-testid="appearance-group"] fieldset')),
+  summaryText: ((await page.$eval('[data-testid="appearance-summary"]', (el) => el.textContent)) ?? "").trim(),
+};
+await page.click('[data-testid="appearance-group"] summary');
+await page.waitForTimeout(200);
+result.appearanceGroup.expandsToThemePicker = await page.isVisible('[data-testid="appearance-group"] fieldset');
+
 // ---- 2. theme switching: data-theme + visibly different computed colors ----
 result.themeSwitch.before = await themeColors();
 
@@ -139,6 +150,8 @@ await shot("settings-labels-identity.png");
 await page.reload({ waitUntil: "domcontentloaded" });
 await page.waitForSelector('section[aria-label="Settings"] h2');
 await page.waitForTimeout(300);
+await page.click('[data-testid="appearance-group"] summary'); // item 6: expand after reload
+await page.waitForTimeout(200);
 result.persistence = {
   dataThemeAfterReload: await page.evaluate(() => document.documentElement.dataset.theme),
   stored: await page.evaluate(() => localStorage.getItem("talaria.settings")),
@@ -181,18 +194,22 @@ result.themeSwitch.inboxDark = await themeColors();
 await shot("inbox-talaria-dark.png");
 
 // ---- 6.5 WP 4.7: the feed status block + cache widget render against the
-// live sidecar (shape, not values). Scoped to a fresh context so the
-// theme churn above can't interfere.
+// live sidecar (shape, not values). Review #19: they live inside the
+// collapsed Diagnostics disclosure — open it first. Scoped to a fresh
+// context so the theme churn above can't interfere.
 {
   const ctx47 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const p47 = await ctx47.newPage();
   p47.on("pageerror", (err) => result.errors.push("4.7 pageerror: " + String(err).slice(0, 120)));
   await p47.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
+  await p47.waitForSelector('[data-testid="diagnostics-summary"]', { timeout: 30_000 });
+  await p47.click('summary[aria-label="Diagnostics — expand or collapse"]');
   await p47.waitForSelector('[data-testid="feed-status"]', { timeout: 30_000 });
   await p47.waitForTimeout(600);
+  result.opsStatus.diagnosticsOpens = await p47.isVisible('[data-testid="feed-status"]');
   result.opsStatus.feedStatusText = ((await p47.$eval('[data-testid="feed-status"]', (el) => el.textContent)) ?? "").trim();
-  // the live sidecar's hello announces the 60 s poll cadence
-  result.opsStatus.feedStatusAnnouncesCadence = result.opsStatus.feedStatusText.includes("60 s poll");
+  // the live sidecar's hello announces the 60 s poll cadence, in plain words
+  result.opsStatus.feedStatusAnnouncesCadence = result.opsStatus.feedStatusText.includes("every 60 s");
   result.opsStatus.cacheWidgetRenders = await p47.isVisible('[data-testid="cache-widget"]');
   result.opsStatus.cacheWidgetText = ((await p47.$eval('[data-testid="cache-widget"]', (el) => el.textContent)) ?? "").trim();
   result.opsStatus.sidecarVersionRow = ((await p47.evaluate(() => document.body.innerText)) ?? "").includes("Sidecar");
@@ -213,4 +230,20 @@ await mobile.close();
 
 console.log(JSON.stringify(result, null, 1));
 writeFileSync(join(SHOTS, "result.json"), JSON.stringify(result, null, 1));
+// The honest real-mode verdict (review fix): non-zero on page errors or a
+// failed critical step. settings-check keeps per-card observations in
+// themeSwitch/labelMode/persistence/opsStatus objects — the critical set
+// names the booleans that MUST hold on a healthy sidecar.
+finishCritical("settings-check", result, {
+  critical: [
+    "themeSwitch.distinct",
+    "labelMode.changed",
+    "persistence.themePersisted",
+    "persistence.labelsPersisted",
+    "opsStatus.healthVersion",
+    "opsStatus.healthImageTag",
+    "opsStatus.cacheWidgetRenders",
+    "opsStatus.railFeedLine",
+  ],
+});
 await browser.close();

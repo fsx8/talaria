@@ -34,7 +34,9 @@ watch(
     void nextTick(() => {
       const overlay = overlayRef.value;
       if (!overlay) return;
-      trap.engage(overlay, overlay.querySelector<HTMLElement>("button[aria-label='Close shortcuts']"));
+      // review #29: the FIRST thing on screen must not be the close
+      // button's focus ring — the dialog panel takes focus instead
+      trap.engage(overlay, overlay.querySelector<HTMLElement>("[data-shortcuts-panel]"));
     });
   },
 );
@@ -52,8 +54,9 @@ const groups: Array<{ title: string; rows: Row[] }> = [
   {
     title: "Register",
     rows: [
-      { keys: ["J", "↓"], label: "Next entry" },
-      { keys: ["K", "↑"], label: "Previous entry" },
+      // review #29: J/K carry the direction themselves — no arrow chips
+      { keys: ["J"], label: "Next entry" },
+      { keys: ["K"], label: "Previous entry" },
       { keys: ["Enter", "O"], label: "Open the highlighted record" },
       { keys: ["X"], label: "Toggle batch selection on the row" },
       { keys: ["F"], label: "Flag / unflag the record" },
@@ -103,10 +106,12 @@ const groups: Array<{ title: string; rows: Row[] }> = [
       @keydown="onOverlayKeydown"
     >
       <div
-        class="w-full max-w-[560px] rounded-field border border-base-300 bg-base-100 shadow-[0_16px_48px_var(--sheet-shadow)]"
+        class="w-full max-w-[480px] rounded-field border border-base-300 bg-base-100 shadow-[0_16px_48px_var(--sheet-shadow)]"
         role="dialog"
         aria-modal="true"
         aria-label="Keyboard shortcuts"
+        data-shortcuts-panel
+        tabindex="-1"
       >
         <div class="flex items-center gap-2 border-b border-base-300 px-4 py-3">
           <IconGlyph name="keyboard" :size="16" class="text-base-content/70" />

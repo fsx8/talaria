@@ -29,11 +29,12 @@ services:
       # Push subscriptions survive container replacement.
       - talaria-data:/app/data
     restart: unless-stopped
-    # The port lives in Thunderbird's netns; publish it on a private
-    # interface or reach it through your authenticating reverse proxy —
-    # never bind it publicly without a gate in front.
-    ports:
-      - '127.0.0.1:8942:8942'
+    # NO `ports:` here — this service borrows Thunderbird's netns
+    # (network_mode: service:thunderbird), and publishing ports on a
+    # netns-borrowing service is rejected by most docker compose versions.
+    # The app is reachable on TB's netns at :8942 — publish THAT container's
+    # 8942 on a private interface, or reach it through your authenticating
+    # reverse proxy. Never bind it publicly without a gate in front.
 
 volumes:
   talaria-data:

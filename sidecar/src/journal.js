@@ -195,3 +195,50 @@ export function scopeOverlaps(args, changed) {
 export function journalHelloFields(state) {
   return state === 'live' ? { journal: true } : {};
 }
+
+/**
+ * WP 4.7: the hello payload — ONE builder so the connect-time hello and
+ * every broadcast hello-state update carry the same shape. `pollMs` is the
+ * ACTIVE interval (60 s poll, or the journal's reconciliation tick once the
+ * journal demoted it — reporting the constant lied about the real cadence).
+ * Byte-identical to the pre-journal hello when nothing is degraded.
+ * @param {{unread: number | null, pollMs: number, heartbeatMs: number, pollError: string | null, ts: string, journalState: 'unprobed' | 'live' | 'absent' | 'down'}} p
+ * @returns {Record<string, unknown>}
+ */
+export function helloPayload(p) {
+  return {
+    unread: p.unread,
+    pollMs: p.pollMs,
+    heartbeatMs: p.heartbeatMs,
+    pollError: p.pollError,
+    ts: p.ts,
+    ...journalHelloFields(p.journalState),
+  };
+}
+
+/**
+ * Whether a hello-state update must go out to CONNECTED clients: only on a
+ * real transition (poll interval moved, poll error appeared or cleared) —
+ * degrading byte-identically (no event at all) when nothing changed, so a
+ * quiet feed never gets event spam.
+ * @param {{pollMs: number, pollError: string | null}} prev
+ * @param {{pollMs: number, pollError: string | null}} next
+ * @returns {boolean}
+ */
+export function helloStateChanged(prev, next) {
+  return prev.pollMs !== next.pollMs || (prev.pollError ?? null) !== (next.pollError ?? null);
+}
+
+/**
+ * The ACTIVE poll interval for a journal state: the journal's slow
+ * reconciliation tick once it is live, the plain poll interval otherwise
+ * (fallback must be indistinguishable from today). Pure + exported so the
+ * choice is driven by vitest; index.js passes its two constants.
+ * @param {JournalState | 'unprobed'} journalState
+ * @param {number} pollMs the poll-mode interval (60 s)
+ * @param {number} journalMs the reconciliation tick (5 min)
+ * @returns {number}
+ */
+export function pollIntervalFor(journalState, pollMs, journalMs) {
+  return journalState === 'live' ? journalMs : pollMs;
+}

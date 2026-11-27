@@ -2,6 +2,7 @@
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finishCritical } from "./verdict.mjs";
 
 function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -133,5 +134,11 @@ try {
 }
 
 await page.screenshot({ path: "../docs/local/screenshots/real-desktop.png" });
-console.log(JSON.stringify(result, null, 1));
+// The honest real-mode verdict (review fix): non-zero on page errors or a
+// failed critical step. Conservative by design — `rowsRendered` is the one
+// hard gate; the folio and the digest probe degrade honestly (a folio at
+// zero, or a single-book sidecar, are legitimate states).
+finishCritical("real-check", result, {
+  critical: ["rowsRendered", "2.12.bannerAbsent", "2.11.bannerAbsent", "2.1.messageUrlShape", "2.1.reloadRestores"],
+});
 await browser.close();

@@ -217,7 +217,9 @@ describe("getCapabilityReport (WP 6.1)", () => {
     expect(report.tools).not.toContain("deleteMessages");
     expect(report.tools).not.toContain("emptyTrash");
     expect(report.tools).not.toContain("emptyJunk");
-    expect(report.mode).toBe("drafts");
+    // The access mode mirrors the addon's getAccountAccess answer ("all",
+    // verified live 2026-11-26) — "drafts"/"read-write" were fabrications.
+    expect(report.mode).toBe("all");
     expect(report.accounts.length).toBeGreaterThan(0);
     expect(Object.keys(report.accounts[0]!).sort()).toEqual(["id", "name", "type"]);
   });
@@ -229,7 +231,8 @@ describe("getCapabilityReport (WP 6.1)", () => {
     });
     const report = await backend.getCapabilityReport!();
     expect(report.tools).toContain("sendMail");
-    expect(report.mode).toBe("read-write");
+    // The mode is the access scope, not the tool list — "all" either way.
+    expect(report.mode).toBe("all");
     // Unknown tools are tolerated (defensive mapper); displayMessage never.
     expect(report.tools).toContain("some-unknown-tool");
     expect(report.tools).not.toContain("displayMessage");

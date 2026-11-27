@@ -3,13 +3,19 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { defineStore } from "pinia";
+import { purgeMessageCache } from "../api/body-cache";
 import type { Account } from "../api/types";
+import type { ProviderId } from "../composables/providerIcon";
+import { normalizeWhitelistDomain } from "../composables/senderDomain";
 import { resolveThemeId, themeEntry } from "../theming";
 
 /**
  * User preferences (Round 2): theme, account-label mode, list density —
  * typed, with defaults, persisted in localStorage. Every consumer (rail
  * account rows, TopBar gear, Settings page) reads this store reactively.
+ * Per-account overrides live in `accounts`: client-side preference only,
+ * keyed by the backend's stable account id — an account absent from the
+ * map runs on the global defaults.
  */
 
 export type AccountLabelMode = "email" | "identity";
@@ -18,6 +24,23 @@ export type Density = "comfortable" | "compact";
 export type SearchScope = "all" | "account" | "folder";
 /** WP 2.23: the reader prose size — the register never scales. */
 export type ReaderTextScale = "s" | "m" | "l";
+
+/**
+ * Per-account preference override (Settings → Accounts). Every field is
+ * optional; only present fields change behavior. Stored on this device —
+ * the sidecar keeps no per-account settings.
+ */
+export interface AccountOverride {
+  /** Display-name override — wins everywhere the account name renders. */
+  label?: string;
+  /** Manual hue pin (0–5); absent = the auto-assigned colorIndex. */
+  hue?: number;
+  /** Provider glyph; absent = auto-detect from the address domain,
+   *  "letter" = always the initial-on-chip avatar. */
+  icon?: ProviderId | "letter";
+  /** Per-account override of the global mark-as-read-on-open switch. */
+  markReadOnOpen?: boolean;
+}
 
 /** WP 2.23: the painted token per preference ("m" = empty → the style.css default). */
 const READER_PROSE_SIZE: Record<ReaderTextScale, string> = {
@@ -42,6 +65,10 @@ export interface SettingsSnapshot {
   alwaysLoadRemoteImages: boolean;
   /** Remote images: keep stripping silently, hide the per-message button. */
   neverAskRemoteImages: boolean;
+  /** Remote images: sender domains whose images load without asking
+   *  (owner decision, item 7). Lowercased entries WITHOUT the @; exact
+   *  matching only — a parent never covers its subdomains. */
+  remoteImageDomains: string[];
   /** Accounts hidden from the rail, the register and the tallies (client-side). */
   hiddenAccountIds: string[];
   /* ---- Stage 3 (W2 drafts) ---- */
@@ -61,6 +88,10 @@ export interface SettingsSnapshot {
    *  connections). Default OFF — bodies persist in the browser profile's
    *  disk storage (README + Settings privacy notice). */
   offlineBodyCache: boolean;
+  /** Per-account overrides, keyed by the backend's account id. Unknown
+   *  ids are harmless (they override nothing); the load validator drops
+   *  unusable entries and clamps hues. */
+  accounts: Record<string, AccountOverride>;
 }
 
 const STORAGE_KEY = "talaria.settings";
@@ -75,13 +106,55 @@ const DEFAULTS: SettingsSnapshot = {
   searchScope: "all",
   alwaysLoadRemoteImages: false,
   neverAskRemoteImages: false,
+  remoteImageDomains: [],
   hiddenAccountIds: [],
   showComposer: true,
   showAppBadge: true,
   readerTextScale: "m",
   richPush: false,
   offlineBodyCache: false,
+  accounts: {},
 };
+
+/** Icon values the validator accepts (the ProviderId union + "letter"). */
+const OVERRIDE_ICONS: ReadonlySet<string> = new Set([
+  "gmail",
+  "outlook",
+  "yahoo",
+  "apple",
+  "proton",
+  "gmx",
+  "webde",
+  "fastmail",
+  "zoho",
+  "local",
+  "letter",
+]);
+
+/** Per-account overrides: valid shapes kept, everything else dropped —
+ *  non-object values and unusable entries are pruned, labels trimmed
+ *  (empty → dropped), hues clamped to 0–5, icons whitelist-checked.
+ *  Ids without a live account are kept (absent account = defaults;
+ *  they override nothing), so a stale snapshot can never break a load. */
+function normalizeAccountOverrides(raw: unknown): Record<string, AccountOverride> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, AccountOverride> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id || value === null || typeof value !== "object" || Array.isArray(value)) continue;
+    const v = value as Record<string, unknown>;
+    const entry: AccountOverride = {};
+    if (typeof v.label === "string" && v.label.trim()) entry.label = v.label.trim();
+    if (typeof v.hue === "number" && Number.isFinite(v.hue)) {
+      entry.hue = Math.min(5, Math.max(0, Math.round(v.hue)));
+    }
+    if (typeof v.icon === "string" && OVERRIDE_ICONS.has(v.icon)) {
+      entry.icon = v.icon as ProviderId | "letter";
+    }
+    if (typeof v.markReadOnOpen === "boolean") entry.markReadOnOpen = v.markReadOnOpen;
+    if (Object.keys(entry).length > 0) out[id] = entry;
+  }
+  return out;
+}
 
 function isValidThemeId(id: unknown): id is string {
   return typeof id === "string" && (id === "system" || themeEntry(id) !== undefined);
@@ -96,6 +169,7 @@ function load(): SettingsSnapshot {
       if (legacy === "light" || legacy === "dark" || legacy === "system") {
         const migrated: SettingsSnapshot = {
           ...DEFAULTS,
+          accounts: {},
           themeId: legacy === "light" ? "talaria-light" : legacy === "dark" ? "talaria-dark" : "system",
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
@@ -117,6 +191,18 @@ function load(): SettingsSnapshot {
           parsed.alwaysLoadRemoteImages === undefined ? DEFAULTS.alwaysLoadRemoteImages : parsed.alwaysLoadRemoteImages === true,
         neverAskRemoteImages:
           parsed.neverAskRemoteImages === undefined ? DEFAULTS.neverAskRemoteImages : parsed.neverAskRemoteImages === true,
+        remoteImageDomains: Array.isArray(parsed.remoteImageDomains)
+          ? [
+              // Dedupe on the normalized form; normalizeWhitelistDomain drops
+              // unusable entries (empty, spaced, no dot) from old snapshots.
+              ...new Set(
+                parsed.remoteImageDomains
+                  .filter((d): d is string => typeof d === "string")
+                  .map(normalizeWhitelistDomain)
+                  .filter((d): d is string => d !== null),
+              ),
+            ]
+          : DEFAULTS.remoteImageDomains,
         hiddenAccountIds: Array.isArray(parsed.hiddenAccountIds)
           ? parsed.hiddenAccountIds.filter((id): id is string => typeof id === "string")
           : DEFAULTS.hiddenAccountIds,
@@ -131,12 +217,16 @@ function load(): SettingsSnapshot {
           parsed.offlineBodyCache === undefined
             ? DEFAULTS.offlineBodyCache
             : parsed.offlineBodyCache === true,
+        accounts: normalizeAccountOverrides(parsed.accounts),
       };
     }
   } catch {
     /* storage unavailable or corrupt — defaults */
   }
-  return { ...DEFAULTS };
+  // A FRESH accounts map every call — DEFAULTS.accounts is shared module
+  // state, and a shallow spread would hand every store the same object
+  // (the first override write would pollute all later stores).
+  return { ...DEFAULTS, accounts: {} };
 }
 
 function persist(snapshot: SettingsSnapshot) {
@@ -158,6 +248,30 @@ export const useSettingsStore = defineStore("settings", {
     isDark(state): boolean {
       const entry = themeEntry(state.themeId === "system" ? this.resolvedThemeId : state.themeId);
       return entry?.scheme === "dark";
+    },
+    /** The raw per-account override, or null when the account runs on
+     *  the global defaults. */
+    accountOverride(state): (accountId: string) => AccountOverride | null {
+      return (accountId: string): AccountOverride | null => state.accounts[accountId] ?? null;
+    },
+    /** The hue an account's chip paints with: the manual pin when
+     *  present, else the auto-assigned palette index. */
+    accountHue(state): (account: Account) => number {
+      return (account: Account): number => {
+        const hue = state.accounts[account.id]?.hue;
+        return typeof hue === "number" ? hue : account.colorIndex;
+      };
+    },
+    /** Mark-as-read-on-open, resolved per account: the override when the
+     *  account carries one, the global switch otherwise. */
+    markReadOnOpenFor(state): (accountId: string | null) => boolean {
+      return (accountId: string | null): boolean => {
+        if (accountId) {
+          const override = state.accounts[accountId];
+          if (override && typeof override.markReadOnOpen === "boolean") return override.markReadOnOpen;
+        }
+        return state.markReadOnOpen;
+      };
     },
   },
 
@@ -206,12 +320,18 @@ export const useSettingsStore = defineStore("settings", {
         searchScope: this.searchScope,
         alwaysLoadRemoteImages: this.alwaysLoadRemoteImages,
         neverAskRemoteImages: this.neverAskRemoteImages,
+        remoteImageDomains: [...this.remoteImageDomains],
         hiddenAccountIds: [...this.hiddenAccountIds],
         showComposer: this.showComposer,
         showAppBadge: this.showAppBadge,
         readerTextScale: this.readerTextScale,
         richPush: this.richPush,
         offlineBodyCache: this.offlineBodyCache,
+        // Deep-copy each entry — callers mutating a snapshot must never
+        // alias live state.
+        accounts: Object.fromEntries(
+          Object.entries(this.accounts).map(([id, override]) => [id, { ...override }]),
+        ),
       };
     },
 
@@ -277,11 +397,15 @@ export const useSettingsStore = defineStore("settings", {
       this.apply();
     },
 
-    /** WP 4.5: the offline body cache opt-in (a transport switch only —
-     *  the GET route the workbox runtime cache intercepts). */
+    /** WP 4.5: the offline body cache opt-in. Turning it OFF purges the
+     *  cached bodies: the toggle's promise ("records are not kept offline")
+     *  must hold for copies earlier sessions cached, not only for future
+     *  writes (the GET route is skipped when the flag is off — that alone
+     *  would leave the old entries on disk). */
     setOfflineBodyCache(on: boolean) {
       this.offlineBodyCache = on;
       persist(this.snapshot());
+      if (!on) void purgeMessageCache();
     },
 
     /** WP 4.3: the opt-in push enrichment. When a subscription exists, the
@@ -315,6 +439,26 @@ export const useSettingsStore = defineStore("settings", {
       persist(this.snapshot());
     },
 
+    /** Remote images: remember a sender's domain (normalized, lowercased,
+     *  without the @). Idempotent; a subdomain is its own entry. */
+    allowSenderDomain(raw: string) {
+      const domain = normalizeWhitelistDomain(raw);
+      if (!domain) return;
+      if (this.remoteImageDomains.some((entry) => entry === domain)) return;
+      this.remoteImageDomains = [...this.remoteImageDomains, domain];
+      persist(this.snapshot());
+    },
+
+    /** Remote images: forget one sender domain (by exact stored entry or
+     *  any spelling that normalizes to it). */
+    removeSenderDomain(raw: string) {
+      const domain = normalizeWhitelistDomain(raw);
+      const next = this.remoteImageDomains.filter((entry) => entry !== domain && entry !== raw.toLowerCase().replace(/^@+/, ""));
+      if (next.length === this.remoteImageDomains.length) return;
+      this.remoteImageDomains = next;
+      persist(this.snapshot());
+    },
+
     /**
      * Hide or re-show one account (client-side filtering only — the backend
      * keeps indexing it). Guardrail: at least one account must stay visible,
@@ -332,10 +476,59 @@ export const useSettingsStore = defineStore("settings", {
     },
 
     /** The rail label for an account, per the label mode (the Round-2 fix:
-     *  email addresses are distinct where identity names collide). */
+     *  email addresses are distinct where identity names collide). A
+     *  per-account display-name override wins over both. */
     accountLabel(account: Account): string {
+      const override = this.accounts[account.id]?.label;
+      if (override) return override;
       if (this.accountLabelMode === "email") return account.email || account.label;
       return account.label || account.email;
+    },
+
+    /* ---- Per-account overrides (Settings → Accounts) ---- */
+
+    /**
+     * Merge one field-batch into an account's override and persist.
+     * Absent fields keep their current value; a field set to EXPLICIT
+     * `undefined` drops back to the default; an override that ends up
+     * empty removes itself entirely (absent account = full defaults).
+     */
+    setAccountOverride(accountId: string, patch: { label?: string | undefined; hue?: number | undefined; icon?: ProviderId | "letter" | undefined; markReadOnOpen?: boolean | undefined }) {
+      const next: AccountOverride = { ...this.accounts[accountId] };
+      if (Object.hasOwn(patch, "label")) {
+        if (patch.label === undefined) delete next.label;
+        else next.label = patch.label;
+      }
+      if (Object.hasOwn(patch, "hue")) {
+        if (patch.hue === undefined) delete next.hue;
+        else next.hue = patch.hue;
+      }
+      if (Object.hasOwn(patch, "icon")) {
+        if (patch.icon === undefined) delete next.icon;
+        else next.icon = patch.icon;
+      }
+      if (Object.hasOwn(patch, "markReadOnOpen")) {
+        if (patch.markReadOnOpen === undefined) delete next.markReadOnOpen;
+        else next.markReadOnOpen = patch.markReadOnOpen;
+      }
+      if (Object.keys(next).length === 0) {
+        const { [accountId]: _dropped, ...rest } = this.accounts;
+        this.accounts = rest;
+      } else {
+        // Copy-on-write: never mutate the map another store may share.
+        this.accounts = { ...this.accounts, [accountId]: next };
+      }
+      persist(this.snapshot());
+    },
+
+    /** Reset one account to full defaults — the override record is
+     *  dropped outright. No-op for an account without one. */
+    resetAccountOverride(accountId: string) {
+      if (!(accountId in this.accounts)) return;
+      const next = { ...this.accounts };
+      delete next[accountId];
+      this.accounts = next;
+      persist(this.snapshot());
     },
   },
 });

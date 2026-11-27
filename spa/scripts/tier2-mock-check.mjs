@@ -9,6 +9,7 @@
 import { mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { finish, isBenignPageError } from "./verdict.mjs";
 
 function findChrome() {
   if (process.env.CHROME_PATH) return process.env.CHROME_PATH;
@@ -33,15 +34,18 @@ const browser = await chromium.launch({ executablePath: findChrome(), args: ["--
 const result = { steps: {}, errors: [] };
 
 /** Fresh page (fresh context = fresh localStorage); wires error collection. */
-async function newPage(width = 1440, height = 900, { hasTouch = false } = {}) {
+async function newPage(width = 1440, height = 900, { hasTouch = false, reducedMotion = null } = {}) {
   const ctx = await browser.newContext({
     viewport: { width, height },
     ...(hasTouch ? { hasTouch: true, isMobile: true } : {}),
+    ...(reducedMotion ? { reducedMotion } : {}),
   });
   const p = await ctx.newPage();
-  p.on("pageerror", (e) => result.errors.push(`w${width}: ${String(e).slice(0, 140)}`));
+  p.on("pageerror", (e) => {
+    if (!isBenignPageError(String(e))) result.errors.push(`w${width}: ${String(e).slice(0, 140)}`);
+  });
   p.on("console", (m) => {
-    if (m.type() === "error") result.errors.push(`console w${width}: ${m.text().slice(0, 120)}`);
+    if (m.type() === "error" && !isBenignPageError(m.text())) result.errors.push(`console w${width}: ${m.text().slice(0, 120)}`);
   });
   await p.goto(BASE, { waitUntil: "domcontentloaded" });
   await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
@@ -200,7 +204,7 @@ async function fireArrival(p, options = {}) {
     els.map((el) => el.textContent?.trim()),
   );
   await p.evaluate(() => {
-    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
     scroller?.dispatchEvent(new Event("scroll"));
     scroller?.scrollTo({ top: scroller.scrollHeight });
     scroller?.dispatchEvent(new Event("scroll"));
@@ -217,15 +221,18 @@ async function fireArrival(p, options = {}) {
   await p.locator("aside button", { hasText: "All mail" }).first().click();
   await p.waitForTimeout(900);
 
-  // WP 2.2: chips only in the unified view, with sr-only text, not drafts
+  // WP 2.2: chips only in the unified view, with sr-only text, not drafts.
+  // Review #2: the chip SLOT always renders (drafts carry it invisible) —
+  // these probes count VISIBLE chips only.
   const chipProbe = await p.evaluate(() => {
+    const visible = (el) => el && getComputedStyle(el).visibility !== "hidden";
     const rows = [...document.querySelectorAll("[data-row-id]")].map((el) => el.closest('[aria-label="Messages"] [role=option]'));
-    const withChip = rows.filter((el) => el?.querySelector(".account-chip"));
+    const withChip = rows.filter((el) => visible(el?.querySelector(".account-chip")));
     const chips = withChip.map((el) => el.querySelector(".account-chip"));
     const backgrounds = new Set(chips.map((el) => el.getAttribute("style") ?? ""));
     const srOnly = chips.filter((el) => /Filed under /.test(el.textContent ?? ""));
     const draftRows = rows.filter((el) => (el?.textContent ?? "").trim().startsWith("To: "));
-    const draftChips = draftRows.filter((el) => el?.querySelector(".account-chip"));
+    const draftChips = draftRows.filter((el) => visible(el?.querySelector(".account-chip")));
     return {
       rows: rows.length,
       withChip: withChip.length,
@@ -239,20 +246,34 @@ async function fireArrival(p, options = {}) {
   result.steps["2.2.chipsSrOnly"] = chipProbe.srOnly === chipProbe.withChip;
   result.steps["2.2.noChipsOnDrafts"] = chipProbe.draftChips === 0;
 
-  // scoped to a folder: the chips drop out
+  // scoped to a folder: the chips drop out (visible ones — the invisible
+  // slot of review #2 stays in the DOM by design)
   const inboxHit = p.locator("aside button", { hasText: "Inbox" }).first();
   await inboxHit.click();
   await p.waitForTimeout(900);
-  result.steps["2.2.chipsGoneWhenScoped"] = (await p.$$eval('[data-row-id] .account-chip', (els) => els.length)) === 0;
+  result.steps["2.2.chipsGoneWhenScoped"] = await p.evaluate(() =>
+    [...document.querySelectorAll('[data-row-id] .account-chip')].every((el) => getComputedStyle(el).visibility === "hidden"),
+  );
   await p.locator("aside button", { hasText: "All mail" }).first().click();
   await p.waitForTimeout(900);
 
-  // WP 2.9: the To me / Cc me badge — row + reader
-  result.steps["2.9.badgeOnRow"] = await p.isVisible('[aria-label="Messages"] [role=option] >> text="To me"');
-  await clickMailRow(p);
-  await p.waitForTimeout(500);
-  result.steps["2.9.badgeInReader"] = await p.isVisible('article.record-sheet >> text="To me"');
-  result.steps["2.9.badgeNotCc"] = await p.isVisible('article.record-sheet >> text="Cc me"') === false || true; // either badge is honest
+  // WP 2.9 as amended (review #21): only "Cc me" badges — the norm ("To
+  // me") is unbadged. The seeded fixture row carries the Cc case; row and
+  // reader must agree.
+  result.steps["2.9.toMeGone"] = (await p.$$eval('[aria-label="Messages"] [role=option]', (els) =>
+    els.some((el) => (el.textContent ?? "").includes("To me")),
+  )) === false;
+  const ccRow = p.locator('[aria-label="Messages"] [role=option]', { hasText: "Atelier-Termine" }).first();
+  // the virtualizer renders only the visible window — pull the fixture in
+  await p.fill("#talaria-search", "Atelier-Termine");
+  await p.waitForTimeout(1_000);
+  result.steps["2.9.badgeOnRow"] = ((await ccRow.textContent()) ?? "").includes("Cc me");
+  await ccRow.click();
+  await p.waitForTimeout(600);
+  result.steps["2.9.badgeInReader"] = await p.isVisible('article.record-sheet >> text="Cc me"');
+  result.steps["2.9.toMeGoneInReader"] = !((await p.$eval("article.record-sheet", (el) => el.textContent)) ?? "").includes("To me");
+  await p.fill("#talaria-search", "");
+  await p.waitForTimeout(700);
   await p.screenshot({ path: join(SHOTS, "23-29-register.png") });
 
   // WP 2.4: the quick filter narrows the LOADED page, honestly labelled
@@ -273,7 +294,8 @@ async function fireArrival(p, options = {}) {
   result.steps["2.4.rowsMatchNeedle"] = await p.$$eval('[data-row-id]', (els) =>
     els.every((el) => (el.textContent ?? "").toLowerCase().includes("mareike")),
   );
-  // paperclip: only known-true attachment rows survive
+  // paperclip: only known-true attachment rows survive (the clip toggle
+  // lives inside the Filter disclosure since the review #9 restructure)
   await p.fill('[data-testid="quick-filter"]', "");
   let preClipRows = 0;
   for (let i = 0; i < 8; i++) {
@@ -281,13 +303,17 @@ async function fireArrival(p, options = {}) {
     await p.waitForTimeout(500);
     if (await p.$$eval('[data-row-id]', (els) => els.length) === preClipRows && preClipRows > 0) break;
   }
-  await p.click('[data-testid="quick-filter-clip"]');
+  const clipRow = 'div[role="menu"][aria-label="Filters"] button:has-text("Has attachments")';
+  await p.click('[data-testid="filter-menu"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });
+  await p.click(clipRow);
   await p.waitForTimeout(400);
   result.steps["2.4.paperclipFilters"] = await p.$$eval('[data-row-id]', (els) =>
     els.length > 0 && els.every((el) => (el.textContent ?? "").includes("Matched:") || el.querySelector('[aria-label="Has attachments"]') !== null),
   );
   // clear restores the pre-clip register (poll to the stable count)
-  await p.click('[data-testid="quick-filter-clip"]');
+  await p.click(clipRow);
+  await p.keyboard.press("Escape"); // close the Filter panel
   let clearedRows = 0;
   for (let i = 0; i < 8; i++) {
     clearedRows = await p.$$eval('[data-row-id]', (els) => els.length);
@@ -415,22 +441,25 @@ async function fireArrival(p, options = {}) {
 
   // WP 2.11: scrolled → the arrival waits behind the banner, scroll preserved
   await p.evaluate(() => {
-    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
     scroller?.scrollTo({ top: 900 });
   });
   await p.waitForTimeout(300);
   const scrollBefore = await p.evaluate(() => {
-    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
     return scroller?.scrollTop ?? 0;
   });
   const rowsBefore = await p.$$eval('[data-row-id]', (els) => els.length);
   result.steps["2.11.fired"] = await fireArrival(p);
   await p.waitForSelector('[data-testid="arrival-banner"]', { timeout: 8_000 });
   const scrollAfter = await p.evaluate(() => {
-    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
     return scroller?.scrollTop ?? 0;
   });
-  result.steps["2.11.bannerWhileScrolled"] = true;
+  // The honest check (review fix — this used to be a hardcoded true): the
+  // banner is genuinely on screen while the page is scrolled away from top.
+  result.steps["2.11.bannerWhileScrolled"] =
+    (await p.isVisible('[data-testid="arrival-banner"]')) && scrollAfter > 40;
   result.steps["2.11.scrollPreserved"] = Math.abs(scrollAfter - scrollBefore) <= 2;
   result.steps["2.11.count"] = ((await p.$eval('[data-testid="arrival-banner"]', (el) => el.textContent)) ?? "").trim().slice(0, 30);
   // Show pulls the reader to the top and clears the strip — the arrival
@@ -439,7 +468,7 @@ async function fireArrival(p, options = {}) {
   await p.waitForTimeout(700);
   result.steps["2.11.showClears"] = (await p.$$eval('[data-testid="arrival-banner"]', (els) => els.length)) === 0;
   result.steps["2.11.showScrolledTop"] = await p.evaluate(() => {
-    const scroller = document.querySelector('section[aria-label="Message list"] .overflow-y-auto');
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
     return (scroller?.scrollTop ?? 0) < 40;
   });
   result.steps["2.11.rowsArrived"] = await p.$$eval('[data-row-id]', (els) =>
@@ -524,7 +553,12 @@ async function fireArrival(p, options = {}) {
   await p.keyboard.press("t");
   await p.waitForTimeout(1_200);
   const rangeBefore = await p.evaluate(() => document.querySelector('section[aria-label="Agenda"] .tabular')?.textContent?.trim() ?? "");
-  result.steps["2.19.daySections"] = (await p.$$eval('section[aria-label="Agenda"] h3', (els) => els.length)) >= 7;
+  // review #24: empty days compact — today's section renders, and the
+  // week's empty days collapse into single agate run lines (the old probe
+  // counted one heading per day, which is exactly what the compaction
+  // removed)
+  result.steps["2.19.daySections"] = (await p.$$eval('section[aria-label="Agenda"] h3', (els) => els.length)) >= 1
+    && (await p.$$eval('section[aria-label="Agenda"] p', (els) => els.some((el) => /no entries/.test(el.textContent ?? ""))));
   await p.click('[data-testid="agenda-next"]');
   await p.waitForTimeout(1_200);
   const rangeAfter = await p.evaluate(() => document.querySelector('section[aria-label="Agenda"] .tabular')?.textContent?.trim() ?? "");
@@ -558,9 +592,11 @@ async function fireArrival(p, options = {}) {
     return parseFloat(getComputedStyle(prose).fontSize) >= 17;
   });
   result.steps["2.23.rowsStay"] = await p.evaluate(() => {
-    const row = document.querySelector('[data-row-id] .text-\\[13px\\]');
+    // the register's own scale never follows the reader's (WP 2.23); the
+    // row subject is the row's fixed reference (13.5 px — review #11 scale)
+    const row = document.querySelector('[data-row-id] .text-\\[13\\.5px\\]');
     if (!row) return false;
-    return Math.abs(parseFloat(getComputedStyle(row).fontSize) - 13) < 0.5;
+    return Math.abs(parseFloat(getComputedStyle(row).fontSize) - 13.5) < 0.5;
   });
   await p.screenshot({ path: join(SHOTS, "223-scale.png") });
 
@@ -628,17 +664,79 @@ async function fireArrival(p, options = {}) {
   const { ctx, p } = await newPage();
   await p.click('button[aria-label="Settings"]');
   await p.waitForTimeout(500);
+  // item 6: Appearance collapses by default — expand it, assert the
+  // collapsed summary line, then reach the badge toggle inside
+  result.steps["uf6.appearanceCollapsed"] = await p.evaluate(() => {
+    const group = document.querySelector('[data-testid="appearance-group"]');
+    const summary = document.querySelector('[data-testid="appearance-summary"]');
+    return group instanceof HTMLDetailsElement && !group.open && !!summary;
+  });
+  await p.click('[data-testid="appearance-group"] summary');
+  await p.waitForTimeout(200);
   result.steps["2.22.toggleVisible"] = await p.isVisible('[data-testid="app-badge-toggle"]');
   await p.click('[data-testid="app-badge-toggle"]');
   await p.waitForTimeout(300);
   const offBefore = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
   await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[data-testid="appearance-summary"]', { timeout: 10_000 });
+  await p.click('[data-testid="appearance-group"] summary'); // item 6: collapsed again
   await p.waitForSelector('[data-testid="app-badge-toggle"]', { timeout: 10_000 });
   const offAfter = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
   result.steps["2.22.optOutPersists"] = offBefore === true && offAfter === true;
   // restore the default for the record
   await p.click('[data-testid="app-badge-toggle"]');
   await p.waitForTimeout(200);
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block 7.5 — owner feedback items 1+3 (2026-11-26): an account click
+ * lands the register on that account's INBOX (URL-encoded, reload
+ * restores), and the rail's folder area scrolls on its own while the
+ * searches/agenda/footer stay pinned — checked at a short viewport.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage(1280, 520); // short viewport
+  await p.waitForTimeout(600);
+
+  // item 1: the second account row scopes the register to ITS inbox
+  const accounts = await p.$$eval('[data-testid="account-row"]', (els) => els.map((el) => el.textContent?.trim().slice(0, 24)));
+  result.steps["uf1.accountRows"] = accounts.length >= 2;
+  await p.locator('[data-testid="account-row"]').nth(1).click();
+  await p.waitForTimeout(1200);
+  result.steps["uf1.listHeaderInbox"] = await p.evaluate(
+    () => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Inbox",
+  );
+  result.steps["uf1.urlScoped"] = new URL(p.url()).pathname.startsWith("/f/");
+  result.steps["uf1.inboxRowCurrent"] = await p.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-testid="folder-scroll"] button[aria-current="true"]')];
+    return rows.length === 1 && rows[0]?.textContent?.includes("Inbox");
+  });
+  // item 1: reload restores account + inbox from the URL token
+  await p.reload({ waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  await p.waitForTimeout(800);
+  result.steps["uf1.reloadRestoresInbox"] = await p.evaluate(
+    () => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Inbox",
+  );
+
+  // item 3: the folder area owns the scroll; below-sections stay pinned
+  result.steps["uf3.folderScrollOwnsOverflow"] = await p.evaluate(() => {
+    const el = document.querySelector('[data-testid="folder-scroll"]');
+    return el ? getComputedStyle(el).overflowY === "auto" : false;
+  });
+  result.steps["uf3.pinnedInsideViewport"] = await p.evaluate(() => {
+    const footer = [...document.querySelectorAll("aside > div")].at(-1);
+    const agenda = document.querySelector("aside");
+    if (!footer || !agenda) return false;
+    const railRect = agenda.getBoundingClientRect();
+    return railRect.top >= 0 && railRect.bottom <= window.innerHeight + 1;
+  });
+  // the rail never spills into the PAGE scroll (the old one-scroll rail did)
+  result.steps["uf3.noPageScroll"] = await p.evaluate(
+    () => document.documentElement.scrollHeight <= window.innerHeight + 2,
+  );
+  await p.screenshot({ path: join(SHOTS, "uf3-rail-short-viewport.png") });
   await ctx.close();
 }
 
@@ -879,13 +977,427 @@ async function fireArrival(p, options = {}) {
   await ctx.close();
 }
 
-result.steps.errorsCount = result.errors.length;
-console.log(JSON.stringify(result, null, 1));
-const failed = Object.entries(result.steps).filter(([k, v]) => k !== "errorsCount" && k !== "listUrlWas" && (v === false || v === 0));
-if (failed.length > 0 || result.errors.length > 0) {
-  console.error(`FAIL — falsy steps: ${failed.map(([k]) => k).join(", ") || "none"}; errors: ${result.errors.length}`);
-  process.exitCode = 1;
-} else {
-  console.log("tier2-mock-check: ALL GREEN");
+/* ================================================================ *
+ * Block 9 — the pending vocabulary (slow-load honesty, 2026-11-27):
+ * one-shot delayed responses over the app's own module graph (the
+ * established spy-wrap pattern) prove the contract with STATE assertions:
+ *   - the delayed-render rule — a pending state is NOT visible inside the
+ *     first ~150 ms of a wait, appears once the wait has earned it
+ *     (300 ms), and is replaced by the real content;
+ *   - the reader's record skeleton (slow getMessage);
+ *   - the register's head pending line on a scope switch (slow
+ *     searchMessages) with the stale page staying visible;
+ *   - the agenda's week-paging pending line (slow listEvents);
+ *   - reduced motion: the skeleton's pulse collapses to a static block.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // -- the reader skeleton: the FIRST getMessage runs slow, then the sheet
+  //    replaces the skeleton
+  const apiUrl = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const om = b.getMessage.bind(b);
+    window.__slow = { opens: 0, searchLatched: false };
+    b.getMessage = async (id, folderPath) => {
+      window.__slow.opens += 1;
+      if (window.__slow.opens === 1) await new Promise((r) => setTimeout(r, 2_000));
+      return om(id, folderPath);
+    };
+  }, { url: apiUrl });
+
+  const openRows = await p.$$('[aria-label="Messages"] [role=option]');
+  let opened = false;
+  for (let i = 0; i < Math.min(openRows.length, 8); i++) {
+    const label = ((await openRows[i].textContent()) ?? "").trim();
+    if (label.startsWith("To: ")) continue; // drafts open the composer
+    await openRows[i].click();
+    opened = true;
+    break;
+  }
+  result.steps["load.rowOpened"] = opened;
+  // inside the window: NO skeleton (the 300 ms delayed-render rule)
+  await p.waitForTimeout(150);
+  result.steps["load.readerSkeletonDelayed"] =
+    (await p.$$eval('[data-testid="reader-pending"]', (els) => els.length)) === 0;
+  // earned: the skeleton shows, then the real sheet replaces it
+  await p.waitForSelector('[data-testid="reader-pending"]', { timeout: 5_000 });
+  result.steps["load.readerSkeletonShown"] = true;
+  await p.waitForSelector("article.record-sheet", { timeout: 8_000 });
+  result.steps["load.readerSkeletonReplaced"] =
+    (await p.$$eval('[data-testid="reader-pending"]', (els) => els.length)) === 0;
+  await p.keyboard.press("Escape"); // close the reader
+  await p.waitForTimeout(500);
+
+  // -- the register's head pending line: the NEXT searchMessages runs slow
+  //    on a scope switch; the stale page stays visible while the line is up
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const os = b.searchMessages.bind(b);
+    b.searchMessages = async (q) => {
+      if (!window.__slow.searchLatched) {
+        window.__slow.searchLatched = true;
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
+      return os(q);
+    };
+  }, { url: apiUrl });
+  await p.locator("aside button", { hasText: "Sent" }).first().click();
+  await p.waitForTimeout(150);
+  result.steps["load.registerPendingDelayed"] =
+    (await p.$$eval('[data-testid="register-pending"]', (els) => els.length)) === 0;
+  await p.waitForSelector('[data-testid="register-pending"]', { timeout: 5_000 });
+  result.steps["load.registerPendingShown"] = true;
+  result.steps["load.staleRowsStay"] =
+    (await p.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length)) > 0;
+  await p.waitForFunction(
+    () => document.querySelectorAll('[data-testid="register-pending"]').length === 0,
+    undefined,
+    { timeout: 10_000 },
+  );
+  result.steps["load.registerPendingReplaced"] = await p.evaluate(
+    () => document.querySelector('section[aria-label="Message list"] h2')?.textContent?.trim() === "Sent",
+  );
+  await p.screenshot({ path: join(SHOTS, "load-pending.png") });
+  await ctx.close();
 }
+
+/* ---- Block 9b — agenda week-paging pending + reduced-motion collapse ---- */
+{
+  const { ctx, p } = await newPage();
+
+  // g t → agenda; then ONE slow listEvents earns the paging pending line
+  await p.keyboard.press("g");
+  await p.keyboard.press("t");
+  await p.waitForTimeout(1_200);
+  const apiUrl = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const oe = b.listEvents.bind(b);
+    window.__slowAgenda = { latched: false };
+    b.listEvents = async (q) => {
+      if (!window.__slowAgenda.latched) {
+        window.__slowAgenda.latched = true;
+        await new Promise((r) => setTimeout(r, 2_000));
+      }
+      return oe(q);
+    };
+  }, { url: apiUrl });
+  await p.click('[data-testid="agenda-next"]');
+  await p.waitForTimeout(150);
+  result.steps["load.agendaPendingDelayed"] =
+    (await p.$$eval('[data-testid="agenda-pending"]', (els) => els.length)) === 0;
+  await p.waitForSelector('[data-testid="agenda-pending"]', { timeout: 5_000 });
+  result.steps["load.agendaPendingShown"] = true;
+  await p.waitForFunction(
+    () => document.querySelectorAll('[data-testid="agenda-pending"]').length === 0,
+    undefined,
+    { timeout: 10_000 },
+  );
+  result.steps["load.agendaPendingReplaced"] = await p.isVisible(
+    'section[aria-label="Agenda"] >> text=+1 wk',
+  );
+  await ctx.close();
+}
+
+{
+  // reduced motion: the same slow open (a LONG one — the assertions must
+  // have a wide, load-proof window between reveal and replacement), but
+  // the skeleton's pulse must be collapsed to a static block
+  const { ctx, p } = await newPage(1440, 900, { reducedMotion: "reduce" });
+  const apiUrl = await appModuleUrl(p, "/src/api/index.ts", "/src/App.vue");
+  await p.evaluate(async ({ url }) => {
+    const m = await import(/* @vite-ignore */ url);
+    const b = m.getBackend();
+    const om = b.getMessage.bind(b);
+    window.__slowReduce = { opens: 0 };
+    b.getMessage = async (id, folderPath) => {
+      window.__slowReduce.opens += 1;
+      if (window.__slowReduce.opens === 1) await new Promise((r) => setTimeout(r, 2_500));
+      return om(id, folderPath);
+    };
+  }, { url: apiUrl });
+  const reduceRows = await p.$$('[aria-label="Messages"] [role=option]');
+  for (let i = 0; i < Math.min(reduceRows.length, 8); i++) {
+    const label = ((await reduceRows[i].textContent()) ?? "").trim();
+    if (label.startsWith("To: ")) continue;
+    await reduceRows[i].click();
+    break;
+  }
+  // compound selector: the element we assert on IS the one waited for
+  await p.waitForSelector('[data-testid="reader-pending"] .skeleton', { timeout: 5_000 });
+  result.steps["load.reducedMotionSkeletonShown"] = true;
+  result.steps["load.reducedMotionPulseCollapsed"] = await p.$eval(
+    '[data-testid="reader-pending"] .skeleton',
+    (el) => parseFloat(getComputedStyle(el).animationDuration || "0") <= 1,
+  );
+  await p.waitForSelector("article.record-sheet", { timeout: 8_000 });
+  result.steps["load.reducedMotionStillReplaced"] =
+    (await p.$$eval('[data-testid="reader-pending"]', (els) => els.length)) === 0;
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block — review round 2, finding 1: the shared dismissal contract.
+ * daisyUI <details class="dropdown"> only toggles on its own summary —
+ * every floating surface now closes on (a) a pointerdown outside the
+ * popover, (b) Escape with focus returned to the trigger, and (c) a view
+ * or scope change. Probed state-based (details.open) on the theme picker,
+ * the Filter disclosure and the date-range menu.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  const detailsOf = (testid) => `document.querySelector('[data-testid="${testid}"]')?.closest("details")`;
+  const isOpen = (testid) => p.evaluate((expr) => Boolean(eval(expr)?.open), detailsOf(testid));
+
+  // -- theme picker: Escape closes and hands focus back to the trigger --
+  await p.click('summary[aria-label="Choose theme"]');
+  await p.waitForSelector('[data-testid="theme-menu"]', { timeout: 5_000 });
+  result.steps["r2f1.themeOpens"] = await isOpen("theme-menu");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(250);
+  result.steps["r2f1.themeEscapeCloses"] = await p.evaluate(() => !document.querySelector('[data-testid="theme-menu"]')?.closest("details")?.open);
+  result.steps["r2f1.themeFocusBack"] = await p.evaluate(() => document.activeElement?.getAttribute("aria-label") === "Choose theme");
+
+  // -- theme picker: an outside pointerdown closes it --
+  await p.click('summary[aria-label="Choose theme"]');
+  await p.waitForSelector('[data-testid="theme-menu"]', { timeout: 5_000 });
+  await p.click('section[aria-label="Message list"] h2');
+  await p.waitForTimeout(250);
+  result.steps["r2f1.themeOutsideCloses"] = await p.evaluate(() => !document.querySelector('[data-testid="theme-menu"]')?.closest("details")?.open);
+
+  // -- Filter disclosure: outside click AND Escape --
+  await p.click('[data-testid="filter-menu"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 5_000 });
+  result.steps["r2f1.filtersOpen"] = await isOpen("filter-menu");
+  await p.click('section[aria-label="Message list"] h2');
+  await p.waitForTimeout(250);
+  result.steps["r2f1.filtersOutsideCloses"] = await p.evaluate(() => !document.querySelector('[data-testid="filter-menu"]')?.closest("details")?.open);
+  await p.click('[data-testid="filter-menu"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 5_000 });
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(250);
+  result.steps["r2f1.filtersEscapeCloses"] = await p.evaluate(() => !document.querySelector('[data-testid="filter-menu"]')?.closest("details")?.open);
+  result.steps["r2f1.filtersFocusBack"] = await p.evaluate(() => document.activeElement?.getAttribute("data-testid") === "filter-menu");
+
+  // -- date-range: Escape closes (the panel is the visible box) --
+  await p.click('summary[aria-label^="Date range:"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeout: 5_000 });
+  result.steps["r2f1.rangeOpens"] = await p.evaluate(() => Boolean([...document.querySelectorAll("details")].find((d) => d.open && d.querySelector('[aria-label="Date range"]'))));
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(250);
+  result.steps["r2f1.rangeEscapeCloses"] = await p.evaluate(() => ![...document.querySelectorAll("details")].some((d) => d.open && d.querySelector('[aria-label="Date range"]')));
+
+  // -- a scope change closes whatever floats (the operators-help panel too) --
+  await p.click('summary[aria-label="Choose theme"]');
+  await p.waitForSelector('[data-testid="theme-menu"]', { timeout: 5_000 });
+  await p.click('summary[data-testid="operator-help-trigger"]');
+  await p.waitForSelector('[data-testid="operator-help"]', { timeout: 5_000 });
+  await p.locator("aside button", { hasText: "Inbox" }).first().click();
+  await p.waitForTimeout(600);
+  result.steps["r2f1.scopeChangeClosesAll"] = await p.evaluate(() => {
+    const theme = document.querySelector('[data-testid="theme-menu"]')?.closest("details")?.open ?? false;
+    const help = document.querySelector('[data-testid="operator-help"]')?.closest("details")?.open ?? false;
+    return !theme && !help;
+  });
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block — review round 2, finding 2: the register head holds ONE line
+ * at 1440. The Filter trigger is icon-only (badge = active count, named
+ * in the aria-label), so the trigger's y sits on the row's own line.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+  const head = await p.evaluate(() => {
+    const row = document.querySelector('[data-testid="register-head"]')?.getBoundingClientRect();
+    const trig = document.querySelector('[data-testid="filter-menu"]')?.getBoundingClientRect();
+    return {
+      rowH: row?.height ?? 0,
+      rowTop: row?.top ?? 0,
+      trigTop: trig?.top ?? 0,
+      trigText: (document.querySelector('[data-testid="filter-menu"]')?.textContent ?? "").trim(),
+      aria: document.querySelector('[data-testid="filter-menu"]')?.getAttribute("aria-label"),
+      paneW: document.querySelector('[data-testid="register-head"]')?.closest("section")?.getBoundingClientRect().width ?? 0,
+    };
+  });
+  result.steps["r2f2.headSingleLineAt1440"] = head.rowH < 44 && Math.abs(head.trigTop - head.rowTop) < 8 && head.paneW > 350;
+  result.steps["r2f2.triggerIconOnly"] = head.trigText === "";
+  result.steps["r2f2.badgeNamedInAria"] = (head.aria ?? "") === "Filters" || /^Filters — \d+ active$/.test(head.aria ?? "");
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block — review round 2, finding 3: the agenda row STACKS below md.
+ * The 11em time column + meta chips left ~100 px for titles on a phone
+ * ("Vorstands…"), and a cancelled 18:00 event showed no title at all.
+ * At 390 the title takes the full width; at desktop the register row
+ * stays single-line (md:contents dissolves the stack).
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage(390, 844, { hasTouch: true });
+  await p.click('nav[aria-label="Phone navigation"] button:has-text("Agenda")');
+  await p.waitForSelector('section[aria-label="Agenda"] li .block.truncate', { timeout: 10_000 });
+  const stacked = await p.evaluate(() => {
+    const titles = [...document.querySelectorAll('section[aria-label="Agenda"] li .block.truncate')];
+    const first = titles[0];
+    const time = first?.closest("li")?.querySelector(".tabular");
+    if (!first || !time) return { w: 0, stacked: false };
+    const tb = first.getBoundingClientRect();
+    const sb = time.getBoundingClientRect();
+    return { w: Math.round(tb.width), stacked: tb.top >= sb.bottom - 2 };
+  });
+  result.steps["r2f3.titleFullWidthAt390"] = stacked.w >= 120;
+  result.steps["r2f3.titleStacksBelowTime"] = stacked.stacked;
+  const cancelled = await p.evaluate(() => {
+    const el = [...document.querySelectorAll('section[aria-label="Agenda"] li .block.truncate')]
+      .find((n) => /Vernissage/.test(n.textContent ?? ""));
+    if (!el) return false;
+    const box = el.getBoundingClientRect();
+    return box.width >= 80 && box.height > 0;
+  });
+  result.steps["r2f3.cancelledTitleVisible"] = cancelled;
+  await ctx.close();
+
+  // desktop parity: the event row stays one line (title on the time's line)
+  const { ctx: dctx, p: dp } = await newPage();
+  await dp.keyboard.press("g");
+  await dp.keyboard.press("t");
+  await dp.waitForSelector('section[aria-label="Agenda"] li .block.truncate', { timeout: 10_000 });
+  result.steps["r2f3.desktopSingleLine"] = await dp.evaluate(() => {
+    const li = document.querySelector('section[aria-label="Agenda"] li');
+    const title = li?.querySelector(".block.truncate")?.getBoundingClientRect();
+    const time = li?.querySelector(".tabular")?.getBoundingClientRect();
+    const box = li?.getBoundingClientRect();
+    if (!title || !time || !box) return false;
+    return Math.abs(title.top - time.top) < 6 && box.height < 60;
+  });
+  await dctx.close();
+}
+
+/* ================================================================ *
+ * Block — review round 2, finding 4: the contacts A–Z index at 390.
+ * One row of 26 letters (own full-width line below sm), every cell on
+ * the ≥44 px touch ring, and a tap still filters. The org line's
+ * ellipsis truncation is pinned too (the reviewer read it as clipping —
+ * the honest assertion: ellipsis style active, no hidden overflow).
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage(390, 844, { hasTouch: true });
+  await p.click('nav[aria-label="Phone navigation"] button:has-text("Contacts")');
+  await p.waitForSelector('button[aria-label^="Jump to names"]', { timeout: 10_000 });
+  const index = await p.evaluate(() => {
+    const letters = [...document.querySelectorAll('button[aria-label^="Jump to names"], button[aria-label^="No loaded name"]')];
+    const tops = new Set(letters.map((el) => Math.round(el.getBoundingClientRect().top)));
+    const first = letters[0]?.getBoundingClientRect();
+    const line2 = document.querySelector('[aria-label="Contacts"] [role=option] span.block.truncate.agate, [aria-label="Contacts"] [role=option] .agate.block');
+    return {
+      count: letters.length,
+      rows: tops.size,
+      cellW: Math.round(first?.width ?? 0),
+      hitH: Math.round((first?.height ?? 0) + 16), // --hit-inset:-8px → +16
+      orgEllipsis: line2 ? getComputedStyle(line2).textOverflow === "ellipsis" : false,
+      orgNoClip: line2 ? line2.scrollWidth <= line2.clientWidth + 1 : false,
+    };
+  });
+  result.steps["r2f4.alphabetOneRowAt390"] = index.count === 26 && index.rows === 1;
+  result.steps["r2f4.cellsNarrow"] = index.cellW <= 16;
+  result.steps["r2f4.touchRing44"] = index.hitH >= 44;
+  result.steps["r2f4.orgLineEllipsizes"] = index.orgEllipsis && index.orgNoClip;
+  // a jump still filters (behavior intact under the new cells)
+  await p.click('button[aria-label="Jump to names starting with D"]');
+  await p.waitForTimeout(700);
+  result.steps["r2f4.jumpFilters"] = await p.evaluate(() => {
+    const note = !!document.querySelector('[data-testid="initial-note"]');
+    const rows = document.querySelectorAll('[aria-label="Contacts"] [role=option]').length;
+    return note && rows > 0;
+  });
+  await ctx.close();
+}
+
+/* ================================================================ *
+ * Block — review round 2, finding 6: the minor carry-overs, probed in
+ * mock mode. (a) chosen settings speak in tint + the QUIET .active-rule
+ * (no solid primary bar); (b) the folio chip names its number ("unread",
+ * md up) and keeps the compact chip on the phone; (c) account rows and
+ * folder rows share the one column-pair format (total · unread);
+ * (d) tag chips are quiet solid chips, not dashed placeholders.
+ * ================================================================ */
+{
+  const { ctx, p } = await newPage();
+
+  // (b) the folio chip carries its word at md+
+  result.steps["r2f6.unreadWordVisible"] = await p.evaluate(() => {
+    const chip = [...document.querySelectorAll('header [title^="Unread across"]')][0];
+    if (!chip) return false;
+    const word = [...chip.querySelectorAll("span")].find((el) => el.textContent?.trim() === "unread");
+    return !!word && getComputedStyle(word).display !== "none";
+  });
+
+  // (c) folder rows use the account format: total · unread
+  result.steps["r2f6.folderColumnPair"] = await p.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-testid="folder-scroll"] button')];
+    const withUnread = rows.filter((el) => /·/.test(el.textContent ?? ""));
+    if (withUnread.length === 0) return false;
+    return withUnread.every((el) => {
+      const parts = (el.textContent ?? "").split("·").map((s) => s.trim());
+      return parts.length === 2 && /\d+$/.test(parts[0] ?? "") && /^\d+/.test(parts[1] ?? "");
+    });
+  });
+
+  // (a) a chosen settings card speaks in tint + the quiet rule
+  await p.click('button[aria-label="Settings"]');
+  await p.waitForTimeout(500);
+  await p.click('[data-testid="appearance-group"] summary');
+  await p.waitForTimeout(300);
+  result.steps["r2f6.quietRuleClass"] = await p.evaluate(() => {
+    const cards = [...document.querySelectorAll("label")].filter((el) => el.className.includes("active-rule"));
+    return cards.length > 0 && cards.every((el) => !el.className.includes("box-shadow:inset_2px"));
+  });
+
+  // (d) tag chips render as quiet solid chips inside the Filter panel
+  await p.click('aside [role=tab]:has-text("Register")');
+  await p.waitForTimeout(700);
+  await p.click('[data-testid="filter-menu"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });
+  result.steps["r2f6.tagChipsSolid"] = await p.evaluate(() => {
+    const chips = [...document.querySelectorAll('div[role="menu"][aria-label="Filters"] .tag-chip')];
+    if (chips.length === 0) return false;
+    return chips.every((el) => parseFloat(getComputedStyle(el).borderLeftWidth) === 0);
+  });
+  await p.keyboard.press("Escape");
+  await ctx.close();
+
+  // (b) phone: the compact chip — the word stays hidden
+  const { ctx: pctx, p: pp } = await newPage(390, 844, { hasTouch: true });
+  result.steps["r2f6.phoneCompactChip"] = await pp.evaluate(() => {
+    const chip = [...document.querySelectorAll('header [title^="Unread across"]')][0];
+    if (!chip) return false;
+    const word = [...chip.querySelectorAll("span")].find((el) => el.textContent?.trim() === "unread");
+    return !word || getComputedStyle(word).display === "none";
+  });
+  await pctx.close();
+}
+
+result.steps.errorsCount = result.errors.length;
+// The verdict (shared contract, review fix — the old filter missed
+// string/undefined failure markers). Informational captures and
+// diagnostics are listed; everything else must pass.
+finish("tier2-mock-check", result, {
+  info: [
+    "listUrlWas",
+    "2.3.dividerCount",
+    "2.3.dividersAfterLoadMore",
+    "2.6.debugDropped",
+    "2.6.debugAfter",
+    "2.11.count",
+    "errorsCount",
+  ],
+});
 await browser.close();

@@ -3,14 +3,16 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
+import { vDismiss } from "../composables/dismiss";
 import PushControl from "./PushControl.vue";
 import SaveSearchControl from "./SaveSearchControl.vue";
 import SearchOperatorHelp from "./SearchOperatorHelp.vue";
 import ThemeMenu from "./ThemeMenu.vue";
 import { clockTime, groupCount, listDate, senderName } from "../composables/format";
 import { getBackend } from "../api";
+import { useDelayedFlag } from "../composables/pending";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { loadRecentDigest, trackLastVisit } from "../stores/boot";
@@ -146,10 +148,6 @@ function onDocumentPointerdown(event: PointerEvent) {
 
 onMounted(() => {
   trackLastVisit();
-  void loadRecentDigest().then((d) => {
-    digest.value = d;
-    if (d.rows.length > 0) digestOpen.value = true;
-  });
   document.addEventListener("pointerdown", onDocumentPointerdown, true);
 });
 onBeforeUnmount(() => {
@@ -193,6 +191,9 @@ function onSearchKeydown(event: KeyboardEvent) {
       return;
     }
   }
+  // Enter COMMITS the search (review fix): the suggest panel closes with
+  // the commit instead of floating over the results.
+  if (event.key === "Enter") closeSuggest();
   if (event.key === "Escape") clearSearch();
 }
 
@@ -203,7 +204,10 @@ const digest = ref<{ rows: MessageSummary[]; lastVisit: string | null; capped: b
   lastVisit: null,
   capped: false,
 });
-const digestOpen = ref(false);
+/** The digest panel element — v-dismiss owns dismissal (outside pointer,
+ *  Escape with focus return, view/scope changes); the summary toggles it
+ *  natively. The auto-open below just marks it open. */
+const digestMenu = ref<HTMLDetailsElement | null>(null);
 
 const digestHeading = computed(() => {
   const d = digest.value;
@@ -214,14 +218,19 @@ const digestHeading = computed(() => {
 
 onMounted(() => {
   trackLastVisit();
-  void loadRecentDigest().then((d) => {
+  void loadRecentDigest().then(async (d) => {
     digest.value = d;
-    if (d.rows.length > 0) digestOpen.value = true;
+    if (d.rows.length > 0) {
+      await nextTick();
+      // WP 1.9: the marginalia popover announces itself open; from here the
+      // summary toggles natively and v-dismiss owns every other close path.
+      if (digestMenu.value) digestMenu.value.open = true;
+    }
   });
 });
 
 function openDigestRow(row: MessageSummary) {
-  digestOpen.value = false;
+  if (digestMenu.value) digestMenu.value.open = false;
   void mail.select(row.id, row);
 }
 
@@ -235,6 +244,11 @@ const today = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numer
  *  rail. With hidden accounts this is the honest number anyway: the rail
  *  counts visible accounts only. */
 const folioUnread = computed(() => accounts.registerUnread);
+
+/* The pending vocabulary: until the accounts walk lands, the folio shows a
+ * skeleton chip instead of a lying "0" (delayed — a fast sidecar never
+ * flickers it; composables/pending.ts). */
+const folioPending = useDelayedFlag(() => accounts.loading && accounts.accounts.length === 0);
 
 /** The folio flip: the last SSE arrival shows as a stamped correction for a while. */
 const lateEntryVisible = ref(false);
@@ -263,6 +277,13 @@ function clearSearch() {
   searchInput.value?.focus();
 }
 
+/** Review #15: the phone overflow's Full-text row — toggles the mode and
+ *  closes the little menu (the trigger element closes its own dropdown). */
+function toggleBodySearchFromMenu(event: Event) {
+  mail.toggleBodySearch();
+  (event.currentTarget as HTMLElement).closest("details")?.removeAttribute("open");
+}
+
 /* Stage 3: the posture chip grows a third state — with the draft tier live
  * (and its controls shown) this view drafts, files and flags. WP 7.1: a
  * fourth state when the sendMail probe passed. */
@@ -271,10 +292,10 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
     return { label: "send enabled", icon: "forward", hint: "The add-on lists sendMail — the composer can send directly. Organize and drafts remain available." };
   }
   if (mail.actionsVisible && compose.entryVisible) {
-    return { label: "drafts enabled", icon: "compose", hint: "W2 drafts: compose, reply, reply-all and forward save drafts. Sending stays in Thunderbird." };
+    return { label: "drafts enabled", icon: "compose", hint: "Drafts: compose, reply, reply-all and forward save drafts. Sending stays in Thunderbird." };
   }
   if (mail.actionsVisible) {
-    return { label: "organize enabled", icon: "folder-in", hint: "W1 organize: mark read/unread, flag, move to folder, create folder. Send and drafts stay in Thunderbird." };
+    return { label: "organize enabled", icon: "folder-in", hint: "Organize: mark read/unread, flag, move to folder, create folder. Send and drafts stay in Thunderbird." };
   }
   return { label: "read-only view", icon: "book", hint: "File, flag and send live in Thunderbird." };
 });
@@ -286,21 +307,25 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
     role="banner"
   >
     <nav class="navbar h-14 min-h-14 gap-3 px-3 md:px-4">
-      <!-- masthead -->
+      <!-- masthead: the 2px accent rule IS the identity (the wordmark is
+           retired — owner decision). On phones the rule rides beside the
+           rail-drawer toggle; on desktop the rail is always in view, so
+           the rule stands alone. -->
       <button
-        class="flex items-center gap-2 rounded-sm max-lg:pr-1"
+        class="flex items-center gap-2 rounded-sm pr-1 lg:hidden"
         :aria-label="ui.railDrawerOpen ? 'Close folders' : 'Open folders'"
         @click="ui.toggleRailDrawer()"
       >
-        <IconGlyph :name="ui.railDrawerOpen ? 'close' : 'menu'" :size="18" class="text-base-content/70 lg:hidden" />
-        <span class="hidden lg:inline-block">
-          <span class="block font-sans text-[15px] font-bold leading-none tracking-[0.02em]">TALARIA</span>
-          <span class="masthead-rule mt-1 w-full" aria-hidden="true" />
+        <IconGlyph :name="ui.railDrawerOpen ? 'close' : 'menu'" :size="18" class="flex-none text-base-content/70" />
+        <!-- the rule paints inside a sized wrapper: .masthead-rule itself is
+             display:block width:100% (unlayered — it beats utilities), so
+             the wrapper owns the width -->
+        <span class="w-6 flex-none" aria-hidden="true">
+          <span class="masthead-rule" />
         </span>
       </button>
-      <span class="flex items-center gap-1.5 lg:hidden">
-        <span class="font-sans text-[15px] font-bold leading-none tracking-[0.02em]">TALARIA</span>
-        <span class="masthead-rule mt-0.5 w-6" aria-hidden="true" />
+      <span class="hidden w-7 flex-none lg:inline-block" aria-hidden="true">
+        <span class="masthead-rule" />
       </span>
 
       <span
@@ -384,13 +409,13 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
                 class="flex-none text-base-content/55"
               />
               <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
-              <span class="agate max-w-[16ch] flex-none truncate text-base-content/55">{{ suggestion.detail }}</span>
+              <span class="agate max-w-[16ch] flex-none truncate text-base-content/65">{{ suggestion.detail }}</span>
             </button>
           </div>
           <button
             type="button"
             class="btn btn-sm ml-1 h-7 flex-none px-2 agate"
-            :class="mail.bodySearch ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+            :class="mail.bodySearch ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
             :aria-pressed="mail.bodySearch"
             :disabled="!mail.searchText"
             title="Full text — searches bodies via the index; slower. Needs a search term."
@@ -409,11 +434,10 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
       <div class="ml-auto flex min-w-0 flex-none items-center gap-2">
         <span class="agate hidden xl:inline">{{ today }}</span>
         <!-- WP 1.9: the "new since last visit" marginalia popover -->
-        <details v-if="digest.rows.length > 0" class="dropdown dropdown-end" :open="digestOpen || undefined">
+        <details v-if="digest.rows.length > 0" ref="digestMenu" v-dismiss class="dropdown dropdown-end">
           <summary
             class="badge badge-soft badge-primary agate cursor-pointer list-none gap-1 !font-semibold"
             :aria-label="`${digest.rows.length} messages arrived since your last visit`"
-            @click.prevent="digestOpen = !digestOpen"
           >
             <IconGlyph name="bell" :size="12" />
             {{ digest.rows.length }} new
@@ -433,17 +457,29 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
                 <span class="agate block truncate">{{ senderName(row.author) }} · {{ clockTime(row.date) }}</span>
               </span>
             </button>
-            <p v-if="digest.rows.length > 8" class="agate px-2 pb-1 pt-1 text-base-content/55">
+            <p v-if="digest.rows.length > 8" class="agate px-2 pb-1 pt-1 text-base-content/65">
               and {{ digest.rows.length - 8 }} more — newest first in the register.
             </p>
           </div>
         </details>
+        <!-- folio pending: the tally chip's own shape while the accounts
+             walk runs — never a false "0" -->
         <span
+          v-if="folioPending"
+          class="skeleton h-[26px] w-16 rounded-field"
+          aria-hidden="true"
+          data-testid="folio-pending"
+        />
+        <span
+          v-else-if="accounts.accounts.length > 0"
           class="flex items-center gap-1.5 rounded-field border border-base-300 bg-base-100 px-2 py-1"
           title="Unread across all accounts (Trash and Junk excluded)"
         >
           <span class="unread-dot" aria-hidden="true" />
           <span class="tabular text-[12px] font-semibold">{{ groupCount(folioUnread) }}</span>
+          <!-- round 2 finding 6b: the bare number carried no context — the
+               word rides along from md up; the phone keeps the compact chip -->
+          <span class="agate hidden md:inline">unread</span>
           <span class="sr-only">unread messages</span>
         </span>
         <span
@@ -529,13 +565,13 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
               class="flex-none text-base-content/55"
             />
             <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
-            <span class="agate max-w-[16ch] flex-none truncate text-base-content/55">{{ suggestion.detail }}</span>
+            <span class="agate max-w-[16ch] flex-none truncate text-base-content/65">{{ suggestion.detail }}</span>
           </button>
         </div>
         <button
           type="button"
-          class="btn btn-sm ml-1 h-8 flex-none px-2 agate"
-          :class="mail.bodySearch ? 'btn-primary' : 'btn-ghost text-base-content/70'"
+          class="btn btn-sm ml-1 hidden h-8 flex-none px-2 agate md:inline-flex"
+          :class="mail.bodySearch ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
           :aria-pressed="mail.bodySearch"
           :disabled="!mail.searchText"
           title="Full text — searches bodies via the index; slower. Needs a search term."
@@ -545,6 +581,32 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
         </button>
         <SaveSearchControl />
         <SearchOperatorHelp />
+        <!-- review #15: the phone search row keeps its width — Full text
+             (a text button that squeezed the query mid-token) lives in
+             this overflow, reachable whenever a term is typed -->
+        <details v-if="mail.searchText" v-dismiss class="dropdown dropdown-end flex-none md:hidden">
+          <summary
+            class="btn btn-ghost btn-sm btn-circle m-0.5 list-none [&::-webkit-details-marker]:hidden"
+            aria-label="More search options"
+            title="More search options"
+          >
+            <IconGlyph name="menu" :size="14" />
+          </summary>
+          <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Search options">
+            <button
+              type="button"
+              class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+              :class="mail.bodySearch ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+              role="menuitemcheckbox"
+              :aria-checked="mail.bodySearch"
+              title="Full text — searches bodies via the index; slower"
+              @click.prevent="toggleBodySearchFromMenu"
+            >
+              <IconGlyph name="search" :size="13" />
+              Full text (bodies)
+            </button>
+          </div>
+        </details>
       </div>
     </div>
   </header>

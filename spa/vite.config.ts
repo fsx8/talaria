@@ -51,7 +51,19 @@ function messageFixturePlugin(): Plugin {
           },
         };
         res.setHeader("content-type", "application/json");
-        res.setHeader("cache-control", "public, max-age=1209600");
+        // Mirrors the sidecar's /api/message route: private (mail is never
+        // shared-cache material), and — for the failure fixture below —
+        // errors answer non-2xx so CacheFirst never caches them.
+        res.setHeader("cache-control", "private, max-age=1209600");
+        // The offline-body harness's negative case: a tool failure answers
+        // 502 {ok:false} and must NOT land in the runtime cache (the workbox
+        // entry is cacheableResponse statuses [200]). Trigger with an id
+        // containing "fail".
+        if (id.includes("fail")) {
+          res.statusCode = 502;
+          res.end(JSON.stringify({ ok: false, error: "fixture tool failure (502, uncached)" }));
+          return;
+        }
         res.end(JSON.stringify(payload));
       });
     },
@@ -65,8 +77,24 @@ export default defineConfig({
     ...(process.env.TALARIA_MESSAGE_FIXTURE === "1" ? [messageFixturePlugin()] : []),
     VitePWA({
       registerType: "autoUpdate",
+      // The generated sw.js carries skipWaiting() + clientsClaim()
+      // (autoUpdate); the last mile — reloading a page whose worker was
+      // replaced — is owned by spa/src/pwa.ts (guarded reload +
+      // foreground update checks). null disables the plugin's bare
+      // registerSW.js injection, which had neither.
+      injectRegister: null,
       includeAssets: ["favicon.svg", "apple-touch-icon.png"],
+      // Chrome fetches the manifest WITHOUT credentials even same-origin —
+      // behind the production origin's Cloudflare Access the credential-less
+      // request gets 302'd to the login page and Chrome never sees the
+      // manifest, so the phone had no Install option at all. This emits
+      // <link rel="manifest" crossorigin="use-credentials"> so the Access
+      // cookie rides along (harmless when no proxy gate exists).
+      useCredentials: true,
       manifest: {
+        // Stable install identity: survives start_url changes and prevents
+        // Chrome from re-deriving the app id from start_url.
+        id: "/",
         name: "Talaria",
         short_name: "Talaria",
         description:
@@ -80,6 +108,12 @@ export default defineConfig({
         theme_color: "#f2f6fa",
         icons: [
           { src: "pwa-192.png", sizes: "192x192", type: "image/png" },
+          {
+            src: "pwa-192-maskable.png",
+            sizes: "192x192",
+            type: "image/png",
+            purpose: "maskable",
+          },
           { src: "pwa-512.png", sizes: "512x512", type: "image/png" },
           {
             src: "pwa-512-maskable.png",
@@ -132,6 +166,10 @@ export default defineConfig({
       "/api": { target: sidecarOrigin, changeOrigin: true },
       "/health": { target: sidecarOrigin, changeOrigin: true },
       "/events": { target: sidecarOrigin, changeOrigin: true, timeout: 0 },
+      // Same-origin deploy parity: the push routes live on the sidecar, so
+      // a dev server must proxy them too (a dev push subscribe otherwise
+      // 404s against vite).
+      "/push": { target: sidecarOrigin, changeOrigin: true },
     },
   },
   build: {

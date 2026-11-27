@@ -5,7 +5,8 @@
 /**
  * Generates the PWA icon set from the authored favicon mark by rasterizing
  * it with the local Playwright chromium (no system image tools needed).
- * Output: public/pwa-192.png, public/pwa-512.png, public/pwa-512-maskable.png,
+ * Output: public/pwa-192.png, public/pwa-512.png,
+ * public/pwa-192-maskable.png, public/pwa-512-maskable.png,
  * public/apple-touch-icon.png — provenance: generated from favicon.svg art.
  */
 
@@ -82,6 +83,10 @@ try {
   await shoot(browser, { size: 512, svg: MARK_SQUARE, background: "#10161E", padding: 96, out: "pwa-512-maskable.png" });
   // 192 is the same mark at its own viewport for crispness at size.
   await shoot(browser, { size: 192, svg: MARK_SQUARE, background: "transparent", padding: 0, out: "pwa-192.png" });
+  // Maskable at launch density too: Android picks the closest-size maskable
+  // for the home screen; a 192 maskable avoids upscaling from 512. Same
+  // 18.75% safe-zone padding as the 512 maskable (96/512 → 36/192).
+  await shoot(browser, { size: 192, svg: MARK_SQUARE, background: "#10161E", padding: 36, out: "pwa-192-maskable.png" });
   await shoot(browser, { size: 180, svg: MARK, background: "#F3F2EE", padding: 0, out: "apple-touch-icon.png" });
 } finally {
   await browser.close();

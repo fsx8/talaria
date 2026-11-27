@@ -4,32 +4,28 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { ref } from "vue";
+import { vDismiss } from "../composables/dismiss";
 import IconGlyph from "./IconGlyph.vue";
-import { THEME_GROUPS, type ThemeEntry } from "../theming";
+import ThemeBrowser from "./ThemeBrowser.vue";
 import { useSettingsStore } from "../stores/settings";
 
 /**
- * The TopBar theme entry point (Round 2): a grouped picker of the two
- * Talaria identities plus every daisyUI built-in. Each row carries a live
- * swatch (a nested `data-theme` scope reads that theme's real tokens) and a
- * sun/moon marker for its color-scheme. "System" resets to the OS preference.
+ * The TopBar theme entry point. Review #17: a two-level picker — the
+ * product's own identity (System + Talaria Day / Talaria Night) as large
+ * preview cards, then the other palettes as a searchable list with live
+ * hover previews. The heavy lifting lives in ThemeBrowser.
  */
 
 const settings = useSettingsStore();
 const dropdown = ref<HTMLDetailsElement | null>(null);
 
-function pick(id: string) {
-  settings.setTheme(id);
+function onPicked() {
   if (dropdown.value) dropdown.value.open = false;
-}
-
-function iconFor(entry: ThemeEntry): "sun" | "moon" {
-  return entry.scheme === "dark" ? "moon" : "sun";
 }
 </script>
 
 <template>
-  <details ref="dropdown" class="dropdown dropdown-end flex-none">
+  <details ref="dropdown" v-dismiss class="dropdown dropdown-end flex-none">
     <summary
       class="btn btn-ghost btn-square btn-sm h-7 w-7 list-none [&::-webkit-details-marker]:hidden"
       aria-label="Choose theme"
@@ -38,47 +34,13 @@ function iconFor(entry: ThemeEntry): "sun" | "moon" {
       <IconGlyph :name="settings.isDark ? 'moon' : 'sun'" :size="14" />
     </summary>
 
-    <ul
-      class="menu menu-sm dropdown-content z-40 mt-1 max-h-[70vh] w-60 overflow-y-auto rounded-field border border-base-300 bg-base-100 p-1 shadow-lg"
+    <div
+      class="dropdown-content z-40 mt-1 max-h-[74vh] w-[300px] overflow-y-auto overscroll-contain rounded-field border border-base-300 bg-base-100 p-2.5 shadow-[0_8px_28px_var(--sheet-shadow)]"
+      role="dialog"
+      aria-label="Choose theme"
+      data-testid="theme-menu"
     >
-      <li>
-        <button
-          :class="settings.themeId === 'system' ? 'menu-active' : ''"
-          aria-label="Follow the OS preference"
-          @click="pick('system')"
-        >
-          <IconGlyph name="monitor" :size="14" />
-          <span class="flex-1 text-left">System</span>
-          <span class="agate">OS setting</span>
-        </button>
-      </li>
-
-      <template v-for="group in THEME_GROUPS" :key="group.label">
-        <li class="menu-title agate !mt-1.5 !mb-0.5 !px-2 !py-0.5 uppercase tracking-[0.04em]">
-          {{ group.label }}
-        </li>
-        <li v-for="entry in group.entries" :key="entry.id">
-          <button
-            :class="settings.themeId === entry.id ? 'menu-active' : ''"
-            :aria-label="`${entry.name} theme`"
-            @click="pick(entry.id)"
-          >
-            <span class="theme-swatch" :data-theme="entry.id" aria-hidden="true">
-              <span class="w-2/5" :style="{ background: 'var(--color-base-100)' }" />
-              <span class="w-1/5" :style="{ background: 'var(--color-base-300)' }" />
-              <span class="w-2/5" :style="{ background: 'var(--color-primary)' }" />
-            </span>
-            <span class="flex-1 truncate text-left">{{ entry.name }}</span>
-            <IconGlyph :name="iconFor(entry)" :size="12" class="text-base-content/55" />
-            <IconGlyph
-              v-if="settings.themeId === entry.id"
-              name="check"
-              :size="12"
-              class="text-primary"
-            />
-          </button>
-        </li>
-      </template>
-    </ul>
+      <ThemeBrowser dense @picked="onPicked" />
+    </div>
   </details>
 </template>

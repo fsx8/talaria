@@ -5,6 +5,7 @@
 
 import { computed, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import { vDismiss } from "../composables/dismiss";
 import type { MessageRef } from "../api";
 import type { Folder } from "../api/types";
 import { moveTargets, type FolderGroup } from "../composables/moveTargets";
@@ -50,14 +51,8 @@ watch(
   },
 );
 
-/** Escape closes the open panel — keyboard users are never trapped in it. */
-function onPanelKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape" && root.value?.open) {
-    event.preventDefault();
-    event.stopPropagation();
-    close();
-  }
-}
+/** Escape (v-dismiss) and outside clicks close the open panel — keyboard
+ *  users are never trapped in it; a picked folder still closes it here. */
 
 /** Folders a move may target: real mail places only — no delete-ish ends.
  *  WP 2.5: the definition moved to composables/moveTargets.ts (shared with
@@ -120,15 +115,19 @@ function close() {
 <template>
   <details
     ref="root"
+    v-dismiss
     class="dropdown"
     :class="disabled || items.length === 0 ? 'pointer-events-none opacity-40' : ''"
     @toggle="onToggle"
-    @keydown="onPanelKeydown"
   >
-    <summary class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/80">
+    <!-- item 5: icon-only — folder-into is the classic move glyph; the
+         label (when one is passed) rides the title/aria instead -->
+    <summary
+      class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/80"
+      :title="label ?? 'Move'"
+      :aria-label="`${label ?? 'Move'} to folder`"
+    >
       <IconGlyph name="folder-in" :size="14" />
-      <span>{{ label ?? "Move" }}</span>
-      <IconGlyph name="chevron-down" :size="12" class="opacity-60" />
     </summary>
 
     <div class="dropdown-content z-30 mt-1 max-h-[400px] w-[288px] overflow-y-auto overscroll-contain rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Move to folder">
@@ -231,7 +230,7 @@ function close() {
         </div>
       </div>
 
-      <p class="agate border-t border-base-300 px-2 pb-0.5 pt-1 text-base-content/55">
+      <p class="agate border-t border-base-300 px-2 pb-0.5 pt-1 text-base-content/65">
         Trash, junk and drafts are never move targets — deleting is its own control, not a move.
       </p>
     </div>

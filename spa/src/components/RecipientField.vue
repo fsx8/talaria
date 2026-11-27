@@ -196,7 +196,7 @@ defineExpose({
         <span v-if="recipient.name && recipient.name !== recipient.email" class="agate hidden md:inline">{{ recipient.email }}</span>
         <button
           type="button"
-          class="flex flex-none items-center rounded-full p-0.5 text-base-content/55 transition-colors hover:text-error"
+          class="flex flex-none items-center rounded-full p-0.5 text-base-content/65 transition-colors hover:text-error"
           :aria-label="`Remove ${chipLabel(recipient)}`"
           @click.stop="removeChip(index)"
         >

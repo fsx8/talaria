@@ -3,18 +3,22 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { computed, nextTick, ref, watch } from "vue";
+import AccountIcon from "./AccountIcon.vue";
 import IconGlyph from "./IconGlyph.vue";
 import MoveMenu from "./MoveMenu.vue";
 import TagPicker from "./TagPicker.vue";
 import ThreadSection from "./ThreadSection.vue";
 import { byteSize, fullDate, groupCount, initials, parseAddress, selfRecipientKind } from "../composables/format";
+import { vDismiss } from "../composables/dismiss";
 import type { AttachmentInfo, MessageRef } from "../api";
 import { getBackend } from "../api";
 import { parseIcsSummary, type IcsSummary } from "../api/ics";
 import { countRemoteImages, isTrackingPixel } from "../api/mime";
+import { sanitizeMailHtml } from "../api/sanitize";
+import { useDelayedFlag } from "../composables/pending";
+import { isSenderWhitelisted, senderDomainOf } from "../composables/senderDomain";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
@@ -27,25 +31,22 @@ const settings = useSettingsStore();
 const toast = useToastStore();
 const compose = useComposeStore();
 
-// Sanitized rendering: markdown from the sidecar is converted, then stripped
-// through DOMPurify. Remote images are consent-gated (Stage 2): blocked by
-// default, per-message "Load images" opt-in, "always" / "never ask" in
-// Settings → Privacy. Tracking-pixel-sized images (≤2px) stay stripped even
-// when allowed — no read-receipts over Access. Inline cid: images (WP 2.1)
-// are PARTS of the message, not remote fetches: they render outside the
-// consent gate and are excluded from the blocked-image count.
-DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-  if (node.tagName === "A") {
-    node.setAttribute("target", "_blank");
-    node.setAttribute("rel", "noopener noreferrer");
-  }
-  if (node.tagName === "IMG") {
-    // Privacy hygiene: lazy, no Referer leak, no janky decode.
-    node.setAttribute("loading", "lazy");
-    node.setAttribute("decoding", "async");
-    node.setAttribute("referrerpolicy", "no-referrer");
-  }
-});
+/* The record-skeleton is earned, not flashed: a cached or fast record
+ * never shows it (the 300 ms rule — composables/pending.ts). The
+ * nothing-selected branch still hides INSTANTLY on selection, so a slow
+ * open shows a quiet sheet, never the empty state blinking back. */
+const detailPending = useDelayedFlag(() => mail.detailLoading);
+
+// Sanitized rendering: the HTML gate lives in api/sanitize.ts (item 8:
+// inline style attributes pass with their content sanitized; scripts,
+// handlers, forms and <style> tags stay dead). Remote images are
+// consent-gated (Stage 2) with the per-sender-domain whitelist (owner
+// decision, item 7): blocked by default, per-message "Load images"
+// opt-in, "always allow from <domain>", "always" / "never ask" in
+// Settings → Privacy. Tracking-pixel-sized images (≤2px) stay stripped
+// even when allowed — no read-receipts over Access. Inline cid: images
+// (WP 2.1) are PARTS of the message, not remote fetches: they render
+// outside the consent gate and are excluded from the blocked-image count.
 
 function escapeHtml(text: string): string {
   return text
@@ -58,12 +59,30 @@ function escapeHtml(text: string): string {
 /* ---- Stage 2: the remote-image consent gate ---- */
 
 /** silent = keep stripping without a placeholder ("never ask"); blocked =
- *  strip + placeholder + per-message button; allowed = render (minus pixels). */
+ *  strip + placeholder + per-message buttons; allowed = render (minus
+ *  pixels). Owner decision (item 7): a per-sender-domain whitelist joins
+ *  the per-message consent — a whitelisted sender's domain loads without
+ *  asking, exact match only. */
 const remoteImages = computed<"silent" | "blocked" | "allowed">(() => {
   const detail = mail.selectedDetail;
   if (!detail || settings.neverAskRemoteImages) return "silent";
-  if (settings.alwaysLoadRemoteImages || mail.remoteImagesAllowedFor(detail.id)) return "allowed";
+  if (
+    settings.alwaysLoadRemoteImages ||
+    isSenderWhitelisted(settings.remoteImageDomains, detail.author) ||
+    mail.remoteImagesAllowedFor(detail.id)
+  ) {
+    return "allowed";
+  }
   return "blocked";
+});
+
+/** The sender's domain for the "Always allow from …" offer (null when the
+ *  From line parses to nothing usable — the offer then stays honest and
+ *  simply doesn't render; the images load anyway once whitelisted, since
+ *  the gate checks the whitelist before the card ever shows). */
+const senderDomain = computed<string | null>(() => {
+  const detail = mail.selectedDetail;
+  return detail ? senderDomainOf(detail.author) : null;
 });
 
 /** Remote, non-pixel images in the raw body — the number the card reports. */
@@ -76,6 +95,13 @@ const blockedImageCount = computed<number>(() => {
 function allowImages() {
   const detail = mail.selectedDetail;
   if (detail) mail.allowRemoteImages(detail.id);
+}
+
+/** Owner decision (item 7): remember this sender's domain — its images
+ *  load without asking from now on (exact domain match only). */
+function allowSenderDomain() {
+  const domain = senderDomain.value;
+  if (domain) settings.allowSenderDomain(domain);
 }
 
 /** Markdown/plain → HTML, before sanitization (for image counting). */
@@ -111,6 +137,11 @@ const canInlineImages = computed(() => typeof getBackend().getMessageInlineImage
 /** cid → blob-object URL for the open record (revoked on selection change). */
 const cidImages = ref<Record<string, string>>({});
 
+/** True while the inline parts fetch: the splicer marks those images
+ *  "arriving" instead of "missing" — a slow part fetch reads as pending,
+ *  never as unrecoverable (the pending vocabulary at the part level). */
+const cidLoading = ref(false);
+
 function revokeCidImages() {
   for (const url of Object.values(cidImages.value)) URL.revokeObjectURL(url);
   cidImages.value = {};
@@ -124,6 +155,7 @@ watch(
     if (!detail || !canInlineImages.value || mail.selectedId !== id) return;
     if (!/src=["']cid:/i.test(rawBodyHtml(detail))) return;
     const folderPath = mail.selectedSummary?.folderPath || detail.folderPath;
+    cidLoading.value = true;
     try {
       const images = await getBackend().getMessageInlineImages!(detail.id, folderPath);
       if (mail.selectedId !== detail.id) return; // the reader moved on
@@ -136,6 +168,8 @@ watch(
       cidImages.value = map;
     } catch {
       /* no splice — the body renders its alt texts; honest */
+    } finally {
+      cidLoading.value = false;
     }
   },
   { immediate: true },
@@ -178,6 +212,11 @@ function spliceCidImages(html: string): string {
         // the loaded-pixel stripper must never eat it.
         img.setAttribute("data-cid-spliced", cid);
         img.removeAttribute("data-cid-missing");
+      } else if (cidLoading.value) {
+        // the part's fetch is still in flight — "arriving", not "missing"
+        img.removeAttribute("src");
+        img.setAttribute("data-cid-loading", cid);
+        img.removeAttribute("data-cid-missing");
       } else {
         img.removeAttribute("src");
         img.setAttribute("data-cid-missing", cid);
@@ -193,18 +232,15 @@ const bodyHtml = computed(() => {
   const detail = mail.selectedDetail;
   if (!detail) return "";
   const raw = rawBodyHtml(detail);
-  const sanitized = DOMPurify.sanitize(raw, {
-    // img passes the sanitizer; the consent pass below strips every
-    // non-cid image when remote images are not allowed. cid: URIs are
-    // only meaningful on img src — hrefs are cleaned in the same pass.
-    FORBID_TAGS: ["style", "form", "input"],
-    FORBID_ATTR: ["style", "srcset"],
-    ALLOWED_URI_REGEXP: /^(?:https?|mailto|cid):/i,
-  });
+  const sanitized = sanitizeMailHtml(raw);
   let html = remoteImages.value === "allowed" ? stripTrackingPixels(sanitized) : consentPass(sanitized);
   html = spliceCidImages(html);
   return html;
 });
+
+/** Item 8: table-heavy mail bodies escape the 68ch prose measure — the
+ *  register's reading width stays for text mails (DESIGN.md). */
+const bodyHasTables = computed(() => /<table[\s>]/i.test(bodyHtml.value));
 
 /** Agate note for inline parts the raw source didn't carry. */
 const cidMissingVisible = computed(() => /<img [^>]*data-cid-missing/i.test(bodyHtml.value));
@@ -236,23 +272,31 @@ watch(bodyHtml, () => {
 const sender = computed(() => parseAddress(mail.selectedDetail?.author ?? ""));
 const recipients = computed(() => parseAddress(mail.selectedDetail?.recipients ?? "").name);
 
-/** WP 2.9: the "To me"/"Cc me" badge in the meta grid. */
-const selfBadge = computed(() => {
+/** WP 2.9 (amended by review #21): only the "Cc me" case is badge-worthy —
+ *  "To me" was on eight of ten rows and carried nothing. */
+const selfCc = computed(() => {
   const detail = mail.selectedDetail;
-  if (!detail) return null;
-  return selfRecipientKind(detail.recipients, detail.ccList, accounts.selfAddresses);
+  if (!detail) return false;
+  return selfRecipientKind(detail.recipients, detail.ccList, accounts.selfAddresses) === "cc";
 });
 
-const accountColor = computed(() => {
+/** The account the open record is filed under (null when unresolvable). */
+const readerAccount = computed(() => {
   const folderPath = mail.selectedDetail?.folderPath;
-  if (!folderPath) return 5;
+  if (!folderPath) return null;
   for (const folders of Object.values(accounts.foldersByAccount)) {
     const hit = folders.find((f) => folderPath.startsWith(f.path));
     if (hit) {
       const account = accounts.accounts.find((a) => a.id === hit.accountId);
-      if (account) return account.colorIndex;
+      if (account) return account;
     }
   }
+  return null;
+});
+
+/** The chip tint — the account's pinned hue when set, the auto index else. */
+const accountColor = computed(() => {
+  if (readerAccount.value) return settings.accountHue(readerAccount.value);
   return 5;
 });
 
@@ -286,8 +330,13 @@ const seals = computed(() => {
   ];
 });
 
-const sealStatus = (v: Verdict): "status-success" | "status-error" | "status-neutral" =>
-  v === "pass" ? "status-success" : v === "fail" ? "status-error" : "status-neutral";
+/** Review #14: the quiet trust line. Everything passing reads as one
+ *  "Verified · …"; any non-pass names itself instead. */
+const allSealsPass = computed(() => seals.value.every((seal) => seal.verdict === "pass"));
+const sealsLine = computed(() => {
+  if (allSealsPass.value) return `Verified · ${seals.value.map((s) => s.label).join(" ")}`;
+  return seals.value.map((s) => `${s.label} ${s.verdict}`).join(" · ");
+});
 
 const position = computed(() =>
   mail.selectedIndex >= 0 ? `${mail.selectedIndex + 1} of ${groupCount(mail.messages.length)} shown` : "",
@@ -611,6 +660,18 @@ async function copySource() {
 function printSheet() {
   window.print();
 }
+
+/* ---- Review #3: the phone toolbar keeps 4–5 primary actions; the rest
+ * moves into the ⋯ menu (one toolbar row, every control a ≥44 px target).
+ * The desktop toolbar keeps its full inline set. ---- */
+const moreMenu = ref<HTMLDetailsElement | null>(null);
+
+/** Run an action from the ⋯ menu, then close it. */
+function fromMore(action: () => void) {
+  moreMenu.value?.removeAttribute("open");
+  action();
+}
+
 </script>
 
 <template>
@@ -619,13 +680,13 @@ function printSheet() {
     <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
       <IconGlyph name="book" :size="28" class="text-base-content/55" />
       <p class="text-[13px] font-semibold">Choose an entry from the register</p>
-      <p class="max-w-[34ch] text-[12.5px] text-base-content/55">
+      <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
         The record sheet opens here — headers, delivery seals and attachments included.
       </p>
     </div>
 
-    <!-- loading -->
-    <div v-else-if="mail.detailLoading" class="w-full space-y-4 px-6 py-6" aria-hidden="true">
+    <!-- loading (delayed: earned only past the 300 ms window) -->
+    <div v-else-if="detailPending" class="w-full space-y-4 px-6 py-6" aria-hidden="true" data-testid="reader-pending">
       <div class="skeleton h-4 w-2/3" />
       <div class="skeleton h-3 w-1/3" />
       <div class="space-y-2 pt-4">
@@ -649,30 +710,68 @@ function printSheet() {
     <!-- the record sheet -->
     <article v-else-if="mail.selectedDetail" ref="sheetRef" class="record-sheet mx-2 my-2 mb-2 min-w-0 flex-1 overflow-y-auto rounded-field">
       <div class="px-5 pb-5 pt-4 md:px-7">
-        <!-- toolbar: wraps when the column runs narrow (the counter and
-             Print must stay inside the viewport — never squeezed into
-             multi-line crumbs) -->
+        <!-- toolbar. Review #3: ONE row on the phone — the primary actions
+             (reply, forward, move, delete) plus a ⋯ menu for the rest; the
+             "11 of 36 shown" counter moved to the subject block (it used to
+             land inside the wrap, at the end of the second glyph row).
+             Desktop (≥md) keeps the full inline set. Every icon-only
+             control carries .touch-target (the ≥44 px floor). -->
         <div class="mb-3 flex flex-wrap items-center gap-1">
           <button
-            class="btn btn-ghost btn-sm gap-0.5 px-2 disabled:opacity-40"
+            class="btn btn-ghost btn-sm gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40"
             :disabled="!mail.prevId"
+            aria-label="Previous record"
+            title="Previous (k)"
             @click="mail.selectPrev()"
           >
-            <IconGlyph name="chevron-left" :size="14" /> Prev
+            <IconGlyph name="chevron-left" :size="14" />
           </button>
           <button
-            class="btn btn-ghost btn-sm gap-0.5 px-2 disabled:opacity-40"
+            class="btn btn-ghost btn-sm gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40"
             :disabled="!mail.nextId"
+            aria-label="Next record"
+            title="Next (j)"
             @click="mail.selectNext()"
           >
-            Next <IconGlyph name="chevron-right" :size="14" />
+            <IconGlyph name="chevron-right" :size="14" />
           </button>
 
-          <!-- W1 organize: reversible, confirmation-free toggles + filing -->
-          <template v-if="mail.actionsVisible">
-            <span class="mx-1 h-5 w-px flex-none bg-base-300" aria-hidden="true" />
+          <!-- W2 drafts: reply / forward stay primary on every width;
+               reply-all joins the ⋯ menu on the phone -->
+          <template v-if="canCompose && !isDraftRecord">
+            <span class="mx-1 hidden h-5 w-px flex-none bg-base-300 md:block" aria-hidden="true" />
             <button
-              class="btn btn-ghost btn-sm gap-1 px-2"
+              class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px]"
+              title="Reply — saves a draft (R)"
+              aria-label="Reply as a draft"
+              @click="compose.openReply(false)"
+            >
+              <IconGlyph name="reply" :size="14" />
+            </button>
+            <button
+              class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
+              title="Reply all — saves a draft (A)"
+              aria-label="Reply all as a draft"
+              @click="compose.openReply(true)"
+            >
+              <IconGlyph name="reply-all" :size="14" />
+            </button>
+            <button
+              class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px]"
+              title="Forward — saves a draft (Shift+F)"
+              aria-label="Forward as a draft"
+              @click="compose.openForward()"
+            >
+              <IconGlyph name="forward" :size="14" />
+            </button>
+          </template>
+
+          <!-- W1 organize: the filing + delete primaries (every width);
+               read/flag/tag/archive join the ⋯ menu on the phone -->
+          <template v-if="mail.actionsVisible">
+            <span class="mx-1 hidden h-5 w-px flex-none bg-base-300 md:block" aria-hidden="true" />
+            <button
+              class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
               :class="isRead ? 'text-base-content/70' : 'text-primary'"
               :title="isRead ? 'Mark unread' : 'Mark read'"
               :aria-label="isRead ? 'Mark unread' : 'Mark read'"
@@ -681,10 +780,9 @@ function printSheet() {
               @click="toggleRead"
             >
               <IconGlyph :name="isRead ? 'mail' : 'mail-open'" :size="14" />
-              <span class="hidden md:inline">{{ isRead ? "Unread" : "Read" }}</span>
             </button>
             <button
-              class="btn btn-ghost btn-sm gap-1 px-2"
+              class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
               :class="isFlagged ? 'text-warning' : 'text-base-content/70'"
               :title="isFlagged ? 'Remove flag' : 'Flag'"
               :aria-label="isFlagged ? 'Remove flag' : 'Flag'"
@@ -693,15 +791,14 @@ function printSheet() {
               @click="toggleFlag"
             >
               <IconGlyph name="flag" :size="14" />
-              <span class="hidden md:inline">{{ isFlagged ? "Unflag" : "Flag" }}</span>
             </button>
             <MoveMenu :items="currentRef" />
-            <!-- WP 4.1: tag editing beside the filing picker -->
-            <TagPicker :items="currentRef" :disabled="mail.writeBusy" />
+            <!-- WP 4.1: tag editing beside the filing picker (desktop) -->
+            <TagPicker class="hidden md:inline-block" :items="currentRef" :disabled="mail.writeBusy" />
             <!-- WP 2.10: archive — files into the account's Archive via the
                  move path; the toast says so when the account has none -->
             <button
-              class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/70"
+              class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] text-base-content/70 md:inline-flex"
               title="Archive — files into this account's Archive folder (E)"
               aria-label="Archive this record"
               data-testid="archive-button"
@@ -709,104 +806,157 @@ function printSheet() {
               @click="mail.archiveItems(currentRef)"
             >
               <IconGlyph name="archive" :size="14" />
-              <span class="hidden md:inline">Archive</span>
             </button>
             <!-- WP 7.2: delete to Trash — reversible, undo from the slip;
                  hidden in the Discarded scopes (one semantics per surface) -->
             <button
               v-if="mail.canDelete && !accounts.scopeIsDiscarded"
-              class="btn btn-ghost btn-sm gap-1 px-2 hover:text-error"
+              class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] hover:text-error"
               title="Delete — moves to Trash (undo from the slip)"
               aria-label="Delete this record (moves to Trash)"
               :disabled="mail.writeBusy"
               @click="mail.deleteItems(currentRef)"
             >
               <IconGlyph name="trash" :size="14" />
-              <span class="hidden md:inline">Delete</span>
             </button>
           </template>
 
-          <!-- W2 drafts: reply / reply-all / forward — the composer opens
-               prefilled and saves a draft (never sends) -->
-          <template v-if="canCompose && !isDraftRecord">
-            <span class="mx-1 h-5 w-px flex-none bg-base-300" aria-hidden="true" />
-            <button
-              class="btn btn-ghost btn-sm gap-1 px-2"
-              title="Reply — saves a draft (R)"
-              aria-label="Reply as a draft"
-              @click="compose.openReply(false)"
+          <!-- review #3: the phone ⋯ menu — the whole secondary set, one
+               honest label per row -->
+          <details
+            v-if="(mail.actionsVisible || canCompose || canExport) && !isDraftRecord"
+            ref="moreMenu"
+            v-dismiss
+            class="dropdown dropdown-end md:hidden"
+          >
+            <summary
+              class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px]"
+              aria-label="More actions"
+              title="More actions"
             >
-              <IconGlyph name="reply" :size="14" />
-              <span class="hidden lg:inline">Reply</span>
-            </button>
-            <button
-              class="btn btn-ghost btn-sm gap-1 px-2"
-              title="Reply all — saves a draft (A)"
-              aria-label="Reply all as a draft"
-              @click="compose.openReply(true)"
-            >
-              <IconGlyph name="reply-all" :size="14" />
-              <span class="hidden lg:inline">All</span>
-            </button>
-            <button
-              class="btn btn-ghost btn-sm gap-1 px-2"
-              title="Forward — saves a draft (Shift+F)"
-              aria-label="Forward as a draft"
-              @click="compose.openForward()"
-            >
-              <IconGlyph name="forward" :size="14" />
-              <span class="hidden lg:inline">Forward</span>
-            </button>
-          </template>
+              <IconGlyph name="menu" :size="14" />
+            </summary>
+            <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="More record actions">
+              <button
+                v-if="mail.actionsVisible"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(toggleRead)"
+              >
+                <IconGlyph :name="isRead ? 'mail' : 'mail-open'" :size="14" />
+                {{ isRead ? "Mark unread" : "Mark read" }}
+              </button>
+              <button
+                v-if="mail.actionsVisible"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(toggleFlag)"
+              >
+                <IconGlyph name="flag" :size="14" />
+                {{ isFlagged ? "Remove flag" : "Flag" }}
+              </button>
+              <button
+                v-if="canCompose"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(() => compose.openReply(true))"
+              >
+                <IconGlyph name="reply-all" :size="14" />
+                Reply all as a draft
+              </button>
+              <button
+                v-if="mail.actionsVisible"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(() => mail.archiveItems(currentRef))"
+              >
+                <IconGlyph name="archive" :size="14" />
+                Archive
+              </button>
+              <button
+                v-if="canExport"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(exportEml)"
+              >
+                <IconGlyph name="download" :size="14" />
+                Export as .eml
+              </button>
+              <button
+                v-if="canExport"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(openSource)"
+              >
+                <IconGlyph name="code" :size="14" />
+                Message source
+              </button>
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                role="menuitem"
+                @click.prevent="fromMore(printSheet)"
+              >
+                <IconGlyph name="print" :size="14" />
+                Print
+              </button>
+            </div>
+          </details>
 
-          <!-- Stage 2: export + source + print -->
-          <span v-if="canExport" class="mx-1 h-5 w-px flex-none bg-base-300" aria-hidden="true" />
+          <!-- Stage 2: export + source + print (desktop inline set) -->
+          <span v-if="canExport" class="mx-1 hidden h-5 w-px flex-none bg-base-300 md:block" aria-hidden="true" />
           <button
             v-if="canExport"
-            class="btn btn-ghost btn-sm gap-1 px-2"
+            class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
             title="Export as .eml — the raw message with every header and attachment"
             aria-label="Export as .eml"
             :disabled="exporting"
             @click="exportEml"
           >
             <IconGlyph name="download" :size="14" />
-            <span class="hidden md:inline">Export</span>
           </button>
           <button
             v-if="canExport"
-            class="btn btn-ghost btn-sm gap-1 px-2"
+            class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
             title="Read the exact RFC 2822 source in-app"
             aria-label="View message source"
             @click="openSource"
           >
-            <IconGlyph name="book" :size="14" />
-            <span class="hidden md:inline">Source</span>
+            <IconGlyph name="code" :size="14" />
           </button>
           <button
-            class="btn btn-ghost btn-sm gap-1 px-2"
+            class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
             title="Print this record"
             aria-label="Print this record"
             @click="printSheet"
           >
             <IconGlyph name="print" :size="14" />
-            <span class="hidden md:inline">Print</span>
           </button>
-
-          <span v-if="position" class="agate ml-auto flex-none whitespace-nowrap">{{ position }}</span>
         </div>
 
-        <!-- subject + meta -->
-        <h2 class="text-[17px] font-semibold leading-snug tracking-[-0.01em] md:text-[19px]">
-          {{ mail.selectedDetail.subject }}
-        </h2>
+        <!-- subject + counter (review #3: the counter reads as part of the
+             record's head, never as toolbar chrome) -->
+        <div class="flex items-baseline gap-3">
+          <h2 class="min-w-0 flex-1 text-[22px] font-semibold leading-tight tracking-[-0.01em] md:text-[24px]">
+            {{ mail.selectedDetail.subject }}
+          </h2>
+          <span v-if="position" class="agate flex-none whitespace-nowrap">{{ position }}</span>
+        </div>
 
         <p v-if="isDraftRecord && canCompose" class="agate mt-1.5" role="note">
           Draft — open it again from the register (or press O) to keep writing in the composer.
         </p>
 
-        <div class="mt-3 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1">
+        <div class="mt-4 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1">
           <span class="w-10 text-right agate">From</span>
           <span class="flex min-w-0 items-center gap-2">
+            <AccountIcon v-if="readerAccount" :account="readerAccount" :size="14" class="flex-none" />
             <span
               class="flex h-6 w-6 flex-none items-center justify-center rounded-full text-[10.5px] font-bold"
               :style="{ background: `color-mix(in oklab, var(--acct-${accountColor}) 18%, var(--color-base-100))`, color: `var(--acct-${accountColor})` }"
@@ -815,19 +965,19 @@ function printSheet() {
               {{ initials(sender.name) }}
             </span>
             <span class="truncate text-[13px] font-semibold">{{ sender.name }}</span>
-            <span v-if="sender.email !== sender.name" class="truncate text-[12px] text-base-content/55">{{ sender.email }}</span>
+            <span v-if="sender.email !== sender.name" class="truncate text-[12px] text-base-content/65">{{ sender.email }}</span>
           </span>
 
           <span class="w-10 text-right agate">To</span>
           <span class="flex min-w-0 items-center gap-2">
             <span class="truncate text-[12.5px] text-base-content/70" :title="mail.selectedDetail.recipients">{{ recipients }}</span>
-            <!-- WP 2.9: the self-address badge beside the meta row -->
+            <!-- WP 2.9 as amended (review #21): only "Cc me" badges -->
             <span
-              v-if="selfBadge"
+              v-if="selfCc"
               class="badge badge-ghost badge-sm agate flex-none !font-normal"
-              :title="selfBadge === 'to' ? 'Addressed to one of your addresses' : 'Your address is on the Cc line'"
+              title="Your address is on the Cc line"
             >
-              {{ selfBadge === "to" ? "To me" : "Cc me" }}
+              Cc me
             </span>
           </span>
 
@@ -860,27 +1010,40 @@ function printSheet() {
           >
             Draft a leave note
           </button>
-          <span v-if="unsubscribe.oneClick" class="agate text-base-content/55">
+          <span v-if="unsubscribe.oneClick" class="agate text-base-content/65">
             One-click unsubscribe needs a sending register — use the link or Thunderbird.
           </span>
         </div>
 
-        <!-- seals + tags -->
-        <div v-if="seals.length > 0 || mail.selectedDetail.tags.length" class="mt-3 flex flex-wrap items-center gap-1.5">
-          <span
-            v-for="seal in seals"
-            :key="seal.label"
-            class="badge badge-outline badge-sm gap-1.5 font-normal"
-            :title="`${seal.label}: ${seal.verdict} — ${seal.detail}`"
-          >
-            <span class="status" :class="sealStatus(seal.verdict)" aria-hidden="true" />
-            <span class="font-semibold text-base-content/70">{{ seal.label }}</span>
-            <span class="text-base-content/55">{{ seal.verdict }}</span>
-          </span>
+        <!-- review #14: authentication seals are TRUST metadata, not
+             content — one quiet agate line ("Verified · SPF DKIM DMARC")
+             with the per-check detail behind a disclosure. Chips are
+             reserved for user-applied tags. A failed check is named in
+             the line (honest, still quiet) instead of three loud badges. -->
+        <div v-if="seals.length > 0 || mail.selectedDetail.tags.length" class="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <details v-if="seals.length > 0" class="min-w-0">
+            <summary class="flex w-fit cursor-pointer list-none items-center gap-1.5 agate hover:text-base-content">
+              <IconGlyph
+                :name="allSealsPass ? 'check' : 'alert'"
+                :size="12"
+                :class="allSealsPass ? 'text-success' : 'text-warning'"
+                aria-hidden="true"
+              />
+              <span class="tabular" :class="allSealsPass ? '' : 'text-warning'">{{ sealsLine }}</span>
+              <IconGlyph name="chevron-down" :size="11" class="text-base-content/55" aria-hidden="true" />
+              <span class="sr-only">Delivery check details</span>
+            </summary>
+            <div class="mt-1.5 w-fit rounded-field border border-base-300 bg-base-200 px-3 py-2">
+              <p v-for="seal in seals" :key="seal.label" class="agate leading-snug">
+                <span class="font-semibold">{{ seal.label }}</span>
+                {{ seal.verdict }} — {{ seal.detail }}
+              </p>
+            </div>
+          </details>
           <span
             v-for="tag in mail.selectedDetail.tags"
             :key="tag"
-            class="badge badge-dash badge-sm agate !h-auto !py-0.5 !font-normal"
+            class="badge tag-chip badge-sm agate !h-auto !py-0.5 !font-normal"
           >
             {{ tag }}
           </span>
@@ -897,20 +1060,24 @@ function printSheet() {
             <button
               type="button"
               class="btn btn-ghost btn-xs mt-1.5"
+              aria-label="Copy headers"
+              title="Copy headers"
               @click="copyHeaders"
             >
               <IconGlyph name="check" :size="12" />
-              Copy
             </button>
           </div>
         </details>
 
         <hr class="my-4 border-base-300" />
 
-        <!-- Stage 2: the remote-image consent card -->
+        <!-- Stage 2 + item 7: the remote-image consent card. Two offers:
+             load once for this record, or remember the sender's domain
+             (exact match; tracked pixels from whitelisted senders WILL
+             load — the copy says so). -->
         <div
           v-if="blockedImageCount > 0"
-          class="mb-3 flex items-center gap-2 rounded-field border border-base-300 bg-base-200 px-3 py-2 print:hidden"
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-field border border-base-300 bg-base-200 px-3 py-2 print:hidden"
         >
           <IconGlyph name="image-off" :size="15" class="text-base-content/55" />
           <span class="min-w-0 flex-1 text-[12.5px] text-base-content/70">
@@ -919,12 +1086,21 @@ function printSheet() {
           <button class="btn btn-outline btn-xs flex-none" @click="allowImages">
             Load images
           </button>
+          <button
+            v-if="senderDomain"
+            class="btn btn-outline btn-xs flex-none"
+            :title="`Images from ${senderDomain} load without asking from now on — exact domain match, tracked pixels included.`"
+            data-testid="whitelist-sender"
+            @click="allowSenderDomain"
+          >
+            Always allow from {{ senderDomain }}
+          </button>
         </div>
 
         <!-- body -->
-        <div class="register-prose" v-html="bodyHtml" />
+        <div class="register-prose" :class="{ 'prose-wide': bodyHasTables }" v-html="bodyHtml" />
 
-        <p v-if="cidMissingVisible" class="agate mt-2 text-base-content/55" role="note">
+        <p v-if="cidMissingVisible" class="agate mt-2 text-base-content/65" role="note">
           Some inline images could not be recovered from this copy of the message.
         </p>
 
@@ -1001,7 +1177,7 @@ function printSheet() {
                     · {{ icsSummaries.get(attachment.name)!.location }}
                   </template>
                 </p>
-                <p class="agate mt-0.5 text-base-content/55">Import into Thunderbird to respond.</p>
+                <p class="agate mt-0.5 text-base-content/65">Import into Thunderbird to respond.</p>
               </div>
 
               <!-- generic attachment row -->
@@ -1149,7 +1325,7 @@ function printSheet() {
               :title="`PDF preview of ${preview.name}`"
             />
           </div>
-          <p v-if="/pdf/i.test(preview.contentType)" class="agate border-t border-base-300 px-4 py-1.5 text-base-content/55">
+          <p v-if="/pdf/i.test(preview.contentType)" class="agate border-t border-base-300 px-4 py-1.5 text-base-content/65">
             Hardened browsers sometimes refuse PDFs from object URLs — “Open in new tab” is the honest fallback.
           </p>
         </div>

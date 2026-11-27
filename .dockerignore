@@ -1,0 +1,15 @@
+# Keep the build context lean and secret-free: the image is built from the
+# repo root (Dockerfile) and ships sidecar + built SPA — dev artifacts,
+# dependency trees and local-only notes never belong in the context.
+**/node_modules
+**/.git
+**/.github
+spa/dist
+sidecar/public
+sidecar/data
+docs/local
+docs/screenshots
+*.log
+.env
+.env.*
+**/.DS_Store

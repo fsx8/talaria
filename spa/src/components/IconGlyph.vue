@@ -40,6 +40,10 @@ export type IconName =
   | "repeat"
   | "gear"
   | "check"
+  | "check-square"
+  | "file-text"
+  | "filter"
+  | "code"
   | "download"
   | "print"
   | "image"
@@ -52,7 +56,20 @@ export type IconName =
   | "reply-all"
   | "forward"
   | "archive"
-  | "trash";
+  | "external"
+  | "trash"
+  /** Provider glyphs — drawn, bundled marks (no fetched favicons); see
+   *  composables/providerIcon.ts for the domain → glyph mapping. */
+  | "provider-gmail"
+  | "provider-outlook"
+  | "provider-yahoo"
+  | "provider-apple"
+  | "provider-proton"
+  | "provider-gmx"
+  | "provider-webde"
+  | "provider-fastmail"
+  | "provider-zoho"
+  | "provider-local";
 
 defineProps<{ name: IconName; size?: number }>();
 </script>
@@ -196,8 +213,28 @@ defineProps<{ name: IconName; size?: number }>();
       <path d="M4.5 17h11a4.5 4.5 0 0 0 4.5-4.5v-1" />
     </template>
     <template v-else-if="name === 'gear'">
+      <!-- item 6: a proper cog — toothed ring + hub (the old glyph was a
+           bare circle with spokes and read as a brightness dial) -->
       <circle cx="12" cy="12" r="3" />
-      <path d="M12 3.2v2.4M12 18.4v2.4M5.1 5.1l1.7 1.7M17.2 17.2l1.7 1.7M3.2 12h2.4M18.4 12h2.4M5.1 18.9l1.7-1.7M17.2 6.8l1.7-1.7" />
+      <path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5.28 5.28l1.7 1.7M17.02 17.02l1.7 1.7M18.72 5.28l-1.7 1.7M6.98 17.02l-1.7 1.7" />
+      <circle cx="12" cy="12" r="6.4" />
+    </template>
+    <template v-else-if="name === 'check-square'">
+      <rect x="4" y="4" width="16" height="16" rx="1.5" />
+      <path d="m8.5 12.5 2.5 2.5 5-5.5" />
+    </template>
+    <template v-else-if="name === 'file-text'">
+      <path d="M7.5 3.5h6L18 8v10.5a1.5 1.5 0 0 1-1.5 1.5h-9a1.5 1.5 0 0 1-1.5-1.5v-13A1.5 1.5 0 0 1 7.5 3.5z" />
+      <path d="M13.5 3.5V8H18" />
+      <path d="M9.5 13h5M9.5 16h5" />
+    </template>
+    <template v-else-if="name === 'filter'">
+      <path d="M4.5 5h15l-5.8 6.8V19l-3.4-1.8v-5.4z" />
+    </template>
+    <template v-else-if="name === 'code'">
+      <path d="m8.5 8-4 4 4 4" />
+      <path d="m15.5 8 4 4-4 4" />
+      <path d="M13.25 5.5 10.75 18.5" />
     </template>
     <template v-else-if="name === 'check'">
       <path d="m5 12.5 4.5 4.5L19 7.5" />
@@ -260,11 +297,71 @@ defineProps<{ name: IconName; size?: number }>();
       <path d="M5 8.5V19a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8.5" />
       <path d="M10 12.5h4" />
     </template>
+    <template v-else-if="name === 'external'">
+      <!-- session expiry remedy: open in a new tab — arrow out of a box -->
+      <path d="M9 4.5H5a1.5 1.5 0 0 0-1.5 1.5v13A1.5 1.5 0 0 0 5 20.5h13a1.5 1.5 0 0 0 1.5-1.5v-4" />
+      <path d="M14 4.5h5.5V10" />
+      <path d="M19.5 4.5 11 13" />
+    </template>
     <template v-else-if="name === 'trash'">
       <path d="M4.5 6.5h15" />
       <path d="M8 6.5V5a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 16 5v1.5" />
       <path d="M6.5 6.5 7.3 19a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12.5" />
       <path d="M10 10.5v6M14 10.5v6" />
+    </template>
+    <!-- provider glyphs: an envelope (or a plain mark) carrying the one
+         distinguishing stroke — favicon-like at 16 px, single-color
+         currentColor, drawn here rather than fetched -->
+    <template v-else-if="name === 'provider-gmail'">
+      <!-- the M-fold envelope -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <path d="M7 15.5v-4.6l5 3.4 5-3.4v4.6" />
+    </template>
+    <template v-else-if="name === 'provider-outlook'">
+      <!-- the four-pane window -->
+      <rect x="3.5" y="3.5" width="17" height="17" rx="1.5" />
+      <path d="M12 3.5v17M3.5 12h17" />
+    </template>
+    <template v-else-if="name === 'provider-yahoo'">
+      <!-- the envelope bang -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <path d="M12 8.5v3.8" />
+      <path d="M12 15.2v.1" />
+    </template>
+    <template v-else-if="name === 'provider-apple'">
+      <!-- the iCloud cloud -->
+      <path d="M7 18.5h9.6a4 4 0 0 0 .5-7.95 5.5 5.5 0 0 0-10.7-1.15A4.2 4.2 0 0 0 7 18.5z" />
+    </template>
+    <template v-else-if="name === 'provider-proton'">
+      <!-- the sealed envelope -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <rect x="9.5" y="11.5" width="5" height="3.6" rx="0.8" />
+      <path d="M10.6 11.5v-.9a1.4 1.4 0 0 1 2.8 0v.9" />
+    </template>
+    <template v-else-if="name === 'provider-gmx'">
+      <!-- the envelope G -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <path d="M14.8 10.4a3.2 3.2 0 1 0 .2 3h-2.6" />
+    </template>
+    <template v-else-if="name === 'provider-webde'">
+      <!-- the envelope W -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <path d="m8.2 9.7 1.3 4.8 2.5-4 2.5 4 1.3-4.8" />
+    </template>
+    <template v-else-if="name === 'provider-fastmail'">
+      <!-- the envelope F -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <path d="M9.5 15.3v-5.8h5" />
+      <path d="M9.5 12.6h3.6" />
+    </template>
+    <template v-else-if="name === 'provider-zoho'">
+      <!-- the envelope Z -->
+      <rect x="3.5" y="5.5" width="17" height="13" rx="1.5" />
+      <path d="M9 10.2h6l-6 3.6h6" />
+    </template>
+    <template v-else-if="name === 'provider-local'">
+      <!-- Local Folders: the folder itself -->
+      <path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h4l2 2.5h8a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H5a1.5 1.5 0 0 1-1.5-1.5z" />
     </template>
   </svg>
 </template>

@@ -6,11 +6,16 @@
 import { computed, onMounted } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
+import { useDelayedFlag } from "../composables/pending";
 import { useAgendaStore } from "../stores/agenda";
 import { useUiStore } from "../stores/ui";
 
 const agenda = useAgendaStore();
 const ui = useUiStore();
+
+/* The pending vocabulary: the widget's skeleton is earned — a fast
+ * calendar never flashes it (composables/pending.ts). */
+const loadPending = useDelayedFlag(() => agenda.loading);
 
 const MAX_LINES = 5;
 
@@ -77,8 +82,8 @@ const lines = computed<Line[]>(() => {
       </span>
     </div>
 
-    <!-- loading skeleton -->
-    <div v-if="agenda.loading && !lines.length" class="space-y-1.5 px-2 py-1" aria-hidden="true">
+    <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
+    <div v-if="loadPending && !lines.length" class="space-y-1.5 px-2 py-1" aria-hidden="true" data-testid="agenda-widget-skeleton">
       <div class="skeleton h-3 w-11/12" />
       <div class="skeleton h-3 w-3/4" />
     </div>
@@ -98,7 +103,7 @@ const lines = computed<Line[]>(() => {
           aria-hidden="true"
         />
         <span class="agate w-[7.2em] flex-none tabular">
-          {{ line.dayLabel }} <span class="text-base-content/55">{{ line.timeLabel }}</span>
+          {{ line.dayLabel }} <span class="text-base-content/65">{{ line.timeLabel }}</span>
         </span>
         <span
           class="min-w-0 flex-1 line-clamp-1 text-[12px] leading-[1.4] text-base-content/70"

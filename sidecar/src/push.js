@@ -13,11 +13,10 @@
  *
  * Delivery model:
  *   - Subscriptions are stored under `<app dir>/data/push-subscriptions.json`
- *     (gitignored; override with TALARIA_PUSH_DB). In the deployed container the
- *     app runs from its writable /tmp copy, so the default path lands there —
- *     subscriptions are ephemeral across `--force-recreate` recreates, which
- *     is acceptable: the browser keeps its subscription and re-enabling is a
- *     one-click action.
+ *     (override with TALARIA_PUSH_DB). In the deployed container the app
+ *     dir is /app and /app/data is the compose volume — subscriptions
+ *     survive `--force-recreate` and image updates; a volume-less install
+ *     loses them on replacement, and re-enabling is a one-click action.
  *   - A push service answering 404/410 means the subscription is gone
  *     (browser expired it, permission revoked, site unregistered) — the
  *     subscription is pruned on sight. Any other failure is logged and kept.

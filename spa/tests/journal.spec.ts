@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   coalesceBroadcast,
+  helloPayload,
+  helloStateChanged,
   journalHelloFields,
   journalProbeCall,
   journalWaitCall,
   parseJournalProbe,
   parseSinceAnswer,
   parseWaitAnswer,
+  pollIntervalFor,
   scopesFromChanges,
 } from "../../sidecar/src/journal.js";
 
@@ -140,5 +143,78 @@ describe("journalHelloFields — the SPA contract stays untouched on fallback", 
 
   it("a live journal announces exactly journal: true", () => {
     expect(journalHelloFields("live")).toEqual({ journal: true });
+  });
+});
+
+describe("helloPayload — one builder for the connect hello and every update", () => {
+  const base = {
+    unread: 4,
+    pollMs: 60_000,
+    heartbeatMs: 15_000,
+    pollError: null,
+    ts: "2026-11-26T10:00:00.000Z",
+    journalState: "absent" as const,
+  };
+
+  it("the fallback hello stays byte-identical to the pre-journal shape", () => {
+    expect(helloPayload(base)).toEqual({
+      unread: 4,
+      pollMs: 60_000,
+      heartbeatMs: 15_000,
+      pollError: null,
+      ts: "2026-11-26T10:00:00.000Z",
+    });
+  });
+
+  it("reports the ACTIVE interval and carries journal:true only when live", () => {
+    expect(helloPayload({ ...base, pollMs: 300_000, journalState: "live" })).toEqual({
+      unread: 4,
+      pollMs: 300_000,
+      heartbeatMs: 15_000,
+      pollError: null,
+      ts: "2026-11-26T10:00:00.000Z",
+      journal: true,
+    });
+  });
+
+  it("a degraded feed carries the poll error verbatim", () => {
+    expect(helloPayload({ ...base, pollError: "commonpost unreachable" }).pollError).toBe(
+      "commonpost unreachable",
+    );
+  });
+});
+
+describe("helloStateChanged — broadcast only on real transitions", () => {
+  it("no change → no event (byte-identical silence)", () => {
+    expect(helloStateChanged({ pollMs: 60_000, pollError: null }, { pollMs: 60_000, pollError: null })).toBe(false);
+    expect(
+      helloStateChanged({ pollMs: 300_000, pollError: "boom" }, { pollMs: 300_000, pollError: "boom" }),
+    ).toBe(false);
+  });
+
+  it("a poll-interval move (journal live/absent) is a transition", () => {
+    expect(helloStateChanged({ pollMs: 60_000, pollError: null }, { pollMs: 300_000, pollError: null })).toBe(true);
+  });
+
+  it("degrading and recovering are both transitions", () => {
+    expect(helloStateChanged({ pollMs: 60_000, pollError: null }, { pollMs: 60_000, pollError: "boom" })).toBe(true);
+    expect(helloStateChanged({ pollMs: 60_000, pollError: "boom" }, { pollMs: 60_000, pollError: null })).toBe(true);
+    // a repeated identical error is NOT news
+    expect(helloStateChanged({ pollMs: 60_000, pollError: "boom" }, { pollMs: 60_000, pollError: "boom" })).toBe(false);
+  });
+});
+
+describe("pollIntervalFor — the ACTIVE interval choice (review fix)", () => {
+  const POLL = 60_000;
+  const JOURNAL = 300_000;
+
+  it("poll mode (absent/down/unprobed) keeps the 60 s poll", () => {
+    expect(pollIntervalFor("absent", POLL, JOURNAL)).toBe(POLL);
+    expect(pollIntervalFor("down", POLL, JOURNAL)).toBe(POLL);
+    expect(pollIntervalFor("unprobed", POLL, JOURNAL)).toBe(POLL);
+  });
+
+  it("a live journal demotes the poll to the reconciliation tick", () => {
+    expect(pollIntervalFor("live", POLL, JOURNAL)).toBe(JOURNAL);
   });
 });

@@ -10,7 +10,7 @@ import { parseAddress } from "../composables/format";
 import { evictMessageCache } from "../api/body-cache";
 import { useAccountsStore } from "./accounts";
 import { scheduleBootSnapshotPersist } from "./boot";
-import { isRetryableError, useConnectionStore } from "./connection";
+import { isRetryableError, isSessionExpiredError, useConnectionStore } from "./connection";
 import { useSearchesStore } from "./searches";
 import { useSettingsStore } from "./settings";
 import { useToastStore } from "./toast";
@@ -122,6 +122,10 @@ export const useMailStore = defineStore("mail", {
     /** WP 4.5: the honest count of the CURRENT query (countOnly), or null
      *  when the seam can't count. Never mixed with totalMatches. */
     matchCount: null as number | null,
+    /** WP 4.5: the count's own generation counter — a slow countOnly from a
+     *  query the user already left must never land (same pattern as
+     *  refreshSeq, but a count landing must not cancel a list load). */
+    matchCountSeq: 0,
     /** WP 4.5: batch apply in flight + its head-bar progress. */
     matchAllBusy: false,
     matchAllProgress: "" as string,
@@ -403,8 +407,10 @@ export const useMailStore = defineStore("mail", {
         if (seq !== this.refreshSeq) return;
         this.listError =
           cause instanceof Error ? cause.message : "The register page could not be loaded.";
-        // WP 2.12: retryable failures feed the connection banner.
+        // WP 2.12: retryable failures feed the connection banner; an
+        // access-session expiry is sticky and outranks the counter.
         if (isRetryableError(cause)) useConnectionStore().noteFailure();
+        if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
       } finally {
         if (seq === this.refreshSeq) {
           this.listLoading = false;
@@ -594,6 +600,11 @@ export const useMailStore = defineStore("mail", {
               ? cause.message
               : "Opening the record failed.";
           this.selectedId = previous;
+          // URL and selection must agree (review fix): the deep link was
+          // already pushed for the record that failed to open — replace it
+          // with the reverted selection (the plain list when nothing was
+          // selected before).
+          useUiStore().syncRoute("replace");
           return;
         } finally {
           this.detailLoading = false;
@@ -636,12 +647,15 @@ export const useMailStore = defineStore("mail", {
     /* ---- W1 organize (Round 3): mark-as-read on open ---- */
 
     /** Arm the delayed mark-as-read for a freshly opened record. Failures
-     *  degrade silently (the entry just stays unread). */
+     *  degrade silently (the entry just stays unread). The per-account
+     *  override wins over the global switch (Settings → Accounts). */
     scheduleMarkRead(id: string) {
       const settings = useSettingsStore();
-      if (!settings.markReadOnOpen || !this.actionsVisible) return;
+      if (!this.actionsVisible) return;
       const summary = this.messages.find((m) => m.id === id);
       if (!summary || summary.read) return;
+      const accounts = useAccountsStore();
+      if (!settings.markReadOnOpenFor(accounts.accountOfFolder(summary.folderPath))) return;
       this.markReadTimer = setTimeout(() => {
         this.markReadTimer = null;
         // Still on the same record, and still unread?
@@ -1314,13 +1328,18 @@ export const useMailStore = defineStore("mail", {
         return;
       }
       if (this.listLoading || this.listAppending) return;
+      const seq = ++this.matchCountSeq;
       try {
         const { count } = await backend.countMessages(
           this.buildArgs({ maxResults: 1, offset: 0 }),
         );
-        // Only a count from the CURRENT query generation may land.
+        // Only a count from the CURRENT query generation may land — a slow
+        // count for a query the user already left is dropped (the comment
+        // used to claim this guard; now the code has it).
+        if (seq !== this.matchCountSeq) return;
         this.matchCount = count;
       } catch {
+        if (seq !== this.matchCountSeq) return;
         this.matchCount = null;
       }
     },

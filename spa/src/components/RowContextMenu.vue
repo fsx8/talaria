@@ -171,7 +171,7 @@ function onMenuKeydown(event: KeyboardEvent) {
           <div class="my-1 border-t border-base-300" role="presentation" />
           <div class="max-h-[280px] overflow-y-auto overscroll-contain">
             <template v-for="group in moveTargets()" :key="group.accountId">
-              <p class="agate px-2 pb-0.5 pt-1 font-semibold uppercase tracking-[0.08em] text-base-content/55">{{ group.label }}</p>
+              <p class="agate px-2 pb-0.5 pt-1 font-semibold uppercase tracking-[0.08em] text-base-content/65">{{ group.label }}</p>
               <button
                 v-for="folder in group.folders"
                 :key="folder.path"

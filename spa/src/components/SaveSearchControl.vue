@@ -5,6 +5,7 @@
 
 import { nextTick, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import { vDismiss } from "../composables/dismiss";
 import { useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
@@ -64,6 +65,7 @@ function close() {
 <template>
   <details
     ref="root"
+    v-dismiss
     class="dropdown dropdown-end flex-none"
     :class="mail.searchText.trim() ? '' : 'hidden'"
     @toggle="onToggle"

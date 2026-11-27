@@ -77,19 +77,75 @@ const ROW_FIELDS = [
   "preview",
 ] as const;
 
+export type BackendErrorKind = "session" | "backend" | "tool";
+
 export class BackendError extends Error {
   readonly retryable: boolean;
-  constructor(message: string, retryable = false) {
+  readonly kind?: BackendErrorKind;
+  constructor(message: string, retryable = false, kind?: BackendErrorKind) {
     super(message);
     this.name = "BackendError";
     this.retryable = retryable;
+    this.kind = kind;
   }
+}
+
+/** The honest copy for the Access-session-expiry classification (outage
+ *  2026-11-28, layer 4): the sidecar never saw the request — the edge's
+ *  login page did. Exported so tests and surfaces pin the same string. */
+export const SESSION_ERROR_TEXT =
+  "Your session with the access gate expired — the sidecar never saw this request. " +
+  "Open Talaria in a new tab to sign in again.";
+
+/**
+ * True when the answer to an /api request is the access gate's login page,
+ * not the sidecar. Primary signal: content-type text/html — the sidecar
+ * answers every /api route with application/json and issues no redirects.
+ * Secondary belt: fetch had to leave the origin to find the answer.
+ * Known limit (documented, not engineered around): if the login redirect
+ * answers without CORS headers the browser accepts, fetch throws TypeError
+ * at the network layer — indistinguishable from a down sidecar, and the
+ * error stays the retryable "unreachable" text. The production gate
+ * echoes `access-control-allow-credentials: true`, so the classified
+ * 200-with-HTML path is the one that fires in practice. `origin` is
+ * injectable so the seam tests stay pure.
+ */
+export function isAccessLoginResponse(response: Response, origin = window.location.origin): boolean {
+  const type = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (type.startsWith("text/html")) return true;
+  return response.redirected && !response.url.startsWith(origin);
+}
+
+/**
+ * The reader's honest voice for a failed raw-source read (download,
+ * preview, save-all, .eml export, source viewer, inline images). Pure,
+ * exported for the seam tests. The addon's known failure modes:
+ * "Failed to read raw source" (no readable offline copy — Thunderbird
+ * bug list: IMAP messages without one error out) and "Message has zero
+ * size"; anything else passes through as the (already honest) text the
+ * sidecar surfaced — but never raw JSON, which the sidecar no longer
+ * produces for tool errors.
+ */
+export function rawSourceFailureText(cause: unknown): string {
+  const text = cause instanceof Error ? cause.message : String(cause ?? "");
+  if (/failed to read raw source|zero size|no local copy|offline copy/i.test(text)) {
+    return (
+      "Thunderbird has no readable copy of this message yet — the download may still be running. " +
+      "Try again in a moment; if it keeps failing, open the message once in Thunderbird and retry."
+    );
+  }
+  return text || "The message source could not be read.";
 }
 
 interface Envelope<T> {
   ok: boolean;
   data?: T;
   error?: string;
+  /** Stale-while-revalidate: the cached last-good answer served during a
+   *  bridge-down window (sidecar cache.js). Honest marker — the register
+   *  says "as of" when it renders stale data. */
+  stale?: boolean;
+  dataAsOf?: string;
 }
 
 async function call<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -103,6 +159,9 @@ async function call<T>(tool: string, args: Record<string, unknown> = {}): Promis
   } catch (cause) {
     throw new BackendError("The sidecar is unreachable from here.", true);
   }
+  if (isAccessLoginResponse(response)) {
+    throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+  }
   if (response.status === 502) {
     throw new BackendError("The sidecar cannot reach Thunderbird right now.", true);
   }
@@ -111,6 +170,12 @@ async function call<T>(tool: string, args: Record<string, unknown> = {}): Promis
     envelope = (await response.json()) as Envelope<T>;
   } catch {
     throw new BackendError(`The sidecar answered HTTP ${response.status} with no JSON.`, true);
+  }
+  if (envelope.stale) {
+    // Dynamic import: stores import the api at module load; going the other
+    // way statically would cycle.
+    const { useConnectionStore } = await import("../stores/connection");
+    useConnectionStore().noteStaleRead(envelope.dataAsOf);
   }
   if (!envelope.ok) {
     const reason = envelope.error;
@@ -274,11 +339,29 @@ function mapAttachments(raw: unknown): AttachmentInfo[] {
     }));
 }
 
-function mapDetail(raw: Record<string, unknown>): MessageDetail {
-  // HTML mail arrives as raw HTML (bodyIsHtml) and is sanitized client-side;
-  // plain mail arrives as text and renders through the markdown pipeline.
+/**
+ * Map one addon getMessage/getMessages answer onto MessageDetail. The
+ * requested wire format rides along because the answer itself cannot say
+ * what happened: `bodyIsHtml` distinguishes raw HTML from everything else,
+ * but a non-HTML body is the addon's RAW PLAIN TEXT when "html" was asked
+ * (verified live 2026-11-26: a plain draft answers bodyIsHtml:false) and
+ * the addon's markdown CONVERSION when "markdown" was asked. Collapsing
+ * both to "markdown" (the old mapping) misrendered plain mail through GFM
+ * and — worse — broke WP 5.3's format lock: compose detects a plain-text
+ * draft via bodyFormat === "text", so a Thunderbird-authored text draft
+ * reopened live came back as "markdown" and the update sent isHtml:true.
+ * Pure + exported for the seam tests.
+ */
+export function mapDetail(
+  raw: Record<string, unknown>,
+  requested: "html" | "markdown" = "html",
+): MessageDetail {
   const bodyFormat: MessageDetail["bodyFormat"] =
-    raw.bodyIsHtml === true && typeof raw.body === "string" ? "html" : "markdown";
+    raw.bodyIsHtml === true && typeof raw.body === "string"
+      ? "html"
+      : requested === "markdown"
+        ? "markdown"
+        : "text";
   return {
     id: str(raw.id),
     folderPath: str(raw.folderPath),
@@ -993,6 +1076,12 @@ export function createRealBackend(): MailBackend {
    * `rawEncoding: "base64"` for exact bytes — 200 000 chars max per call,
    * `bodyOffset` advances; with base64 every page starts and ends on a
    * 4-character group, so pages concatenate before one decode).
+   *
+   * Failures arrive in the app's own voice (honest text + retry hint),
+   * never as a raw JSON or addon-internal dump: the addon answers
+   * "Failed to read raw source" when Thunderbird has no readable offline
+   * copy of an IMAP message (owner-reported PDF download failure,
+   * 2026-11-26) — that state can heal on its own, so the copy says so.
    */
   async function pagedRawSource(id: string, folderPath: string): Promise<Uint8Array> {
     const key = `${folderPath}\n${id}`;
@@ -1000,24 +1089,28 @@ export function createRealBackend(): MailBackend {
     const chunks: string[] = [];
     let offset = 0;
     let guard = 0;
-    while (guard++ < 250) {
-      const data = await call<Record<string, unknown>>("getMessage", {
-        messageId: id,
-        folderPath,
-        rawSource: true,
-        rawEncoding: "base64",
-        maxBodyChars: 200_000,
-        ...(offset > 0 ? { bodyOffset: offset } : {}),
-      });
-      // The addon wraps free text — the raw source too — in <email-content>
-      // markers; their TAG LETTERS are valid base64 alphabet, so they must be
-      // unwrapped per page before stripping whitespace (learned live).
-      chunks.push(
-        stripContentMarkers(str(data.rawSource ?? data.body)).replace(/\s+/g, ""),
-      );
-      const next = typeof data.nextBodyOffset === "number" ? data.nextBodyOffset : undefined;
-      if (!bool(data.bodyTruncated) || next === undefined || next <= offset) break;
-      offset = next;
+    try {
+      while (guard++ < 250) {
+        const data = await call<Record<string, unknown>>("getMessage", {
+          messageId: id,
+          folderPath,
+          rawSource: true,
+          rawEncoding: "base64",
+          maxBodyChars: 200_000,
+          ...(offset > 0 ? { bodyOffset: offset } : {}),
+        });
+        // The addon wraps free text — the raw source too — in <email-content>
+        // markers; their TAG LETTERS are valid base64 alphabet, so they must be
+        // unwrapped per page before stripping whitespace (learned live).
+        chunks.push(
+          stripContentMarkers(str(data.rawSource ?? data.body)).replace(/\s+/g, ""),
+        );
+        const next = typeof data.nextBodyOffset === "number" ? data.nextBodyOffset : undefined;
+        if (!bool(data.bodyTruncated) || next === undefined || next <= offset) break;
+        offset = next;
+      }
+    } catch (cause) {
+      throw new BackendError(rawSourceFailureText(cause), true);
     }
     let joined = chunks.join("");
     // A trailing group of 1 can only come from a corrupt page — drop it.
@@ -1208,6 +1301,9 @@ export function createRealBackend(): MailBackend {
       } catch {
         throw new BackendError("The sidecar is unreachable from here.", true);
       }
+      if (isAccessLoginResponse(response)) {
+        throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+      }
       if (response.status === 502 || response.status === 503) {
         throw new BackendError("The sidecar cannot reach Thunderbird right now.", true);
       }
@@ -1243,8 +1339,10 @@ export function createRealBackend(): MailBackend {
       // and sanitization stay client-side. Any cache-path failure falls
       // back to the POST proxy below.
       if (useSettingsStore().offlineBodyCache) {
+        // The GET route pins bodyFormat html (see the sidecar's /api/message) —
+        // the cached payload maps with the same requested format.
         const cached = await fetchMessagePayload(folderPath, id);
-        if (cached) return mapDetail(cached);
+        if (cached) return mapDetail(cached, "html");
       }
       // HTML bodies come through raw (bodyIsHtml → bodyFormat "html") so the
       // reader's sanitizer can see remote images for the consent gate — the
@@ -1283,7 +1381,9 @@ export function createRealBackend(): MailBackend {
         const rows = Array.isArray(data?.messages) ? data.messages : [];
         for (const row of rows) {
           if (typeof row === "object" && row !== null && !("error" in row)) {
-            details.push(mapDetail(row as Record<string, unknown>));
+            // requested bodyFormat markdown: a non-HTML body IS the addon's
+            // markdown conversion — map it as markdown (not raw text).
+            details.push(mapDetail(row as Record<string, unknown>, "markdown"));
           }
         }
       }
@@ -1546,6 +1646,9 @@ export function createRealBackend(): MailBackend {
      * entry points (a rolled-back add-on hides them instead of erroring).
      */
     async hasComposeTools(): Promise<boolean> {
+      // Deliberately unclassified: an expired access session answers false
+      // here and self-heals on the next reload — no session banner from a
+      // probe that runs on every boot.
       let response: Response;
       try {
         response = await fetch("/api/tools/list", { method: "POST" });
@@ -1574,6 +1677,9 @@ export function createRealBackend(): MailBackend {
         response = await fetch("/api/tools/list", { method: "POST" });
       } catch {
         throw new BackendError("The sidecar is unreachable from here.", true);
+      }
+      if (isAccessLoginResponse(response)) {
+        throw new BackendError(SESSION_ERROR_TEXT, false, "session");
       }
       const payload = (await response.json().catch(() => null)) as
         | { ok?: boolean; data?: { tools?: Array<{ name?: unknown }> } }
@@ -1698,6 +1804,13 @@ export function createRealBackend(): MailBackend {
 
     async getHealth(): Promise<HealthInfo> {
       const response = await fetch("/api/health");
+      // An expired access session answers the health probe with the login
+      // page — throw the session classification so the status surfaces can
+      // name it (both callers wrap in try/catch). Other failures keep the
+      // honest { ok: false }.
+      if (isAccessLoginResponse(response)) {
+        throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+      }
       if (!response.ok) {
         return { ok: false };
       }
@@ -1710,6 +1823,9 @@ export function createRealBackend(): MailBackend {
     async getCacheSnapshot() {
       try {
         const response = await fetch("/api/cache");
+        if (isAccessLoginResponse(response)) {
+          throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+        }
         const payload = (await response.json()) as {
           ok?: boolean;
           size?: unknown;

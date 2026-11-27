@@ -6,12 +6,29 @@
 import { computed } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import { useMailStore } from "../stores/mail";
-import { useUiStore } from "../stores/ui";
+import { useUiStore, type ActiveView } from "../stores/ui";
+
+/**
+ * The phone's bottom navigation. Review #27: it carries VIEWS only —
+ * the hamburger owns folders, the search field owns search, and the
+ * unread filter lives in the register's Filter disclosure; the duplicate
+ * toggles are gone and the active view is marked. While the reader is
+ * open it becomes the record pager (back/prev/next). Review #28: the
+ * whole bar steps aside while the rail drawer is open (App.vue hides it),
+ * so the drawer's scrim covers everything.
+ */
 
 const ui = useUiStore();
 const mail = useMailStore();
 
 const reading = computed(() => ui.phoneView === "reader");
+
+const views: Array<{ view: ActiveView; icon: "book" | "people" | "calendar" | "gear"; label: string }> = [
+  { view: "mail", icon: "book", label: "Register" },
+  { view: "agenda", icon: "calendar", label: "Agenda" },
+  { view: "contacts", icon: "people", label: "Contacts" },
+  { view: "settings", icon: "gear", label: "Settings" },
+];
 
 /** WP 2.1: Back walks history only when this entry was pushed by opening a
  *  record — otherwise (first entry, external nav) the list is shown in
@@ -20,15 +37,6 @@ function goBack() {
   const state = window.history.state as { viaMessage?: boolean } | null;
   if (state?.viaMessage) window.history.back();
   else ui.backToList();
-}
-
-function focusSearch() {
-  const id = window.matchMedia("(max-width: 767px)").matches ? "talaria-search-phone" : "talaria-search";
-  const input = document.getElementById(id) as HTMLInputElement | null;
-  if (input) {
-    window.scrollTo({ top: 0 });
-    input.focus();
-  }
 }
 </script>
 
@@ -40,7 +48,7 @@ function focusSearch() {
     <template v-if="reading">
       <button
         class="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium"
-        :class="ui.phoneView === 'reader' ? '' : 'text-base-content/55'"
+        :class="ui.phoneView === 'reader' ? '' : 'text-base-content/70'"
         @click="goBack"
       >
         <IconGlyph name="arrow-left" :size="17" />
@@ -64,28 +72,17 @@ function focusSearch() {
       </button>
     </template>
     <template v-else>
+      <!-- review #27: views only, the active one marked -->
       <button
-        class="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium text-base-content/70"
-        @click="ui.toggleRailDrawer()"
-      >
-        <IconGlyph name="menu" :size="17" />
-        Folders
-      </button>
-      <button
-        class="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium text-base-content/70"
-        @click="focusSearch"
-      >
-        <IconGlyph name="search" :size="17" />
-        Search
-      </button>
-      <button
+        v-for="entry in views"
+        :key="entry.view"
         class="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium"
-        :class="mail.unreadOnly ? '' : 'text-base-content/55'"
-        :aria-pressed="mail.unreadOnly"
-        @click="mail.toggleUnreadFilter()"
+        :class="ui.activeView === entry.view ? 'text-primary' : 'text-base-content/70'"
+        :aria-current="ui.activeView === entry.view ? 'page' : undefined"
+        @click="ui.openView(entry.view)"
       >
-        <IconGlyph name="mail" :size="17" />
-        Unread
+        <IconGlyph :name="entry.icon" :size="17" />
+        {{ entry.label }}
       </button>
     </template>
   </nav>

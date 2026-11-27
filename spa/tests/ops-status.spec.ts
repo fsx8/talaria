@@ -35,7 +35,9 @@ describe("feed status (WP 4.7)", () => {
     });
     await wrapper.vm.$nextTick();
     const line = wrapper.find('[data-testid="feed-line"]');
-    expect(line.text()).toBe("live feed: 60 s poll");
+    // review #19: the rail footer speaks plain language — the jargon form
+    // ("live feed: 60 s poll") stays on the store getter as the wire fact
+    expect(line.text()).toBe("New-mail checks run every 60 s");
     expect(line.classes()).not.toContain("text-error");
   });
 
@@ -74,7 +76,7 @@ describe("Settings status block + cache widget (WP 4.7)", () => {
     });
   }
 
-  it("shows the announced cadence in the About status block", async () => {
+  it("shows the announced cadence in the Diagnostics block", async () => {
     const wrapper = mountSettings();
     const mail = useMailStore();
     mail.onMailEvent({
@@ -85,7 +87,8 @@ describe("Settings status block + cache widget (WP 4.7)", () => {
       pollMs: 60_000,
     });
     await wrapper.vm.$nextTick();
-    expect(wrapper.find('[data-testid="feed-status"]').text()).toContain("60 s poll");
+    // review #19: plain language, no "live feed:" label echo
+    expect(wrapper.find('[data-testid="feed-status"]').text()).toContain("every 60 s");
   });
 
   it("shows the degraded feed in the status block", async () => {
@@ -108,6 +111,6 @@ describe("Settings status block + cache widget (WP 4.7)", () => {
     await wrapper.vm.$nextTick();
     await new Promise((r) => setTimeout(r, 0)); // let onMounted's refresh land
     await wrapper.vm.$nextTick();
-    expect(wrapper.find('[data-testid="cache-widget"]').text()).toContain("cached answers: 0");
+    expect(wrapper.find('[data-testid="cache-widget"]').text()).toContain("0 answers");
   });
 });

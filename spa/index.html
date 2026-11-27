@@ -10,6 +10,14 @@
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <!-- iOS standalone (Add to Home Screen): Safari on older iOS ignores the
+         manifest's display member, these metas cover it. Status bar stays
+         "default" — the media-scoped theme-color tints iOS 15+ chrome for
+         both themes, and black-translucent would need safe-area padding on
+         every screen. -->
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Talaria" />
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f2f6fa" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#101825" />
     <script>

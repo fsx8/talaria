@@ -125,7 +125,8 @@ Environment contract (all sidecar env vars documented in
 - **Keyboard-driven** — `j/k` to move, `x` to select, `m` to move, `c` to
   compose, `g`-chords to jump between views and folders, `?` for the map.
 - **Threads** — the conversation renders in the reader (cross-folder via
-  `threadOf`), with per-message SPF/DKIM/DMARC seal pills.
+  `threadOf`); per-message SPF/DKIM/DMARC results read as one quiet
+  "Verified" line with the per-check detail behind a disclosure.
 - **Attachments & export** — per-attachment download and exact `.eml`
   export, extracted client-side from the RFC 822 source; print stylesheet
   for a clean paper record.
@@ -137,6 +138,9 @@ Environment contract (all sidecar env vars documented in
   third-party push service configuration beyond the browser vendors'.
 - **Remote-image consent** — bodies render without remote images; a
   per-message "Load images" consent, with tracking pixels always stripped.
+  A per-sender-domain whitelist can remember a sender ("Always allow from
+  <domain>", Settings → Privacy); tracked pixels from whitelisted senders
+  will load.
 - **Themes & settings** — 37 themes (two Talaria identities + daisyUI
   built-ins) with live switching, density, account-label mode, search
   scope, and privacy defaults on a real settings page.
@@ -144,6 +148,40 @@ Environment contract (all sidecar env vars documented in
   screens; responsive from 3-pane desktop down to stacked phone layout.
 - **Virtualized message list** — smooth on five-digit-folder corpora;
   paginate or load more.
+
+## Install as an app
+
+Chrome (desktop and Android): open Talaria, then use the **Install** offer in
+the address bar or the ⋮ menu (**Install app** / **Add to Home screen**). The
+installed app opens in its own window without browser chrome and gets the
+offline shell, push notifications, and the unread badge. iOS has no install
+menu item — use **Share → Add to Home Screen**; the app then opens standalone.
+
+Updates reach an installed app at its next open or when it returns to the
+foreground: the refreshed service worker activates in the background and the
+app swaps in the new build with a single automatic reload.
+
+The manifest link carries `crossorigin="use-credentials"` on purpose: Chrome
+fetches manifests without cookies by default, so behind a cookie-gating proxy
+such as Cloudflare Access the manifest request would otherwise be redirected
+to the login page and Chrome would never offer install at all.
+
+**Behind such a proxy, know how an expired proxy session presents.** When the
+proxy cookie runs out mid-session, the app does not crash — the precached PWA
+shell keeps rendering your last known register while every live request is
+redirected to the proxy's login page, so the app honestly reports "sidecar
+unreachable" even though the sidecar is fine. (Until the client-side
+session-expiry detection ships, this is indistinguishable from a real outage
+inside the app.) The diagnostic: probe the sidecar on your LAN — if it is
+green while the app says unreachable, the session expired. The remedy: open
+the app in a new tab, sign in through the proxy there, and return — the
+original tab recovers on its own (the live stream reconnects and the next
+request succeeds). A plain reload will not show the login page, because the
+offline shell serves it. The `use-credentials` fix above and this behavior
+are the same gate seen from both sides: credentials must ride the manifest
+request for install to work at all, and an expired session is the price those
+cookies pay for everything else working.
+
 
 ## Security notes
 
@@ -166,7 +204,10 @@ Environment contract (all sidecar env vars documented in
   and their honesty are asserted in the regression harnesses.
 - **Remote images in bodies are stripped by default** (DOMPurify) — no
   tracking pixels on your readers. A per-message "Load images" consent
-  exists; 2×2 tracking pixels are stripped even when you consent.
+  exists; 2×2 tracking pixels are stripped even when you consent. A
+  per-sender-domain whitelist can remember a sender (exact domain match
+  only) — tracked pixels from whitelisted senders will load, so whitelist
+  deliberately.
 - **Push notifications carry an unread count only** — sender and subject
   enrichment is opt-in per subscription (Settings → Privacy), because
   that text is visible on the lock screen before you unlock. Clicking a

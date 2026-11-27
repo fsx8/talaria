@@ -255,6 +255,9 @@ export interface HealthInfo {
   version?: string;
   /** WP 4.7: deployed image tag (Docker ARG → ENV; hidden when absent). */
   imageTag?: string;
+  /** The tools/call path's own observation (outage 2026-11-28): health's
+   *  initialize probe can stay green while the bridge is wedged. */
+  bridge?: { status: "ok" | "down" | "starting"; lastOkAt?: string; lastError?: string; lastErrorAt?: string };
 }
 
 /** A synthetic demo arrival announced by the mock backend. */

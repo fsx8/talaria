@@ -74,10 +74,14 @@ describe("MoveMenu", () => {
   });
 
   it("Escape closes the open panel — keyboard users are never trapped", async () => {
-    const wrapper = mountMenu();
+    // finding 1: Escape is answered by the SHARED v-dismiss directive on
+    // the document (most-recently-opened panel, focus back to the trigger)
+    const wrapper = mountMenu({ attachTo: document.body });
     const details = open(wrapper);
-    await details.trigger("keydown", { key: "Escape" });
+    expect((details.element as HTMLDetailsElement).open).toBe(true);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     await wrapper.vm.$nextTick();
     expect((details.element as HTMLDetailsElement).open).toBe(false);
+    wrapper.unmount();
   });
 });

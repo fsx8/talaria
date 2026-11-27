@@ -63,15 +63,18 @@ import {
 } from './cache.js';
 import { recentQueryArgs } from './recent-query.js';
 import { messageDeepLink } from './folder-token.js';
+import { bridgeStatus } from './bridge-status.js';
 import { buildEnrichedPayload, deltaSearchArgs } from './push-payload.js';
 import {
   coalesceBroadcast,
-  journalHelloFields,
+  helloPayload,
+  helloStateChanged,
   journalProbeCall,
   journalWaitCall,
   parseJournalProbe,
   parseSinceAnswer,
   parseWaitAnswer,
+  pollIntervalFor,
   scopeOverlaps,
   scopesFromChanges,
 } from './journal.js';
@@ -262,6 +265,9 @@ async function rpc(method, params, timeoutMs = RPC_TIMEOUT_MS) {
  * @returns {Promise<{reachable: boolean, port: number|null, serverInfo: Record<string, unknown>|null, error?: string}>}
  */
 let healthCache = { at: 0, value: null };
+/** Last serverInfo.version seen by a successful probe (for the
+ *  hot-update transition log). */
+let healthVersion = null;
 async function probeCommonpost(force = false) {
   const now = Date.now();
   if (!force && healthCache.value && now - healthCache.at < HEALTH_CACHE_MS) {
@@ -275,6 +281,23 @@ async function probeCommonpost(force = false) {
   let value;
   if (r.ok && r.result && typeof r.result === 'object') {
     serverInfo = /** @type {Record<string, unknown>} */ (r.result.serverInfo ?? null);
+    // The addon auto-updates itself and hot-reloads without a Thunderbird
+    // restart (manifest update_url) — pin the moment in the log so an
+    // "unavailable" report can be correlated with a reload window. (The
+    // 0.26.2 → 0.27.1 overnight hop on 2026-11-28 left NO trace: the
+    // reload was faster than the 60 s poll and health only re-read the
+    // version on the next explicit probe.)
+    const prevVersion = typeof healthVersion === 'string' ? healthVersion : null;
+    const nextVersion =
+      serverInfo && typeof (/** @type {any} */ (serverInfo).version) === 'string'
+        ? /** @type {any} */ (serverInfo).version
+        : null;
+    if (prevVersion && nextVersion && prevVersion !== nextVersion) {
+      console.log(
+        `[talaria] addon version changed: ${prevVersion} -> ${nextVersion} (hot update?)`,
+      );
+    }
+    healthVersion = nextVersion;
     value = { reachable: true, port: r.port, serverInfo };
   } else {
     value = { reachable: false, port: null, serverInfo, error: String(r.error ?? 'unreachable') };
@@ -286,6 +309,25 @@ async function probeCommonpost(force = false) {
 /* ------------------------------------------------------------------ */
 /* tools/call response parsing                                         */
 /* ------------------------------------------------------------------ */
+
+/**
+ * The honest text of a tool-level error. The addon's failures arrive as
+ * payloads shaped `{ error: "..." }` (or JSON-RPC `{ message }`) — the
+ * caller gets the addon's own sentence, never a stringified JSON object
+ * (a raw `{"error":...}` dump in a toast is dishonest UX; observed live
+ * 2026-11-26 with `getMessage rawSource` on an IMAP message whose offline
+ * copy was missing).
+ * @param {unknown} error
+ * @returns {string | null}
+ */
+function toolErrorText(error) {
+  if (typeof error === 'string') return error;
+  if (error && typeof error === 'object') {
+    const text = /** @type {any} */ (error).message ?? /** @type {any} */ (error).error;
+    if (typeof text === 'string' && text.trim()) return text.trim();
+  }
+  return null;
+}
 
 /**
  * One proxied tool call, parsed: the data payload or a thrown Error whose
@@ -302,24 +344,28 @@ async function callToolData(name, args) {
   // append is still in flight. Aborting earlier risks leaving the
   // addon's compose queue stuck (observed 2026-11-24). listFolders with
   // refresh:true fetches the folder from the IMAP server (the addon
-  // waits up to 20 s) — 30 s keeps the failover walk alive.
+  // waits up to 20 s) — 30 s keeps the failover walk alive. Reads of a
+  // large message's raw source get the write tier's window too: the
+  // attachment download/preview path pages `getMessage rawSource`, and a
+  // 25 MB offline copy must not die mid-pages on the 20 s default
+  // (owner-reported PDF download failure, 2026-11-26).
   const timeoutMs =
     name === 'saveDraft' || name === 'updateMessage'
       ? 90_000
-      : name === 'listFolders' && args?.refresh
-        ? 30_000
-        : RPC_TIMEOUT_MS;
+      : name === 'getMessage' && args?.rawSource
+        ? 90_000
+        : name === 'listFolders' && args?.refresh
+          ? 30_000
+          : RPC_TIMEOUT_MS;
   const r = await rpc('tools/call', { name, arguments: args }, timeoutMs);
   if (!r.ok) {
-    const err = new Error(r.error?.message ?? String(r.error ?? `${name} failed`));
+    const err = new Error(toolErrorText(r.error) ?? `${name} failed`);
     /** @type {any} */ (err).kind = r.kind;
     throw err;
   }
   const parsed = parseToolResult(r.result);
   if (!parsed.ok) {
-    const err = new Error(
-      JSON.stringify(parsed.error)?.slice(0, 300) ?? `${name} returned an unusable payload`,
-    );
+    const err = new Error(toolErrorText(parsed.error) ?? `${name} returned an unusable payload`);
     /** @type {any} */ (err).kind = 'rpc'; // tool-level: keep the 200 ok:false envelope
     throw err;
   }
@@ -406,6 +452,9 @@ function tryExtractJson(s) {
 const sseClients = new Set();
 let lastUnread = null; // first observation only sets the baseline
 let lastPollError = null;
+/** When lastPollError was observed — pairs with lastPollAt (the last
+ *  SUCCESS) in /api/health's bridge status (outage-2026-11-28). */
+let lastPollErrorAt = null;
 /** WP 4.3: when the previous poll observed its count — the delta search's
  *  new-since bound. */
 let lastPollAt = 0;
@@ -430,12 +479,54 @@ const journal = {
 };
 
 let pollTimer = null;
+/** The ACTIVE poll interval (60 s poll mode, or the journal's 5 min
+ *  reconciliation tick) — what the hello reports and what a hello-state
+ *  broadcast compares against. The constant lied when the journal demoted
+ *  the poll: clients showed "live feed: 60 s poll" for a 5 min cadence. */
+let activePollMs = SSE_POLL_MS;
 
 /** (Re)start the unread poll at `ms` — 60 s in poll mode, a 5 min
- *  reconciliation tick once the journal is live. */
+ *  reconciliation tick once the journal is live. Connected clients hear
+ *  about the move through the hello-state broadcast (below). */
 function startPollTimer(ms) {
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(pollUnread, ms);
+  const previous = activePollMs;
+  activePollMs = ms;
+  if (
+    sseClients.size > 0 &&
+    helloStateChanged(
+      { pollMs: previous, pollError: lastPollError },
+      { pollMs: ms, pollError: lastPollError },
+    )
+  ) {
+    broadcastHelloState();
+  }
+}
+
+/**
+ * Push the current hello payload to every connected client — the same
+ * shape the connect-time hello carries, so a pollError transition (or a
+ * poll-interval move) reaches live clients instead of only the next
+ * reconnect. Only called on real transitions (helloStateChanged gates the
+ * callers): a quiet feed never sees extra events.
+ */
+function broadcastHelloState() {
+  const payload = helloPayload({
+    unread: lastUnread,
+    pollMs: activePollMs,
+    heartbeatMs: SSE_HEARTBEAT_MS,
+    pollError: lastPollError,
+    ts: new Date().toISOString(),
+    journalState: journal.state,
+  });
+  for (const res of sseClients) {
+    try {
+      sseSend(res, 'hello', payload);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
 }
 
 /**
@@ -478,10 +569,10 @@ function setJournalState(state, token, reason) {
   journal.failures = 0;
   console.log(`[talaria] journal ${state}${journal.token ? ' (token acquired)' : ''}: ${reason}`);
   if (state === 'live') {
-    startPollTimer(JOURNAL_RECONCILE_MS);
+    startPollTimer(pollIntervalFor(state, SSE_POLL_MS, JOURNAL_RECONCILE_MS));
     if (!journal.loopRunning) void journalListenerLoop();
   } else {
-    startPollTimer(SSE_POLL_MS);
+    startPollTimer(pollIntervalFor(state, SSE_POLL_MS, JOURNAL_RECONCILE_MS));
     if (state === 'down' && !journal.probeTimer) {
       // Low-floor retry: the addon may simply not be up yet at boot.
       // Resetting to 'unprobed' lets the next probe's outcome transition
@@ -677,7 +768,13 @@ async function pollUnread(changed = null) {
           : null;
     if (count === null)
       throw new Error(`unexpected poll payload: ${JSON.stringify(d).slice(0, 200)}`);
+    const errorCleared = helloStateChanged(
+      { pollMs: activePollMs, pollError: lastPollError },
+      { pollMs: activePollMs, pollError: null },
+    );
     lastPollError = null;
+    lastPollErrorAt = null;
+    if (errorCleared) broadcastHelloState(); // recovered — tell the live clients
     const now = Date.now();
     if (lastUnread === null) {
       lastUnread = count; // baseline, no event
@@ -705,8 +802,14 @@ async function pollUnread(changed = null) {
       lastPollAt = now;
     }
   } catch (err) {
+    const degraded = helloStateChanged(
+      { pollMs: activePollMs, pollError: lastPollError },
+      { pollMs: activePollMs, pollError: String(err?.message ?? err) },
+    );
     lastPollError = String(err?.message ?? err);
+    lastPollErrorAt = Date.now();
     console.warn(`[talaria] poll failed: ${lastPollError}`);
+    if (degraded) broadcastHelloState(); // degraded — tell the live clients
   }
 }
 
@@ -809,10 +912,19 @@ async function serveStatic(req, reply) {
   }
   if (!statSyncSafe(target)) return reply.code(404).send('not found');
 
+  // sw.js must ALWAYS be revalidated: browsers discover service worker
+  // updates by refetching the script, so a freshable cached copy delays
+  // every update by its whole freshness window (Safari clamps rechecks to
+  // the HTTP TTL). index.html is the precache fallback and gets no-cache
+  // too; hashed assets keep their max-age.
+  const basename = path.basename(target).toLowerCase();
   return reply
     .code(200)
     .header('content-type', MIME[ext] ?? 'application/octet-stream')
-    .header('cache-control', ext === '.html' ? 'no-cache' : 'public, max-age=3600')
+    .header(
+      'cache-control',
+      basename === 'sw.js' || ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+    )
     .send(createReadStream(target));
 }
 
@@ -841,6 +953,18 @@ app.get('/api/health', async () => healthPayload(await probeCommonpost()));
 /**
  * The WP 4.7 health answer: liveness + the commonpost probe, plus the
  * sidecar version and image tag when known (Settings About reads them).
+ * `bridge` is the tools/call path's status derived from the SSE poller's
+ * own observations (outage-2026-11-28): the initialize probe above can
+ * stay green while tools/call is wedged — the split-brain that made the
+ * documented post-jam windows unreadable ("health green, register 502").
+ *
+ * Scope note (outage layer 4, same day): `bridge` detects BRIDGE death
+ * only. An expired Cloudflare Access session never reaches these routes —
+ * Access answers 302 → its login page at the edge, before the tunnel — so
+ * the sidecar cannot see session death, let alone report it. A
+ * `text/html` login answer observed by the SPA is the client-observable
+ * signature (spec: docs/local/spa-spec-session-expiry.md); the remedy is
+ * a fresh tab, not this endpoint.
  * Absent fields stay absent — the SPA hides what the sidecar doesn't say.
  * @param {{reachable: boolean, port: number|null, serverInfo: Record<string, unknown>|null, error?: string}} commonpost
  */
@@ -848,6 +972,12 @@ function healthPayload(commonpost) {
   return {
     ok: true,
     commonpost,
+    bridge: bridgeStatus({
+      pollMs: activePollMs,
+      lastOkAt: lastPollAt > 0 ? lastPollAt : null,
+      lastError: lastPollError,
+      lastErrorAt: lastPollErrorAt,
+    }),
     uptime: process.uptime(),
     ...(SIDECAR_VERSION ? { version: SIDECAR_VERSION } : {}),
     ...(IMAGE_TAG ? { imageTag: IMAGE_TAG } : {}),
@@ -884,9 +1014,12 @@ app.post('/api/tools/call', async (req, reply) => {
     // listFolders with refresh:true ALSO bypasses the cache: its whole job
     // is pulling new mail — a cached answer (two Sync-now within one TTL
     // window) would silently do nothing.
-    const { value } =
+    const meta =
       body.name === 'listFolders' && args?.refresh
-        ? { value: await callToolData(body.name, args) }
+        ? await (async () => {
+            const value = await callToolData(body.name, args);
+            return { value, at: Date.now(), stale: false };
+          })()
         : await cachedCallMeta(body.name, args, () => callToolData(body.name, args));
     // W1 organize (Round 3): a successful write changes what the read
     // caches hold (moves change search results + folder tallies, folder
@@ -897,7 +1030,15 @@ app.post('/api/tools/call', async (req, reply) => {
     if (WRITE_TOOLS.has(body.name) || (body.name === 'listFolders' && args?.refresh)) {
       flushAfterWrite();
     }
-    return reply.send({ ok: true, data: value });
+    // Outage-2026-11-28: a degraded (`stale: true`) answer rides with its
+    // fetch time so clients can say "as of <time>" instead of silently
+    // aging the register. Absent when fresh — the envelope stays
+    // byte-compatible for every client that ignores unknown fields.
+    return reply.send({
+      ok: true,
+      data: meta.value,
+      ...(meta.stale ? { stale: true, dataAsOf: new Date(meta.at).toISOString() } : {}),
+    });
   } catch (err) {
     const kind = /** @type {any} */ (err)?.kind;
     const code = kind === 'rpc' ? 200 : 502; // tool-level failure is a valid proxied answer
@@ -939,6 +1080,10 @@ app.get('/api/bootstrap', async (req, reply) => {
       recent: recent.value,
       unread: lastUnread,
       generatedAt: new Date(oldest).toISOString(),
+      // Outage-2026-11-28: true when ANY ingredient is a degraded last-good
+      // answer (bridge was unreachable at assembly time). The SPA follow-up
+      // surfaces it next to the feed-degraded rail line.
+      ...(accounts.stale || folders.stale || recent.stale ? { stale: true } : {}),
     };
   } catch (err) {
     return reply.code(502).send({ ok: false, error: err?.message ?? String(err) });
@@ -981,11 +1126,16 @@ app.get('/api/message', async (req, reply) => {
   };
   try {
     const value = await callToolData('getMessage', args);
-    return reply.header('cache-control', 'public, max-age=1209600').send({ ok: true, data: value });
+    return reply
+      .header('cache-control', 'private, max-age=1209600')
+      .send({ ok: true, data: value });
   } catch (err) {
-    const kind = /** @type {any} */ (err)?.kind;
-    const code = kind === 'rpc' ? 200 : 502; // tool-level failure is a valid answer
-    return reply.code(code).send({ ok: false, error: err?.message ?? String(err) });
+    // Non-2xx on ANY failure: the SPA's workbox runtime cache (CacheFirst,
+    // cacheableResponse statuses [200]) must never store an error answer —
+    // a transient tool failure answered as 200 {ok:false} would be cached
+    // until LRU eviction and the record would lose its offline replay. The
+    // JSON body stays so the SPA's error surface keeps its message.
+    return reply.code(502).send({ ok: false, error: err?.message ?? String(err) });
   }
 });
 
@@ -999,16 +1149,18 @@ app.get('/events', (req, reply) => {
     'x-accel-buffering': 'no',
   });
   res.write('retry: 5000\n\n');
-  sseSend(res, 'hello', {
-    unread: lastUnread,
-    pollMs: SSE_POLL_MS,
-    heartbeatMs: SSE_HEARTBEAT_MS,
-    pollError: lastPollError,
-    ts: new Date().toISOString(),
-    // WP 4.1: present ONLY when the journal is live — the fallback hello
-    // is byte-identical to the pre-journal one.
-    ...journalHelloFields(journal.state),
-  });
+  sseSend(
+    res,
+    'hello',
+    helloPayload({
+      unread: lastUnread,
+      pollMs: activePollMs, // the ACTIVE interval — 60 s poll or the journal's tick
+      heartbeatMs: SSE_HEARTBEAT_MS,
+      pollError: lastPollError,
+      ts: new Date().toISOString(),
+      journalState: journal.state,
+    }),
+  );
   sseClients.add(res);
   req.raw.on('close', () => sseClients.delete(res));
 });

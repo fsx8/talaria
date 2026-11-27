@@ -5,6 +5,7 @@
 import { defineStore } from "pinia";
 import { getBackend } from "../api";
 import type { Account, BootstrapData, Folder } from "../api/types";
+import { sortFolders } from "../composables/folderOrder";
 import { tokenMapFromFolders } from "../composables/links";
 import { useMailStore } from "./mail";
 import { useSettingsStore } from "./settings";
@@ -50,6 +51,13 @@ export const useAccountsStore = defineStore("accounts", {
   getters: {
     selectedAccount(state): Account | null {
       return state.accounts.find((a) => a.id === state.selectedAccountId) ?? null;
+    },
+    /** The account's inbox folder — its DEFAULT view (owner feedback
+     *  item 1: selecting an account scopes the register to the inbox,
+     *  not to All mail). Null when the account carries none. */
+    inboxOfAccount(state): ((accountId: string) => Folder | null) {
+      return (accountId: string): Folder | null =>
+        (state.foldersByAccount[accountId] ?? []).find((f) => f.kind === "inbox") ?? null;
     },
     /** Accounts that pass the per-account visibility filter (Stage 2). */
     visibleAccounts(state): Account[] {
@@ -140,9 +148,10 @@ export const useAccountsStore = defineStore("accounts", {
       return addresses;
     },
     folders(state): Folder[] {
-      return state.selectedAccountId
-        ? (state.foldersByAccount[state.selectedAccountId] ?? [])
-        : [];
+      if (!state.selectedAccountId) return [];
+      // Item 2: classic order — specials first, custom alphabetically,
+      // junk/trash last. One comparator for the rail and the move picker.
+      return sortFolders(state.foldersByAccount[state.selectedAccountId] ?? []);
     },
     /** Unread across every non-trash/junk folder of every visible account. */
     registerUnread(state): number {
@@ -175,16 +184,22 @@ export const useAccountsStore = defineStore("accounts", {
     /** The selected account's folders with collapsed branches cut (WP 3.3).
      *  Children of a collapsed path drop out; the path itself stays so the
      *  chevron can reopen it. */
+    /** The selected account's folders with collapsed branches cut (WP 3.3).
+     *  Children of a collapsed path drop out; the path itself stays so the
+     *  chevron can reopen it. Ordered by the classic comparator (item 2) —
+     *  the Discarded kinds no longer carry their own section (item 4);
+     *  they land at the list's bottom as ordinary, muted rows. */
     visibleFolders(state): Folder[] {
       const folders = state.selectedAccountId
         ? (state.foldersByAccount[state.selectedAccountId] ?? [])
         : [];
-      return folders.filter((folder) => {
+      const kept = folders.filter((folder) => {
         for (const collapsed of state.collapsedPaths) {
           if (folder.path.startsWith(`${collapsed}/`)) return false;
         }
         return true;
       });
+      return sortFolders(kept);
     },
     /** WP 2.1: token → folder URI over every known folder. Reactive —
      *  rebuilt on boot and after every loadFolders without extra wiring. */
@@ -221,6 +236,8 @@ export const useAccountsStore = defineStore("accounts", {
         }
       } catch (cause) {
         this.error = cause instanceof Error ? cause.message : "Loading the accounts failed.";
+        const { isSessionExpiredError, useConnectionStore } = await import("./connection");
+        if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
       } finally {
         this.loading = false;
       }
@@ -268,15 +285,24 @@ export const useAccountsStore = defineStore("accounts", {
     async selectAccount(id: string) {
       if (this.selectedAccountId === id) return;
       this.selectedAccountId = id;
-      this.scopeFolder = null;
-      // WP 2.1: account selection clears the scope — the URL follows (the
-      // scheme has no account segment; All mail is what the register shows).
+      // Item 1: an account's DEFAULT view is its inbox — the register
+      // scopes there (All mail stays reachable as its own row). The URL
+      // follows: the scope rides the /f/<token> folder route, so a
+      // reload restores account + inbox exactly.
+      const inbox = this.inboxOfAccount(id);
+      this.scopeFolder = inbox ? inbox.path : null;
       useUiStore().syncRoute("push", { messageId: undefined, viaMessage: undefined });
       await useMailStore().refresh();
     },
 
     async selectScope(scope: "all" | string) {
       this.scopeFolder = scope === "all" ? null : scope;
+      // Item 1: a scope into another account's folder tree selects that
+      // account (the rail's tree follows the register's scope).
+      if (this.scopeFolder) {
+        const owner = this.accountOfFolder(this.scopeFolder);
+        if (owner && owner !== this.selectedAccountId) this.selectedAccountId = owner;
+      }
       // WP 2.1: the scope rides the URL as a folder token.
       useUiStore().syncRoute("push", { messageId: undefined, viaMessage: undefined });
       await useMailStore().refresh();

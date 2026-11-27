@@ -3,6 +3,7 @@ import {
   MESSAGE_BODY_CACHE_CAP,
   messageCacheUrl,
   planBodyEvictions,
+  planBodyPurge,
   urlsForMessageIds,
 } from "../src/api/body-cache";
 
@@ -67,5 +68,48 @@ describe("urlsForMessageIds (WP 4.5, stale-after-move/delete)", () => {
   it("an empty id list evicts nothing", () => {
     expect(urlsForMessageIds(cached, [])).toEqual([]);
     expect(urlsForMessageIds([], ["m-1"])).toEqual([]);
+  });
+});
+
+describe("planBodyPurge (review fix: the consent gap)", () => {
+  it("the offline opt-in OFF purges EVERY cached body — the toggle's promise must hold for entries earlier sessions cached", () => {
+    const urls = [messageCacheUrl("f/INBOX", "m-1"), messageCacheUrl("f/INBOX", "m-2", 7)];
+    expect(planBodyPurge(urls)).toEqual(urls);
+    expect(planBodyPurge([])).toEqual([]);
+  });
+
+  it("turning the toggle off clears the store's cache (mocked Cache API)", async () => {
+    const deleted: string[] = [];
+    const stored = new Set<string>();
+    for (const u of [messageCacheUrl("f/INBOX", "m-9"), messageCacheUrl("f/Sent", "m-10")]) {
+      stored.add(new Request(u).url); // Cache.keys() answers absolute request urls
+    }
+    const cache = {
+      keys: async () => [...stored].map((u) => new Request(u)),
+      delete: async (url: string) => {
+        deleted.push(url);
+        stored.delete(url);
+        return true;
+      },
+      match: async () => undefined,
+      put: async () => undefined,
+    };
+    ;(globalThis as Record<string, unknown>).caches = {
+      open: async () => cache,
+    };
+    try {
+      const { useSettingsStore } = await import("../src/stores/settings");
+      const { createPinia, setActivePinia } = await import("pinia");
+      setActivePinia(createPinia());
+      localStorage.clear();
+      const settings = useSettingsStore();
+      settings.setOfflineBodyCache(true);
+      settings.setOfflineBodyCache(false); // the disable must purge
+      await new Promise((r) => setTimeout(r, 0)); // the purge is fire-and-forget
+      expect(deleted).toHaveLength(2);
+      expect(stored.size).toBe(0);
+    } finally {
+      delete (globalThis as Record<string, unknown>).caches;
+    }
   });
 });

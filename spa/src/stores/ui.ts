@@ -151,6 +151,12 @@ export const useUiStore = defineStore("ui", {
       const qChanged = targetQ !== mail.searchText;
       if (scopeChanged) accounts.scopeFolder = targetScope;
       if (qChanged) mail.searchText = targetQ;
+      // Item 1: a resolved scope implies its owning account — a reload
+      // of /f/<inbox-token> restores the rail tree to that account.
+      if (targetScope) {
+        const owner = accounts.accountOfFolder(targetScope);
+        if (owner && owner !== accounts.selectedAccountId) accounts.selectedAccountId = owner;
+      }
       const targetMessage = state.messageId ?? null;
       if (!targetMessage && mail.selectedId) mail.clearSelection();
       this.phoneView = targetMessage ? "reader" : "list";

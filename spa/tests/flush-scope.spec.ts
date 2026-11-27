@@ -65,24 +65,29 @@ describe("flushWhere (WP 4.2, eviction)", () => {
     await cachedCall("getRecentMessages", { maxResults: 50, fields: ["date"] }, async () => ({}));
   });
 
-  it("evicts only the overlapping scoped keys", async () => {
+  it("marks only the overlapping scoped keys (outage-2026-11-28: flushes keep last-good values)", async () => {
     flushWhere("searchMessages", (args) => scopeOverlaps(args, CHANGED));
     const snapshot = cacheSnapshot();
-    const searches = snapshot.entries.filter((e) => e.tool === "searchMessages").length;
-    // The Sent key and the other-account key survive; the inbox key is gone.
-    expect(searches).toBe(2);
+    const searches = snapshot.entries.filter((e) => e.tool === "searchMessages");
+    // All three entries remain in the store — a flush MARKS instead of
+    // deleting now, so a bridge-down window can serve the last good value.
+    expect(searches.length).toBe(3);
+    // …but only the overlapping key is marked stale.
+    expect(searches.filter((e) => e.stale).length).toBe(1);
     const inbox = await cachedCallMeta(
       "searchMessages",
       { query: "", folderPath: "imap://ada@mail.example/INBOX" },
       async () => ({}),
     );
-    expect(inbox.cached).toBe(false); // re-fetched: the stale entry was dropped
+    expect(inbox.cached).toBe(false); // refreshed synchronously on access
+    expect(inbox.stale).toBe(false); // the marked value did NOT survive as the answer
     const sent = await cachedCallMeta(
       "searchMessages",
       { query: "", folderPath: "imap://ada@mail.example/Sent" },
       async () => ({}),
     );
     expect(sent.cached).toBe(true); // untouched by the inbox change
+    expect(sent.stale).toBe(false);
   });
 
   it("the global digest key flushes on any scoped change", async () => {
@@ -97,7 +102,10 @@ describe("flushWhere (WP 4.2, eviction)", () => {
 
   it("an unknown scope degrades to the whole-tool flush (today's behavior)", async () => {
     flushWhere("searchMessages", (args) => scopeOverlaps(args, []));
-    expect(cacheSnapshot().entries.filter((e) => e.tool === "searchMessages").length).toBe(0);
+    const searches = cacheSnapshot().entries.filter((e) => e.tool === "searchMessages");
+    // Every entry marked (stale), none deleted — see cache-stale.spec.ts.
+    expect(searches.length).toBe(3);
+    expect(searches.every((e) => e.stale)).toBe(true);
   });
 
   it("a throwing predicate keeps entries (fail conservative)", async () => {
