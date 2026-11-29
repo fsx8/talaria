@@ -3,55 +3,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
-import { useUiStore } from "../stores/ui";
+import { vDismiss } from "../composables/dismiss";
 
 /**
  * WP 2.13: the search operator cheat-sheet — a quiet popover beside the
  * search field (desktop and phone rows). No store, static copy: the five
  * operators, AND-match, quoted phrases, and the agate pointer at the
- * Search-scope setting. Dropdown behavior (review fix: a <details> that
- * never dismissed survived view changes and sat over Settings' theme
- * picker): Escape closes and hands focus back to the trigger, an outside
- * pointerdown closes, and a view change closes — the MoveMenu pattern.
+ * Search-scope setting. Dismissal (review fix + finding 1: a <details>
+ * that never dismissed survived view changes and sat over Settings' theme
+ * picker) is the shared v-dismiss contract: Escape closes and hands focus
+ * back to the trigger, an outside pointerdown closes, and a view or scope
+ * change closes.
  */
-
-const root = ref<HTMLDetailsElement | null>(null);
-const trigger = ref<HTMLElement | null>(null);
-
-function close() {
-  if (!root.value?.open) return;
-  root.value.removeAttribute("open");
-  trigger.value?.focus();
-}
-
-function onKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape" && root.value?.open) {
-    event.preventDefault();
-    event.stopPropagation();
-    close();
-  }
-}
-
-/** Any pointerdown outside the popover closes it (capture phase, so the
- *  click still lands where it was meant — e.g. the theme picker). */
-function onDocumentPointerdown(event: PointerEvent) {
-  if (!root.value?.open) return;
-  const target = event.target as HTMLElement | null;
-  if (target && root.value.contains(target)) return;
-  root.value.removeAttribute("open");
-}
-
-// A view change (rail switcher, gear) must not leave the popover floating
-// over the new view's content.
-watch(
-  () => useUiStore().activeView,
-  () => root.value?.removeAttribute("open"),
-);
-
-onMounted(() => document.addEventListener("pointerdown", onDocumentPointerdown, true));
-onBeforeUnmount(() => document.removeEventListener("pointerdown", onDocumentPointerdown, true));
 
 const operators: Array<{ syntax: string; text: string }> = [
   { syntax: "from:", text: "Filed by a sender — from:mareike or from:\"Full Name\"" },
@@ -64,9 +28,8 @@ const operators: Array<{ syntax: string; text: string }> = [
 
 <template>
   <details
-    ref="root"
+    v-dismiss
     class="dropdown dropdown-end flex-none"
-    @keydown="onKeydown"
   >
     <summary
       ref="trigger"

@@ -128,6 +128,24 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
 
 ## Known gotchas (verified — don't rediscover)
 
+- **This provider's IMAP round-trips can exceed 10 minutes under load**
+  (observed 2026-11-27/28: moves, flag writes and draft appends all
+  affected; the addon answers "accepted" while the server applies late).
+  Consequences: real-mode harnesses must poll server truth (count deltas,
+  folder searches) instead of sleeping fixed naps, and tolerate the
+  raced-completion error ("No matching messages found" = the first write
+  landed between poll and retry). w1-check's seed and unread-restore do
+  this; expect long runtimes on bad days and re-run later rather than
+  loosening assertions.
+- **Product gap (follow-up): after an IMAP move, a reader sheet holding
+  the moved mail keeps the PRE-MOVE identity** — a toolbar flag write
+  from that sheet is "accepted" against the dead copy while the live
+  INBOX copy stays unchanged (verified live 2026-11-28: the same write
+  applied instantly via the API). Fix direction: on the move settle,
+  re-point a selected reader to the moved mail's new id (the settle pass
+  knows it), or close the sheet. Until then, users moving an open mail
+  should expect reader flag writes to need a re-open.
+
 - **No change feed** in the addon: SSE is 60 s poll-based. The change
   journal (`getChangesSince`/`waitForNewMail`, MIT, from
   StefanoSalsano/thunderbird-mcp-rag) is the planned upgrade — port it
@@ -138,27 +156,92 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
   IMAP** (upstream: commonpost/thunderbird-mcp#233; reply verified live
   2026-11-24 on a freshly restarted Thunderbird) and the hang **wedges
   TB's whole compose service** — even plain `saveDraft` stops answering
-  until TB restarts. v0.26.2 (2026-11-25, live here) only mitigates:
-  timed-out saves abort instead of ghosting, errors name the folder —
-  the add-on still cannot free the stuck connection. **Observed live
-  2026-11-26:** after a >90 s in-flight draft save was orphaned, the
-  addon's JSON-RPC server vanished from the whole failover range
-  (8780–8789) for several minutes while `/api/health` stayed green,
-  then self-recovered without a restart — read a green health check as
-  "the MCP channel is alive", never as "the write path is alive"; and
-  never abandon an in-flight save (the harnesses poll instead of
-  crashing for exactly this reason). Talaria composes
-  reply AND forward drafts client-side via `saveDraft` (quotes in the
-  editor), and the sidecar refuses both tools outright (guard at
-  `sidecar/src/index.js` ~line 599) so no path can re-trigger the wedge.
-  Do not call them. WP 7.4 lifts the guard only after a version actually
-  closing #233 ships and passes the live probe-then-adopt check.
+  until TB restarts. 0.26.2's bridge-version guard mitigates: timed-out
+  saves abort instead of ghosting, errors name the folder — the add-on
+  still cannot free the stuck connection, and **#233 is still open as of
+  0.27.1** (checked 2026-11-28: no compose fix in 0.26.3/0.27.0/0.27.1;
+  the bridge stays 0.20.0, so the sidecar's bridge header remains
+  correct). **Observed live 2026-11-26:** after a >90 s in-flight draft
+  save was orphaned, the addon's JSON-RPC server vanished from the whole
+  failover range (8780–8789) for several minutes while `/api/health`
+  stayed green, then self-recovered without a restart — health now
+  separates the layers (`commonpost` = the initialize probe, `bridge` =
+  the tools/call status derived from the SSE poller's own observation;
+  the 2026-11-28 drill reproduced the split state and it reports
+  honestly: initialize green + bridge down), and never abandon an
+  in-flight save (the harnesses poll instead of crashing for exactly
+  this reason). Talaria composes reply AND forward drafts client-side
+  via `saveDraft` (quotes in the editor), and the sidecar refuses both
+  tools outright (guard at `sidecar/src/index.js` ~line 990) so no path
+  can re-trigger the wedge. Do not call them. WP 7.4 lifts the guard
+  only after a version actually closing #233 ships and passes the live
+  probe-then-adopt check.
 - **The addon auto-updates itself** (manifest `update_url` →
   commonpost.github.io/thunderbird-mcp/updates.json): new releases
   hot-land in the profile and reload without a Thunderbird restart —
-  observed 2026-11-26, 0.26.1 → 0.26.2 while running. After any addon
-  release, re-check `/api/health` `serverInfo.version` and re-run the
-  real harness line; do not assume the pinned version from an old note.
+  observed 2026-11-26, 0.26.1 → 0.26.2 while running, and again
+  2026-11-28, 0.26.2 → 0.27.1 overnight with no trace in the sidecar log
+  (the reload outran the 60 s poll). After any addon release, re-check
+  `/api/health` `serverInfo.version` and re-run the real harness line; do
+  not assume the pinned version from an old note. Note that
+  `ExtensionSettings force_installed` in TB enterprise policies pins the
+  INSTALL SOURCE, not the version — the update_url wins while TB runs;
+  holding a version needs the `Preferences` policy locking
+  `extensions.update.enabled=false` (staged on the deployment host
+  2026-11-28; see docs/local/outage-2026-11-28.md for the recipe).
+- **Behind a cookie-gating proxy (Cloudflare Access), an expired proxy
+  session looks exactly like an outage** (verified live 2026-11-28): the
+  SPA fetches to `/api/*` get `302 → < Access login page >`; fetch follows
+  it, the JSON parse fails on the login HTML, and every live surface
+  reports "unreachable" while LAN probes of the same sidecar are green.
+  Worse, the PWA precache + NavigationRoute serves a reload from cache, so
+  the login page never appears — the shell masks the expiry. The sidecar
+  CANNOT see this layer (Access blocks at the edge); the only witness is
+  the tab. The client-side detection (JSON endpoints answering `text/html`
+  → a distinct session-expiry error + honest banner copy with the
+  open-a-new-tab remedy) is specced in
+  `docs/local/spa-spec-session-expiry.md` (local-only); until it ships,
+  the diagnostic is: LAN sidecar green + in-tab `/api/*` response is HTML
+  → expired proxy session, remedy = re-auth in a new tab (the old tab
+  self-heals via SSE reconnect + next successful call). Interplay note:
+  the `crossorigin="use-credentials"` manifest fix and this detection
+  touch the same gate from opposite directions — credentials must ride
+  the manifest request for install to work, and the app must NAME it when
+  the session those cookies buy runs out. Both needed.
+- **Availability triage order for "Talaria is down" reports** (the
+  2026-11-28 morning report was an expired Access session — the full
+  timeline + evidence lives in `docs/local/outage-2026-11-28.md`): (1)
+  did ANY request reach the origin? (`docker logs talaria` access lines —
+  that morning had zero origin traffic all day), (2) is the tunnel alive?
+  (cloudflared: sibling hostnames passing = connector fine), (3) sidecar
+  uptime/RestartCount, (4) `poll failed` lines vs health `bridge.status`.
+  The layers are independent; from a phone, an expired Access session, a
+  Cloudflare edge incident and dead cellular all look identical, and the
+  origin is the only witness that can rule itself out. During a real
+  bridge-down window, cached reads now keep answering (`stale: true` +
+  `dataAsOf` on the envelope, 15 min cap via `TALARIA_MAX_STALE_MS`)
+  while cold keys 502 honestly — tool-level errors are never masked by
+  stale data.
+- **The policy pin recipe (durable addon version across restarts)**: any
+  addon release that must survive a TB restart needs BOTH
+  `/config/commonpost-<ver>.xpi` placed in the TB volume (sha256-verify
+  against the manifest's `update_hash` AND the GitHub release asset
+  digest — 0.27.1: `49958139…0317`) AND the `install_url` in
+  `/config/policies/policies.json` switched (keep the previous `.bak`;
+  the 0.26.2 rollback file is still in place). Current pin: **0.27.1**,
+  staged 2026-11-28; it applies at the next owner-approved TB restart
+  (the running profile already hot-landed 0.27.1, so that restart should
+  be a fast same-version boot — allow ~2.5 min if TB treats the policy
+  install as fresh).
+- **The 0.27.x problem-report feature is NOT on the tools/list surface**
+  (verified live 2026-11-28 against the running 0.27.1): the addon
+  registers `reportProblem` (in-memory report the user opens as a
+  prefilled GitHub issue — nothing is sent by the call), but keeps it off
+  the MCP surface (`group: "system"` in its registration) — tools/list
+  stayed at **25** before and after the 0.26.2 → 0.27.1 hot update, and
+  reportProblem is absent from the answer even though it is NOT in the
+  profile's disabledTools list. Do not expect it via the sidecar; and do
+  not hard-code the tool count in harnesses regardless.
 - **Addon is stateless**: `initialize` does not gate `tools/call`; treat
   `success:true` as "accepted", never durable — read back before trusting
   (IMAP moves settle async under new message ids; drafts APPEND slowly,

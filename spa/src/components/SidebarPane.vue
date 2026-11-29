@@ -3,11 +3,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { getBackend } from "../api";
 import type { HealthInfo } from "../api";
 import type { Folder } from "../api/types";
 import AgendaWidget from "./AgendaWidget.vue";
+import AccountIcon from "./AccountIcon.vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
 import { MOVABLE_KINDS } from "../composables/moveTargets";
@@ -17,6 +18,7 @@ import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
 import { useToastStore } from "../stores/toast";
 import { useSettingsStore } from "../stores/settings";
+import { isSessionExpiredError, useConnectionStore } from "../stores/connection";
 import { useUiStore, type ActiveView } from "../stores/ui";
 import type { MessageRef } from "../api";
 
@@ -39,7 +41,7 @@ const healthChecking = ref(false);
 
 /* The rail's boot pending state (delayed per the vocabulary): while the
  * accounts + folders walks run, the tree renders skeleton rows that mirror
- * its real rhythm — chip + line for accounts, indent + icon + line for
+ * its real rhythm — mark + line for accounts, indent + icon + line for
  * folders. A fast sidecar never flickers it. */
 const railPending = useDelayedFlag(() => accounts.loading && accounts.accounts.length === 0);
 
@@ -47,7 +49,11 @@ async function checkHealth() {
   healthChecking.value = true;
   try {
     health.value = await getBackend().getHealth();
-  } catch {
+  } catch (cause) {
+    // An expired access session answers the health probe with the login
+    // page (outage 2026-11-28, layer 4) — name it instead of a generic
+    // "not connected".
+    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
     health.value = { ok: false };
   } finally {
     healthChecking.value = false;
@@ -62,9 +68,23 @@ onMounted(() => {
   // source element, which lives in the register pane).
   window.addEventListener("dragend", clearDrag);
   window.addEventListener("drop", clearDrag);
+  document.addEventListener("pointerdown", onDocumentPointerdown, true);
+});
+onBeforeUnmount(() => {
+  window.removeEventListener("dragend", clearDrag);
+  window.removeEventListener("drop", clearDrag);
+  document.removeEventListener("pointerdown", onDocumentPointerdown, true);
 });
 
+const connection = useConnectionStore();
 const folders = computed(() => accounts.visibleFolders);
+
+/** Review #10: the account's total entries — the same agate ink number a
+ *  folder row carries, so the rail's right column means one thing per
+ *  column: totals, then unread. */
+function accountTotal(accountId: string): number {
+  return (accounts.foldersByAccount[accountId] ?? []).reduce((sum, folder) => sum + folder.total, 0);
+}
 
 /** Item 4: the Discarded section is gone — junk and trash render as
  *  ordinary rows at the list's bottom (the comparator places them there),
@@ -235,6 +255,31 @@ const savedSearchForm = ref(false);
 const savedSearchName = ref("");
 const savedSearchTerm = ref("");
 
+/** Review #6: the creation form is a flow item below the virtual-folder
+ *  list and DIES on any navigation — a scope switch or a view change must
+ *  never leave it hanging open over the pinned rail sections. Finding 1:
+ *  an outside pointerdown cancels it too (the shared dismissal contract;
+ *  the rail-side folder-create form follows along). */
+watch([() => accounts.scopeFolder, () => ui.activeView], () => {
+  cancelSavedSearchForm();
+});
+
+function cancelSavedSearchForm() {
+  savedSearchForm.value = false;
+  savedSearchName.value = "";
+  savedSearchTerm.value = "";
+}
+
+/** Any pointerdown outside the create forms cancels them — clicking away
+ *  is the same dismissal as Escape (the forms' inputs answer Escape
+ *  themselves) or navigating. */
+function onDocumentPointerdown(event: PointerEvent) {
+  const target = event.target as HTMLElement | null;
+  if (!target || target.closest("[data-create-form]")) return;
+  if (savedSearchForm.value) cancelSavedSearchForm();
+  if (creatingPath.value) cancelCreate();
+}
+
 function openSavedSearchForm() {
   savedSearchForm.value = true;
   savedSearchName.value = "";
@@ -292,6 +337,23 @@ function pressCancel() {
     <!-- fixed header areas: switcher + scope + accounts (item 3: they stay
          put while the folder list below scrolls on its own) -->
     <div class="flex-none px-2 pt-2">
+      <!-- review #28: the drawer covers 68% of the phone and its header
+           replaced the top bar — an explicit exit lives IN the drawer -->
+      <div
+        v-if="ui.railDrawerOpen"
+        class="mb-1 flex items-center justify-between px-1 lg:hidden"
+      >
+        <span class="agate font-semibold uppercase tracking-[0.08em] text-base-content/65">Folders</span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm btn-circle touch-target"
+          aria-label="Close folders"
+          title="Close"
+          @click="ui.closeRailDrawer()"
+        >
+          <IconGlyph name="close" :size="15" />
+        </button>
+      </div>
       <!-- switcher: the four consultations this register offers -->
       <div role="tablist" aria-label="Views" class="tabs tabs-sm mb-1 grid w-full grid-cols-4 rounded-field border border-base-300 bg-base-300/30 p-0.5">
         <button
@@ -325,10 +387,10 @@ function pressCancel() {
       <!-- accounts (visible only — Stage 2 per-account visibility). Item 1:
            selecting an account scopes the register to its INBOX. -->
       <div class="mt-3">
-        <!-- boot skeleton: chip + line, the account row's own rhythm -->
+        <!-- boot skeleton: mark + line, the account row's own rhythm -->
         <div v-if="railPending" class="space-y-0.5" aria-hidden="true" data-testid="rail-accounts-skeleton">
           <div v-for="i in 2" :key="i" class="flex items-center gap-2 px-2 py-1.5">
-            <span class="skeleton account-chip !rounded-sm" />
+            <span class="skeleton h-[15px] w-[15px] !rounded-sm" />
             <span class="skeleton h-3" :style="{ width: `${76 + i * 22}px` }" />
           </div>
         </div>
@@ -342,16 +404,24 @@ function pressCancel() {
           data-testid="account-row"
           @click="selectAccount(account.id)"
         >
-          <span
-            class="account-chip"
-            :style="{ background: `var(--acct-${account.colorIndex})` }"
-            aria-hidden="true"
-          />
+          <AccountIcon :account="account" :size="15" />
           <span class="flex-1 truncate">{{ settings.accountLabel(account) }}</span>
+          <!-- review #10: one semantic per column pair — totals in agate
+               ink (folders read the same way), the working unread number
+               in primary. -->
+          <span
+            v-if="accountTotal(account.id) > 0"
+            class="agate min-w-fit tabular"
+            :title="`${accountTotal(account.id)} entries in total`"
+          >{{ groupCount(accountTotal(account.id)) }}</span>
           <span
             v-if="accounts.accountUnread(account.id) > 0"
-            class="tabular min-w-fit text-[11.5px] font-semibold"
-            :class="accounts.selectedAccountId === account.id ? 'text-primary' : 'text-base-content/55'"
+            class="agate min-w-fit text-base-content/65"
+            aria-hidden="true"
+          >·</span>
+          <span
+            v-if="accounts.accountUnread(account.id) > 0"
+            class="tabular min-w-fit text-[11.5px] font-semibold text-primary"
           >
             {{ groupCount(accounts.accountUnread(account.id)) }}
           </span>
@@ -386,7 +456,7 @@ function pressCancel() {
 
         <button
           class="flex min-w-0 flex-1 items-center gap-2 rounded-field py-1.5 text-left text-[13px]"
-          :class="[accounts.scopeFolder === folder.path ? 'font-semibold' : isDiscarded(folder) ? 'text-base-content/55 hover:bg-base-300/50' : 'text-base-content/70 hover:bg-base-300/50', dragOverPath === folder.path ? 'drop-target arrive-step' : '']"
+          :class="[accounts.scopeFolder === folder.path ? 'font-semibold' : isDiscarded(folder) ? 'text-base-content/65 hover:bg-base-300/50' : 'text-base-content/70 hover:bg-base-300/50', dragOverPath === folder.path ? 'drop-target arrive-step' : '']"
           :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
           @click="selectScope(folder.path)"
           @dragover="onDragOver($event, folder)"
@@ -395,10 +465,14 @@ function pressCancel() {
         >
           <IconGlyph :name="folderIcon(folder.kind)" :size="14" class="text-base-content/55" />
           <span class="flex-1 truncate">{{ folder.name }}</span>
+          <!-- round 2 finding 6c: the SAME column pair as the account rows —
+               totals in agate ink, then "·", then the working unread in
+               primary (folders used to render bare "12 4" next to "30 · 5") -->
           <span class="agate">{{ groupCount(folder.total) }}</span>
+          <span v-if="folder.unread > 0" class="agate" aria-hidden="true">·</span>
           <span
             v-if="folder.unread > 0"
-            class="tabular min-w-[1.6em] text-right text-[11.5px] font-semibold text-primary"
+            class="tabular min-w-fit text-[11.5px] font-semibold text-primary"
           >
             {{ folder.unread }}
           </span>
@@ -434,6 +508,7 @@ function pressCancel() {
       <!-- inline create (rail-side, WP 3.3) -->
       <div
         v-if="creatingPath"
+        data-create-form
         class="mb-1 ml-3 flex items-center gap-1 rounded-field border border-primary/40 bg-primary/5 px-1.5 py-1"
       >
         <IconGlyph name="folder-plus" :size="13" class="text-primary" />
@@ -501,7 +576,7 @@ function pressCancel() {
           <IconGlyph name="folder-plus" :size="12" />
         </button>
       </div>
-      <p class="agate mb-1 px-2 text-base-content/55">Created in Thunderbird</p>
+      <p class="agate mb-1 px-2 text-base-content/65">Created in Thunderbird</p>
       <div class="max-h-40 overflow-y-auto overscroll-contain">
         <button
           v-for="folder in accounts.savedSearches"
@@ -517,7 +592,7 @@ function pressCancel() {
       </div>
 
       <!-- the minimal creation form: name + subject-contains over the scope -->
-      <div v-if="savedSearchForm" class="mb-1 mt-1 flex flex-col gap-1 rounded-field border border-primary/40 bg-primary/5 px-2 py-1.5">
+      <div v-if="savedSearchForm" data-create-form class="mb-1 mt-1 flex flex-col gap-1 rounded-field border border-primary/40 bg-primary/5 px-2 py-1.5">
         <input
           ref="savedSearchInput"
           v-model="savedSearchName"
@@ -539,7 +614,7 @@ function pressCancel() {
             @keydown.escape.prevent="savedSearchForm = false"
           />
         </div>
-        <p class="agate text-base-content/55">
+        <p class="agate text-base-content/65">
           {{
             accounts.scopeFolder
               ? `Over ${accounts.folderByPath(accounts.scopeFolder)?.name ?? "the scoped folder"} — edited in Thunderbird afterwards.`
@@ -587,11 +662,11 @@ function pressCancel() {
           >
             <IconGlyph name="search" :size="14" class="text-base-content/55" />
             <span class="min-w-0 flex-1 truncate">{{ searches.displayName(entry) }}</span>
-            <span v-if="searchSuffix(entry)" class="agate max-w-[14ch] flex-none truncate text-[10.5px] text-base-content/55">{{ searchSuffix(entry) }}</span>
+            <span v-if="searchSuffix(entry)" class="agate max-w-[14ch] flex-none truncate text-[10.5px] text-base-content/65">{{ searchSuffix(entry) }}</span>
           </button>
           <button
             type="button"
-            class="btn btn-ghost btn-xs btn-circle flex-none text-base-content/60 touch-target"
+            class="btn btn-ghost btn-xs btn-circle flex-none text-base-content/65 touch-target"
             :class="mail.searchText.trim() === entry.query ? 'opacity-100' : 'opacity-0 group-hover/entry:opacity-100 group-focus-within/entry:opacity-100 focus-visible:opacity-100'"
             aria-label="Remove saved search"
             @click.stop="removeSearch(entry.id)"
@@ -608,7 +683,8 @@ function pressCancel() {
     </div>
   </div>
 
-  <!-- footer: backend status / demo label -->
+  <!-- footer: backend status / demo label. Review #19: plain language —
+       the bridge's product/version strings live in Settings → Diagnostics. -->
   <div class="border-t border-base-300 px-3 py-2">
     <div v-if="health" class="flex items-center gap-2">
       <span
@@ -617,11 +693,10 @@ function pressCancel() {
         aria-hidden="true"
       />
       <span class="agate flex-1 truncate">
-        <template v-if="health.commonpost?.reachable">
-          {{ health.commonpost.serverInfo?.name ?? "commonpost" }}
-          <template v-if="health.commonpost.serverInfo?.version">v{{ health.commonpost.serverInfo.version }}</template>
-        </template>
-        <template v-else>backend unreachable</template>
+        <template v-if="connection.sessionExpired">Session expired — sign in from a new tab</template>
+        <template v-else-if="connection.staleReadAsOf">Reading from the last good register (as of {{ new Date(connection.staleReadAsOf).toLocaleTimeString() }})</template>
+        <template v-else-if="health.commonpost?.reachable">Connected</template>
+        <template v-else>Not connected</template>
       </span>
       <button
         type="button"
@@ -633,16 +708,16 @@ function pressCancel() {
         <IconGlyph name="refresh" :size="13" :class="healthChecking ? 'animate-spin' : ''" />
       </button>
     </div>
-    <!-- WP 4.7: the quiet agate feed line — cadence when healthy, the
-         poll error (in red, its one honest use) when degraded -->
+    <!-- the quiet agate feed line — cadence in plain words when healthy,
+         the poll error (in red, its one honest use) when degraded -->
     <div
       v-if="mail.feedLine"
       class="agate mt-0.5 truncate"
-      :class="mail.feedPollError ? 'text-error' : 'text-base-content/55'"
+      :class="mail.feedPollError ? 'text-error' : 'text-base-content/65'"
       data-testid="feed-line"
       :title="mail.feedLine"
     >
-      {{ mail.feedLine }}
+      {{ mail.feedPollError ? mail.feedLine : mail.feedPollMs !== null ? `New-mail checks run every ${Math.round(mail.feedPollMs / 1000)} s` : mail.feedLine }}
     </div>
     <div v-if="ui.backendKind === 'mock'" class="agate mt-1 text-warning">
       Demo data — mock backend

@@ -401,7 +401,10 @@ export interface MailBackend {
    *  register is scoped to that folder. The backend maps the folder kind
    *  onto the tool. */
   emptyFolder?(folderPath: string): Promise<{ ok: boolean }>;
-   getHealth(): Promise<HealthInfo>;
+ /** Resolves the sidecar's health, or THROWS a session-kind BackendError
+     *  when an access-gate login page answered instead (real mode only —
+     *  the mock always resolves). Callers wrap in try/catch. */
+      getHealth(): Promise<HealthInfo>;
   /** WP 4.7: the sidecar's answer-cache stats (no payloads) for the
    *  Settings About widget. Optional — consumers feature-detect and hide
    *  the widget where the backend doesn't answer. */

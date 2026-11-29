@@ -263,18 +263,23 @@ await page.click(bodyChip); // off again
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
 
-// WP 1.2: the PDF chip matches attachments and the rows name the files.
-await page.click('button[aria-pressed][aria-label="Messages with a PDF attachment"]');
+// WP 1.2: the PDF row (inside the Filter disclosure — review #9 restructure)
+// matches attachments and the rows name the files.
+await page.click('[data-testid="filter-menu"]');
+await page.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });
+const pdfRow = 'div[role="menu"][aria-label="Filters"] button:has-text("PDF attachments")';
+await page.click(pdfRow);
 await page.waitForTimeout(900);
-result.steps.pdfChipPressed = await page.$$eval('[aria-pressed="true"]', (els) =>
-  els.some((b) => b.getAttribute("aria-label") === "Messages with a PDF attachment"),
+result.steps.pdfChipPressed = await page.$$eval('div[role="menu"][aria-label="Filters"] [role="menuitemcheckbox"]', (els) =>
+  els.some((b) => (b.textContent ?? "").includes("PDF attachments") && b.getAttribute("aria-checked") === "true"),
 );
 result.steps.pdfRowsNameFiles = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.some((r) => (r.textContent ?? "").includes("Matched:")),
 );
 result.steps.pdfFooterNote = await page.isVisible("text=Matched among the last 500 messages with attachments");
-await page.click('button[aria-pressed="true"][aria-label="Messages with a PDF attachment"]');
-await page.waitForTimeout(600);
+await page.click(pdfRow); // off again
+await page.keyboard.press("Escape"); // close the Filter panel
+await page.waitForTimeout(400);
 
 // WP 1.3: the range presets change the page and their label.
 const rangeSummary = 'summary[aria-label^="Date range"]';
@@ -296,13 +301,17 @@ await page.waitForSelector('div[role="menu"][aria-label="Date range"]', { timeou
 await page.click('div[role="menu"][aria-label="Date range"] button:has-text("Recent")');
 await page.waitForTimeout(900);
 
-// WP 1.4: the Important tag chip narrows the register.
+// WP 1.4: the Important tag row (inside the Filter disclosure) narrows the
+// register; Escape closes the panel afterwards.
 const rowsBeforeTag = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
-await page.click('button[aria-pressed]:has-text("Important")');
+await page.click('[data-testid="filter-menu"]');
+await page.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });
+await page.click('div[role="menu"][aria-label="Filters"] button[aria-pressed]:has-text("Important")');
 await page.waitForTimeout(900);
 const rowsAfterTag = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
 result.steps.tagChipNarrows = rowsAfterTag < rowsBeforeTag;
-await page.click('button[aria-pressed="true"]:has-text("Important")');
+await page.click('div[role="menu"][aria-label="Filters"] button[aria-pressed="true"]:has-text("Important")');
+await page.keyboard.press("Escape");
 await page.waitForTimeout(600);
 
 // WP 1.6: the seeded duplicate pair shows the ×N copies affordance.

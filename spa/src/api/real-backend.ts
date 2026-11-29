@@ -77,13 +77,43 @@ const ROW_FIELDS = [
   "preview",
 ] as const;
 
+export type BackendErrorKind = "session" | "backend" | "tool";
+
 export class BackendError extends Error {
   readonly retryable: boolean;
-  constructor(message: string, retryable = false) {
+  readonly kind?: BackendErrorKind;
+  constructor(message: string, retryable = false, kind?: BackendErrorKind) {
     super(message);
     this.name = "BackendError";
     this.retryable = retryable;
+    this.kind = kind;
   }
+}
+
+/** The honest copy for the Access-session-expiry classification (outage
+ *  2026-11-28, layer 4): the sidecar never saw the request — the edge's
+ *  login page did. Exported so tests and surfaces pin the same string. */
+export const SESSION_ERROR_TEXT =
+  "Your session with the access gate expired — the sidecar never saw this request. " +
+  "Open Talaria in a new tab to sign in again.";
+
+/**
+ * True when the answer to an /api request is the access gate's login page,
+ * not the sidecar. Primary signal: content-type text/html — the sidecar
+ * answers every /api route with application/json and issues no redirects.
+ * Secondary belt: fetch had to leave the origin to find the answer.
+ * Known limit (documented, not engineered around): if the login redirect
+ * answers without CORS headers the browser accepts, fetch throws TypeError
+ * at the network layer — indistinguishable from a down sidecar, and the
+ * error stays the retryable "unreachable" text. The production gate
+ * echoes `access-control-allow-credentials: true`, so the classified
+ * 200-with-HTML path is the one that fires in practice. `origin` is
+ * injectable so the seam tests stay pure.
+ */
+export function isAccessLoginResponse(response: Response, origin = window.location.origin): boolean {
+  const type = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (type.startsWith("text/html")) return true;
+  return response.redirected && !response.url.startsWith(origin);
 }
 
 /**
@@ -111,6 +141,11 @@ interface Envelope<T> {
   ok: boolean;
   data?: T;
   error?: string;
+  /** Stale-while-revalidate: the cached last-good answer served during a
+   *  bridge-down window (sidecar cache.js). Honest marker — the register
+   *  says "as of" when it renders stale data. */
+  stale?: boolean;
+  dataAsOf?: string;
 }
 
 async function call<T>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -124,6 +159,9 @@ async function call<T>(tool: string, args: Record<string, unknown> = {}): Promis
   } catch (cause) {
     throw new BackendError("The sidecar is unreachable from here.", true);
   }
+  if (isAccessLoginResponse(response)) {
+    throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+  }
   if (response.status === 502) {
     throw new BackendError("The sidecar cannot reach Thunderbird right now.", true);
   }
@@ -132,6 +170,12 @@ async function call<T>(tool: string, args: Record<string, unknown> = {}): Promis
     envelope = (await response.json()) as Envelope<T>;
   } catch {
     throw new BackendError(`The sidecar answered HTTP ${response.status} with no JSON.`, true);
+  }
+  if (envelope.stale) {
+    // Dynamic import: stores import the api at module load; going the other
+    // way statically would cycle.
+    const { useConnectionStore } = await import("../stores/connection");
+    useConnectionStore().noteStaleRead(envelope.dataAsOf);
   }
   if (!envelope.ok) {
     const reason = envelope.error;
@@ -1257,6 +1301,9 @@ export function createRealBackend(): MailBackend {
       } catch {
         throw new BackendError("The sidecar is unreachable from here.", true);
       }
+      if (isAccessLoginResponse(response)) {
+        throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+      }
       if (response.status === 502 || response.status === 503) {
         throw new BackendError("The sidecar cannot reach Thunderbird right now.", true);
       }
@@ -1599,6 +1646,9 @@ export function createRealBackend(): MailBackend {
      * entry points (a rolled-back add-on hides them instead of erroring).
      */
     async hasComposeTools(): Promise<boolean> {
+      // Deliberately unclassified: an expired access session answers false
+      // here and self-heals on the next reload — no session banner from a
+      // probe that runs on every boot.
       let response: Response;
       try {
         response = await fetch("/api/tools/list", { method: "POST" });
@@ -1627,6 +1677,9 @@ export function createRealBackend(): MailBackend {
         response = await fetch("/api/tools/list", { method: "POST" });
       } catch {
         throw new BackendError("The sidecar is unreachable from here.", true);
+      }
+      if (isAccessLoginResponse(response)) {
+        throw new BackendError(SESSION_ERROR_TEXT, false, "session");
       }
       const payload = (await response.json().catch(() => null)) as
         | { ok?: boolean; data?: { tools?: Array<{ name?: unknown }> } }
@@ -1751,6 +1804,13 @@ export function createRealBackend(): MailBackend {
 
     async getHealth(): Promise<HealthInfo> {
       const response = await fetch("/api/health");
+      // An expired access session answers the health probe with the login
+      // page — throw the session classification so the status surfaces can
+      // name it (both callers wrap in try/catch). Other failures keep the
+      // honest { ok: false }.
+      if (isAccessLoginResponse(response)) {
+        throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+      }
       if (!response.ok) {
         return { ok: false };
       }
@@ -1763,6 +1823,9 @@ export function createRealBackend(): MailBackend {
     async getCacheSnapshot() {
       try {
         const response = await fetch("/api/cache");
+        if (isAccessLoginResponse(response)) {
+          throw new BackendError(SESSION_ERROR_TEXT, false, "session");
+        }
         const payload = (await response.json()) as {
           ok?: boolean;
           size?: unknown;

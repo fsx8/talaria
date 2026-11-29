@@ -103,7 +103,7 @@ const lines = computed<Line[]>(() => {
           aria-hidden="true"
         />
         <span class="agate w-[7.2em] flex-none tabular">
-          {{ line.dayLabel }} <span class="text-base-content/55">{{ line.timeLabel }}</span>
+          {{ line.dayLabel }} <span class="text-base-content/65">{{ line.timeLabel }}</span>
         </span>
         <span
           class="min-w-0 flex-1 line-clamp-1 text-[12px] leading-[1.4] text-base-content/70"

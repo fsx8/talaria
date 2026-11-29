@@ -400,8 +400,10 @@ Jannis`,
         folder: "Inbox",
         subject: "Atelier-Termine KW 48",
         author: "Mareike Sander <mareike@sander-bauhaus.de>",
-        recipients: "ada@wernerstudio.de",
-        ccList: "jannis@wernerstudio.de",
+        // review #21 fixture: ada is on the Cc line (the one badge-worthy
+        // self case — "To me" rows are the norm and stay unbadged)
+        recipients: "Jannis Roth <jannis@wernerstudio.de>",
+        ccList: "ada@wernerstudio.de",
         ago: 11 * DAY,
         read: true,
         tags: ["Work"],
@@ -965,15 +967,10 @@ function compile(): {
 }
 
 function generatedBody(seed: Seed): string {
-  return [
-    seed.preview,
-    "",
-    "—",
-    "",
-    "This entry is part of the **Talaria demo register**: the mock backend keeps every",
-    "interaction strictly in memory. Point the app at the real sidecar with",
-    "`VITE_BACKEND=real` to read your actual mailbox.",
-  ].join("\n");
+  // review #20: the body is the entry's content — demo meta commentary
+  // lives in exactly one place (the rail footer's demo banner), never in
+  // a row preview or a body paragraph.
+  return seed.preview;
 }
 
 /* ---------- Phase 4 demo data: contacts, agenda ---------- */
@@ -1386,11 +1383,13 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
         read: false,
         flagged: false,
         tags: [],
-        preview: "Arrived during this demo session — injected by the mock backend.",
+        // review #20: the arrival reads as MAIL — plausible fictional
+        // content, no harness commentary in the row or the body
+        preview: "PR #412 merged — the release notes still name the Logo refresh entry; worth a look before Friday…",
         hasAttachments: undefined,
       },
       detail: {
-        body: `**Demo arrival.** This message was injected by the mock backend to demonstrate the SSE folio flip.\n\nThe real sidecar sends the same \`mail\` event over \`GET /events\` whenever the unread count changes.`,
+        body: "**PR #412 merged into main.** The rebase landed Variant C's reductions. The release notes still carry the old Logo refresh wording — worth checking before Friday's build.",
         bodyFormat: "markdown",
         attachments: [],
         authentication: undefined,
@@ -2204,10 +2203,10 @@ export function createMockBackend(options: MockBackendOptions = {}): MailBackend
           read: false,
           flagged: false,
           tags: [],
-          preview: "Pulled from the demo mail server by Sync now.",
+          preview: "The scheduled check found nothing new outside this folder.",
         },
         detail: {
-          body: "This demo message arrived because you asked the folder to check for new mail.",
+          body: "The scheduled check ran over this folder and found nothing new — this note is the check's receipt.",
           bodyFormat: "markdown",
           attachments: [],
           authentication: undefined,

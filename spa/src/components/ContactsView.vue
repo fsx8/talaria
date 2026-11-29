@@ -55,6 +55,10 @@ function clearSearch() {
 
 const initialFilter = ref<string | null>(null);
 
+/** Review #25: the index shows the WHOLE alphabet — absent letters muted
+ *  (an index, not a scratch pad of the letters that happen to exist). */
+const ALPHABET = [..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"];
+
 const availableInitials = computed(() => {
   const set = new Set<string>();
   for (const contact of contacts.contacts) {
@@ -129,17 +133,19 @@ function composeTo() {
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-1 flex-col bg-base-200" aria-label="Contacts">
+  <section class="flex min-h-0 min-w-0 flex-1 flex-col bg-base-200" aria-label="Contacts">
     <!-- page head -->
     <div class="flex h-10 flex-none items-center gap-2 border-b border-base-300 px-3">
-      <h2 class="flex-none text-[13px] font-semibold">Contacts</h2>
+      <h2 class="flex-none text-[15px] font-semibold tracking-[-0.01em]">Contacts</h2>
       <!-- the re-search line rides the tally's slot (nothing inside the
            300 ms window) -->
       <span v-if="searchPending" class="pending-line flex-none" role="status" data-testid="contacts-pending">
         Searching the books…
       </span>
       <span v-else-if="!contacts.loading" class="agate flex-none">{{ groupCount(contacts.totalKnown) }}</span>
-      <div class="relative ml-auto w-full max-w-[300px] flex-none">
+      <!-- min-w-0 + flex-1: the field yields to narrow phones instead of
+           pushing the head past the viewport (review #1 discipline) -->
+      <div class="relative ml-auto h-7 w-full max-w-[300px] min-w-0 flex-1 sm:flex-none">
         <label class="input input-sm h-7 w-full items-center gap-0 pl-1.5 pr-0.5">
           <IconGlyph
             name="search"
@@ -179,7 +185,7 @@ function composeTo() {
           v-if="contacts.books.length > 1"
           type="button"
           class="badge h-6 cursor-pointer px-2 agate"
-          :class="contacts.activeBook === null ? 'badge-primary !text-current' : 'badge-ghost text-base-content/60'"
+          :class="contacts.activeBook === null ? 'bg-primary/10 !text-current font-medium active-rule' : 'badge-ghost text-base-content/70'"
           :aria-pressed="contacts.activeBook === null"
           @click="contacts.setBook(null)"
         >
@@ -191,29 +197,43 @@ function composeTo() {
           :key="book.id"
           type="button"
           class="badge h-6 cursor-pointer px-2 agate"
-          :class="contacts.activeBook === book.id ? 'badge-primary !text-current' : 'badge-ghost text-base-content/60'"
+          :class="contacts.activeBook === book.id ? 'bg-primary/10 !text-current font-medium active-rule' : 'badge-ghost text-base-content/70'"
           :aria-pressed="contacts.activeBook === book.id"
           :title="book.name"
           @click="contacts.setBook(book.id)"
         >
           {{ book.name }}
         </button>
-        <span v-if="contacts.books.length > 1 && availableInitials.length > 0" class="mx-1 h-4 w-px bg-base-300" aria-hidden="true" />
-        <button
-          v-for="initial in availableInitials"
-          :key="initial"
-          type="button"
-          class="badge badge-ghost h-6 min-w-6 cursor-pointer justify-center px-1.5 agate"
-          :class="initialFilter === initial ? 'badge-primary !text-current' : 'text-base-content/60'"
-          :aria-pressed="initialFilter === initial"
-          :aria-label="`Jump to names starting with ${initial}`"
-          @click="toggleInitial(initial)"
-        >
-          {{ initial }}
-        </button>
+        <span v-if="contacts.books.length > 1 && availableInitials.length > 0" class="mx-1 h-4 w-px bg-base-300 max-sm:hidden" aria-hidden="true" />
+        <!-- review #25: the full alphabet — present letters jump, absent
+             letters sit muted. Round-2 finding 4: below sm the letters take
+             their OWN full-width line (26 narrow cells never fit beside the
+             book chips — they wrapped to two rows and sat under the 44 px
+             touch floor); every cell keeps the ≥44 px touch ring. On sm+
+             they flow inline after the books as before. -->
+        <div class="order-last flex w-full items-center sm:order-none sm:contents">
+          <button
+            v-for="letter in ALPHABET"
+            :key="letter"
+            type="button"
+            class="inline-flex h-7 w-[13px] cursor-pointer items-center justify-center rounded-sm agate touch-target [--hit-inset:-8px]"
+            :class="initialFilter === letter
+              ? 'bg-primary/10 !text-current font-medium active-rule'
+              : availableInitials.includes(letter)
+                ? 'text-base-content/70 hover:bg-base-300/50'
+                : 'pointer-events-none opacity-30'"
+            :aria-pressed="initialFilter === letter"
+            :aria-label="availableInitials.includes(letter) ? `Jump to names starting with ${letter}` : `No loaded name starts with ${letter}`"
+            :aria-disabled="!availableInitials.includes(letter)"
+            :tabindex="availableInitials.includes(letter) ? 0 : -1"
+            @click="availableInitials.includes(letter) && toggleInitial(letter)"
+          >
+            {{ letter }}
+          </button>
+        </div>
         <span
           v-if="initialFilter"
-          class="agate ml-auto flex-none text-base-content/55"
+          class="agate ml-auto flex-none text-base-content/65"
           role="note"
           data-testid="initial-note"
         >
@@ -253,7 +273,7 @@ function composeTo() {
           <p class="text-[13px] font-semibold">
             {{ contacts.query ? "No contact matches your search" : "The address books are empty" }}
           </p>
-          <p v-if="contacts.query" class="max-w-[34ch] text-[12.5px] text-base-content/55">
+          <p v-if="contacts.query" class="max-w-[34ch] text-[12.5px] text-base-content/65">
             Fewer words match more — the search covers names, addresses and organizations.
           </p>
           <button
@@ -437,7 +457,7 @@ function composeTo() {
         <div v-else-if="!contacts.selectedId" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
           <IconGlyph name="people" :size="28" class="text-base-content/55" />
           <p class="text-[13px] font-semibold">Choose a contact</p>
-          <p class="max-w-[34ch] text-[12.5px] text-base-content/55">
+          <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
             The card opens here — addresses, phones and notes, exactly as Thunderbird files them.
           </p>
         </div>

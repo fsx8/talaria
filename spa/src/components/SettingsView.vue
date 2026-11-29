@@ -3,17 +3,21 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import AccountIcon from "./AccountIcon.vue";
 import IconGlyph from "./IconGlyph.vue";
 import ThemePicker from "./ThemePicker.vue";
 import { getBackend } from "../api";
 import type { CacheSnapshotInfo, FilterRule, HealthInfo } from "../api";
+import type { Account } from "../api/types";
+import { PICKABLE_PROVIDERS, PROVIDER_GLYPH, PROVIDER_NAMES, type ProviderId } from "../composables/providerIcon";
 import { useAccountsStore } from "../stores/accounts";
 import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useToastStore } from "../stores/toast";
 import { useSettingsStore, type AccountLabelMode, type Density, type ReaderTextScale, type SearchScope } from "../stores/settings";
+import { isSessionExpiredError, useConnectionStore } from "../stores/connection";
 import { themeEntry } from "../theming";
 import { useUiStore } from "../stores/ui";
 
@@ -43,10 +47,13 @@ async function checkHealth() {
   healthChecking.value = true;
   try {
     health.value = await getBackend().getHealth();
-  } catch {
+  } catch (cause) {
+    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
     health.value = { ok: false };
   } finally {
     healthChecking.value = false;
+    healthCheckedAt.value = Date.now();
+    tickHealthAge();
   }
 }
 
@@ -60,7 +67,8 @@ async function refreshCacheInfo() {
   cacheChecking.value = true;
   try {
     cacheInfo.value = (await getBackend().getCacheSnapshot?.()) ?? null;
-  } catch {
+  } catch (cause) {
+    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
     cacheInfo.value = null;
   } finally {
     cacheChecking.value = false;
@@ -79,6 +87,8 @@ const filterRules = ref<FilterRule[] | null>(null);
 
 onMounted(() => {
   void checkHealth();
+  // the plain-language "checked N s ago" line stays current
+  healthAgeTimer = setInterval(tickHealthAge, 10_000);
   // WP 4.7: the cache widget refreshes once here and on demand (button).
   if (canCacheInfo) void refreshCacheInfo();
   // Feature-detected; an errored read hides the card (never a lie).
@@ -92,6 +102,10 @@ onMounted(() => {
     .catch(() => {
       filterRules.value = null;
     });
+});
+
+onBeforeUnmount(() => {
+  if (healthAgeTimer) clearInterval(healthAgeTimer);
 });
 
 /* ---- WP 6.1: the capability matrix ---- */
@@ -134,8 +148,8 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
     label: "Compose",
     rows: [
       { name: "saveDraft", label: "Save drafts" },
-      { name: "replyToMessage", label: "Reply (addon tool)", disabledLabel: "refused by the sidecar — replies are composed client-side" },
-      { name: "forwardMessage", label: "Forward (addon tool)", disabledLabel: "refused by the sidecar — forwards are composed client-side" },
+      { name: "replyToMessage", label: "Reply (server-side)", disabledLabel: "refused by the sidecar — replies are composed client-side" },
+      { name: "forwardMessage", label: "Forward (server-side)", disabledLabel: "refused by the sidecar — forwards are composed client-side" },
       { name: "sendMail", label: "Send mail", disabledLabel: "disabled in Thunderbird's add-on settings" },
     ],
   },
@@ -164,24 +178,42 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
   },
 ];
 
-/** The honest posture line, mirroring the TopBar chip. */
-const capabilityPosture = computed(() => {
-  if (!mail.canOrganize) {
-    return { label: "read-only view", hint: "File, flag and send live in Thunderbird." };
+/* ---- Review #19: Diagnostics — engineer-facing facts live in ONE
+ * collapsed section, opened onto plain language. ---- */
+
+/** When the health probe last answered (for the summary line). */
+const healthCheckedAt = ref<number | null>(null);
+const healthAge = ref("");
+let healthAgeTimer: ReturnType<typeof setInterval> | null = null;
+
+function tickHealthAge() {
+  if (healthCheckedAt.value === null) {
+    healthAge.value = "";
+    return;
   }
-  if (capabilities.hasTool("sendMail")) {
-    return { label: "send enabled (probe)", hint: "The add-on lists sendMail — the Send affordance follows this probe." };
-  }
-  if (mail.actionsVisible && compose.entryVisible) {
-    return { label: "drafts enabled", hint: "Compose, reply, reply-all and forward save drafts. Sending stays in Thunderbird." };
-  }
-  if (mail.actionsVisible) {
-    return { label: "organize enabled", hint: "Mark read/unread, flag, move to folder, create folder." };
-  }
-  return { label: "controls hidden", hint: "The courtesy switches in Actions hide the controls; the add-on keeps its tools enabled." };
+  const seconds = Math.max(0, Math.round((Date.now() - healthCheckedAt.value) / 1000));
+  healthAge.value = seconds < 5 ? "just now" : seconds < 90 ? `${seconds} s ago` : `${Math.round(seconds / 60)} min ago`;
+}
+
+const diagnosticsSummary = computed(() => {
+  void healthAge.value;
+  const connection = useConnectionStore();
+  if (connection.sessionExpired) return "Session expired — sign in again from a new tab";
+  if (healthChecking.value) return "Checking the connection…";
+  if (health.value === null) return "Not checked yet";
+  const ok = health.value.commonpost?.reachable ?? false;
+  return ok ? `Connection healthy — checked ${healthAge.value}` : `Connection problem — checked ${healthAge.value}`;
 });
 
-const capMode = computed(() => capabilities.mode);
+/** Plain-language feed cadence for the diagnostics block (the rail footer
+ *  carries the same fact; the "live feed: 60 s poll" jargon is gone). */
+const feedCadenceLine = computed(() => {
+  if (mail.feedPollError) return mail.feedLine;
+  if (mail.feedPollMs !== null) return `New-mail checks run every ${Math.round(mail.feedPollMs / 1000)} s.`;
+  return "New-mail checks follow the sidecar's live feed.";
+});
+
+const isMock = computed(() => ui.backendKind === "mock");
 
 const labelModes: Array<{ value: AccountLabelMode; label: string; hint: string }> = [
   {
@@ -236,6 +268,52 @@ function toggleAccountHidden(accountId: string, event: Event) {
   if (mail.messages.length > 0) void mail.refresh();
 }
 
+/* ---- Per-account editors: label, hue, provider icon, mark-as-read.
+ *      Everything is client-side preference — the sidecar keeps no
+ *      per-account settings, and the copy says so. ---- */
+
+/** One editor open at a time (the row's chevron toggles it). */
+const openAccountId = ref<string | null>(null);
+
+function toggleAccountEditor(accountId: string) {
+  openAccountId.value = openAccountId.value === accountId ? null : accountId;
+}
+
+const accountEditorOpen = (accountId: string): boolean => openAccountId.value === accountId;
+
+/** The typed display name (empty = the Thunderbird name). */
+const overrideLabel = (account: Account): string => settings.accountOverride(account.id)?.label ?? "";
+
+function onLabelInput(account: Account, event: Event) {
+  const value = (event.target as HTMLInputElement).value;
+  settings.setAccountOverride(account.id, { label: value.trim() ? value : undefined });
+}
+
+/** The pinned hue — undefined = the auto palette index. */
+const overrideHue = (account: Account): number | undefined => settings.accountOverride(account.id)?.hue;
+
+/** The chosen glyph — undefined = auto-detect from the address. */
+const overrideIcon = (account: Account): ProviderId | "letter" | undefined =>
+  settings.accountOverride(account.id)?.icon;
+
+function setIcon(account: Account, provider: ProviderId | "letter") {
+  settings.setAccountOverride(account.id, { icon: overrideIcon(account) === provider ? undefined : provider });
+}
+
+/** The three honest states of the mark-as-read override. */
+type MarkReadState = "default" | "on" | "off";
+
+const MARK_READ_STATES: ReadonlyArray<MarkReadState> = ["default", "on", "off"];
+
+function markReadState(account: Account): MarkReadState {
+  const value = settings.accountOverride(account.id)?.markReadOnOpen;
+  return value === true ? "on" : value === false ? "off" : "default";
+}
+
+function setMarkRead(account: Account, state: MarkReadState) {
+  settings.setAccountOverride(account.id, { markReadOnOpen: state === "default" ? undefined : state === "on" });
+}
+
 /** The honest posture line in About & status, per the active tier. WP 7.1:
  *  a send-enabled state when the sendMail probe passed. */
 const posture = computed<"read-only" | "organize" | "organize-drafts" | "organize-hidden" | "send-enabled">(() => {
@@ -258,7 +336,7 @@ const appearanceSummary = computed(
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-1 flex-col bg-base-200" aria-label="Settings">
+  <section class="flex min-h-0 min-w-0 flex-1 flex-col bg-base-200" aria-label="Settings">
     <!-- page head -->
     <div class="flex h-10 flex-none items-center gap-2 border-b border-base-300 px-3">
       <button
@@ -269,7 +347,7 @@ const appearanceSummary = computed(
       >
         <IconGlyph name="arrow-left" :size="14" />
       </button>
-      <h2 class="flex-none text-[13px] font-semibold">Settings</h2>
+      <h2 class="flex-none text-[15px] font-semibold tracking-[-0.01em]">Settings</h2>
       <span class="badge badge-ghost badge-sm agate ml-auto font-normal">
         v{{ appVersion }}
       </span>
@@ -290,7 +368,7 @@ const appearanceSummary = computed(
               <IconGlyph name="chevron-down" :size="13" :class="appearanceOpen ? '' : '-rotate-90'" class="text-base-content/55 transition-transform" />
               <h3 class="card-title flex-1 text-[13px] font-semibold">Appearance</h3>
             </div>
-            <p class="agate pl-6 text-base-content/60" data-testid="appearance-summary">{{ appearanceSummary }}</p>
+            <p class="agate pl-6 text-base-content/65" data-testid="appearance-summary">{{ appearanceSummary }}</p>
           </summary>
           <div class="card-body gap-4 border-t border-base-300 p-4 md:p-5">
             <!-- theme -->
@@ -312,7 +390,7 @@ const appearanceSummary = computed(
                   class="flex cursor-pointer items-start gap-2.5 rounded-field border px-3 py-2 transition-colors"
                   :class="
                     settings.accountLabelMode === mode.value
-                      ? 'border-primary bg-primary/5'
+                      ? 'border-base-300 bg-primary/10 active-rule'
                       : 'border-base-300 hover:bg-base-300/50'
                   "
                 >
@@ -344,7 +422,7 @@ const appearanceSummary = computed(
                   class="flex cursor-pointer items-center gap-2.5 rounded-field border px-3 py-2 transition-colors"
                   :class="
                     settings.density === option.value
-                      ? 'border-primary bg-primary/5'
+                      ? 'border-base-300 bg-primary/10 active-rule'
                       : 'border-base-300 hover:bg-base-300/50'
                   "
                 >
@@ -369,8 +447,7 @@ const appearanceSummary = computed(
             <!-- WP 2.22: the PWA app-icon badge (feature-detected; the
                  control stays, the API quietly does nothing where absent) -->
             <label
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-              :class="settings.showAppBadge ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
             >
               <span class="min-w-0">
                 <span class="block text-[12.5px] font-medium">Unread badge on the app icon</span>
@@ -405,7 +482,7 @@ const appearanceSummary = computed(
                   class="flex cursor-pointer items-center gap-2.5 rounded-field border px-3 py-2 transition-colors"
                   :class="
                     settings.readerTextScale === option.value
-                      ? 'border-primary bg-primary/5'
+                      ? 'border-base-300 bg-primary/10 active-rule'
                       : 'border-base-300 hover:bg-base-300/50'
                   "
                 >
@@ -447,8 +524,7 @@ const appearanceSummary = computed(
               </label>
 
               <label
-                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-                :class="settings.showActions ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
               >
                 <span class="min-w-0">
                   <span class="block text-[12.5px] font-medium">Show move &amp; organize controls</span>
@@ -464,8 +540,7 @@ const appearanceSummary = computed(
               </label>
 
               <label
-                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-                :class="settings.showComposer ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
               >
                 <span class="min-w-0">
                   <span class="block text-[12.5px] font-medium">Drafts composer</span>
@@ -488,26 +563,26 @@ const appearanceSummary = computed(
             </fieldset>
 
             <div v-if="!mail.canOrganize" class="alert alert-soft py-2.5" role="note">
-              <IconGlyph name="book" :size="16" class="text-base-content/60" />
+              <IconGlyph name="book" :size="16" class="text-base-content/55" />
               <span class="text-[12.5px]">
-                This backend does not carry the write tier — actions stay off.
+                This backend offers no organize capability — the actions stay off.
               </span>
             </div>
 
             <div v-else class="alert alert-soft py-2.5" role="note">
-              <IconGlyph :name="compose.available && settings.showComposer ? 'compose' : 'folder-in'" :size="16" class="text-base-content/60" />
+              <IconGlyph :name="compose.available && settings.showComposer ? 'compose' : 'folder-in'" :size="16" class="text-base-content/55" />
               <span class="text-[12.5px]">
                 <template v-if="compose.available && settings.showComposer">
-                  <strong class="font-semibold">W1 organize + W2 drafts enabled</strong> — moves, folders,
+                  <strong class="font-semibold">Organize and drafts are on</strong> — moves, folders,
                   flags, delete-to-Trash and draft composition from the register and the reader.
                   {{
                     capabilities.hasTool("sendMail")
-                      ? "Send is live (probe): the composer hands mail to Thunderbird directly."
-                      : "Sending follows the capability probe — where sendMail is not listed, the composer stays drafts-only."
+                      ? "Send is live: the composer hands mail to Thunderbird directly."
+                      : "Sending follows what the Thunderbird add-on lists — where it doesn't list send, the composer stays drafts-only."
                   }}
                 </template>
                 <template v-else>
-                  <strong class="font-semibold">W1 organize enabled</strong> — moves, folders and
+                  <strong class="font-semibold">Organize is on</strong> — moves, folders and
                   flags are available from the register and the reader. Deletion remains
                   Thunderbird-only: trash, junk and drafts are never offered as move targets.
                 </template>
@@ -516,72 +591,6 @@ const appearanceSummary = computed(
           </div>
         </div>
 
-        <!-- WP 6.1: the capability matrix — what this register may do,
-             straight from the probes, consistent with the posture chip -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
-          <div class="card-body gap-4 p-4 md:p-5">
-            <h3 class="card-title text-[13px] font-semibold">What this register may do</h3>
-
-            <template v-if="capabilities.report">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="badge badge-ghost badge-sm agate gap-1 !font-normal" :title="capabilityPosture.hint">
-                  {{ capabilityPosture.label }}
-                </span>
-                <span v-if="capMode" class="agate">add-on access mode: {{ capMode }}</span>
-                <span class="agate ml-auto tabular">{{ capabilities.report.tools.length }} tools enabled</span>
-              </div>
-
-              <div class="grid gap-x-6 gap-y-3 md:grid-cols-2">
-                <div v-for="group in TOOL_GROUPS" :key="group.label">
-                  <h4 class="agate mb-1 font-semibold uppercase tracking-[0.08em] text-base-content/55">{{ group.label }}</h4>
-                  <ul class="space-y-0.5">
-                    <li
-                      v-for="row in group.rows"
-                      :key="row.name"
-                      class="flex items-center gap-2 rounded-sm px-1 py-0.5 text-[12.5px]"
-                    >
-                      <span
-                        class="status flex-none"
-                        :class="capabilities.hasTool(row.name) ? 'status-success' : 'status-neutral'"
-                        aria-hidden="true"
-                      />
-                      <span
-                        class="min-w-0 flex-1 truncate"
-                        :class="capabilities.hasTool(row.name) ? '' : 'text-base-content/55'"
-                        :title="`${row.name} — ${capabilities.hasTool(row.name) ? 'enabled' : row.disabledLabel ?? 'not enabled'}`"
-                      >
-                        {{ row.label }}
-                      </span>
-                      <span
-                        v-if="!capabilities.hasTool(row.name)"
-                        class="agate flex-none max-w-[18ch] truncate text-right text-base-content/55"
-                      >
-                        {{ row.disabledLabel ?? "not enabled" }}
-                      </span>
-                    </li>
-                  </ul>
-                </div>
-              </div>
-
-              <p class="agate">
-                Enabled tools answer the probes above; anything disabled in
-                Thunderbird's add-on settings never lights up here. The legend
-                mirrors the posture chip in the top bar.
-              </p>
-
-              <div v-if="capabilities.report.accounts.length" class="space-y-1">
-                <h4 class="agate font-semibold uppercase tracking-[0.08em] text-base-content/55">Account access</h4>
-                <p v-for="account in capabilities.report.accounts" :key="account.id" class="agate">
-                  {{ account.name }} · {{ account.type }}
-                </p>
-              </div>
-            </template>
-            <p v-else-if="capabilities.probeFailed" class="agate">
-              The capability probe could not be read — the matrix stays empty rather than guessing.
-            </p>
-            <p v-else class="agate" role="status">Asking the register what it may do…</p>
-          </div>
-        </div>
 
         <!-- Search (Stage 2): the implicit scope of typed queries -->
         <div class="card mt-4 border border-base-300 bg-base-100">
@@ -598,7 +607,7 @@ const appearanceSummary = computed(
                   class="flex cursor-pointer items-start gap-2.5 rounded-field border px-3 py-2 transition-colors"
                   :class="
                     settings.searchScope === mode.value
-                      ? 'border-primary bg-primary/5'
+                      ? 'border-base-300 bg-primary/10 active-rule'
                       : 'border-base-300 hover:bg-base-300/50'
                   "
                 >
@@ -632,8 +641,7 @@ const appearanceSummary = computed(
             <h3 class="card-title text-[13px] font-semibold">Privacy</h3>
 
             <label
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-              :class="settings.alwaysLoadRemoteImages ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
             >
               <span class="min-w-0">
                 <span class="block text-[12.5px] font-medium">Always load remote images</span>
@@ -649,8 +657,7 @@ const appearanceSummary = computed(
             </label>
 
             <label
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-              :class="settings.neverAskRemoteImages ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
             >
               <span class="min-w-0">
                 <span class="block text-[12.5px] font-medium">Never ask</span>
@@ -678,7 +685,7 @@ const appearanceSummary = computed(
               class="space-y-1.5"
               data-testid="remote-image-whitelist"
             >
-              <h4 class="agate font-semibold uppercase tracking-[0.08em] text-base-content/55">
+              <h4 class="agate font-semibold uppercase tracking-[0.08em] text-base-content/65">
                 Senders whose images always load
               </h4>
               <div
@@ -698,12 +705,12 @@ const appearanceSummary = computed(
                   <IconGlyph name="close" :size="12" />
                 </button>
               </div>
-              <p class="agate text-base-content/55">
+              <p class="agate text-base-content/65">
                 Exact domain match only — github.com never covers mail.github.com.
                 Removing an entry asks for consent again on the next record.
               </p>
             </div>
-            <p v-else class="agate text-base-content/55">
+            <p v-else class="agate text-base-content/65">
               No sender is remembered yet — “Always allow from …” in the record sheet
               adds a domain here. Its images then load without asking, tracked pixels
               included; remove an entry to ask again.
@@ -713,8 +720,7 @@ const appearanceSummary = computed(
             <hr class="border-base-300" />
             <label
               v-if="canRichPush"
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-              :class="settings.richPush ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
             >
               <span class="min-w-0">
                 <span class="block text-[12.5px] font-medium">Sender and subject in push notifications</span>
@@ -738,8 +744,7 @@ const appearanceSummary = computed(
                  persist in the browser profile's disk storage) -->
             <hr class="border-base-300" />
             <label
-              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
-              :class="settings.offlineBodyCache ? 'border-primary bg-primary/5' : 'border-base-300 hover:bg-base-300/50'"
+              class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
             >
               <span class="min-w-0">
                 <span class="block text-[12.5px] font-medium">Keep opened records for offline</span>
@@ -796,7 +801,7 @@ const appearanceSummary = computed(
                     </td>
                     <td>
                       <span v-if="rule.manual" class="badge badge-outline badge-sm agate !h-auto !py-0.5 !font-normal">manual</span>
-                      <span v-else class="agate text-base-content/55">on arrival</span>
+                      <span v-else class="agate text-base-content/65">on arrival</span>
                     </td>
                     <td class="max-w-[18ch]">
                       <span class="agate block truncate">{{ rule.actions?.join(" · ") || "—" }}</span>
@@ -807,7 +812,7 @@ const appearanceSummary = computed(
             </div>
 
             <div class="alert alert-soft py-2.5" role="note">
-              <IconGlyph name="eye-off" :size="16" class="text-base-content/60" />
+              <IconGlyph name="eye-off" :size="16" class="text-base-content/55" />
               <span class="text-[12.5px]">
                 Rules are edited in Thunderbird — nothing here writes.
               </span>
@@ -815,52 +820,181 @@ const appearanceSummary = computed(
           </div>
         </div>
 
-        <!-- Accounts (Stage 2): per-account visibility -->
+        <!-- Accounts (Stage 2): per-account visibility + per-account
+             preference editors (display name, hue, provider glyph,
+             mark-as-read). Everything here is client-side preference —
+             the intro says so honestly. -->
         <div class="card mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
             <h3 class="card-title text-[13px] font-semibold">Accounts</h3>
             <p class="agate">
               Hidden accounts drop out of the rail, the register and the tallies —
               in this browser only. Thunderbird keeps indexing them; a search or
-              the live tally can still surface their mail elsewhere.
+              the live tally can still surface their mail elsewhere. Every
+              per-account choice below is stored on this device — the sidecar
+              keeps no per-account settings.
             </p>
 
             <div class="space-y-1.5">
-              <label
+              <div
                 v-for="account in accounts.accounts"
                 :key="account.id"
-                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border px-3 py-2 transition-colors"
+                class="rounded-field border transition-colors"
                 :class="
                   settings.hiddenAccountIds.includes(account.id)
                     ? 'border-base-300 bg-base-300/40 opacity-75'
-                    : 'border-base-300 hover:bg-base-300/50'
+                    : 'border-base-300'
                 "
               >
-                <!-- contain:inline-size: the label line must never set the
-                     card's intrinsic width (truncate keeps it on one line) -->
-                <span class="flex min-w-0 flex-1 items-center gap-2 [contain:inline-size]">
-                  <span
-                    class="account-chip flex-none"
-                    :style="{ background: `var(--acct-${account.colorIndex})` }"
-                    aria-hidden="true"
-                  />
-                  <span class="min-w-0">
-                    <span class="block truncate text-[12.5px] font-medium">{{ settings.accountLabel(account) }}</span>
-                    <span class="agate block truncate">{{ account.email }} · {{ accounts.accountUnread(account.id) }} unread</span>
-                  </span>
-                </span>
-                <input
-                  class="toggle toggle-sm flex-none"
-                  type="checkbox"
-                  :checked="!settings.hiddenAccountIds.includes(account.id)"
-                  :aria-label="settings.hiddenAccountIds.includes(account.id) ? `Show ${account.email}` : `Hide ${account.email}`"
-                  @change="toggleAccountHidden(account.id, $event)"
-                />
-              </label>
+                <!-- row head: mark + honest identity + the visibility
+                     toggle (a real label — clicking the name toggles
+                     visibility, as before) + the editor chevron -->
+                <div class="flex items-center gap-2 px-3 py-2">
+                  <AccountIcon :account="account" :size="15" />
+                  <label class="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-3 [contain:inline-size]">
+                    <span class="min-w-0">
+                      <span class="block truncate text-[12.5px] font-medium">{{ settings.accountLabel(account) }}</span>
+                      <span class="agate block truncate">{{ account.email }} · {{ accounts.accountUnread(account.id) }} unread</span>
+                    </span>
+                    <input
+                      class="toggle toggle-sm flex-none"
+                      type="checkbox"
+                      :checked="!settings.hiddenAccountIds.includes(account.id)"
+                      :aria-label="settings.hiddenAccountIds.includes(account.id) ? `Show ${account.email}` : `Hide ${account.email}`"
+                      @change="toggleAccountHidden(account.id, $event)"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs btn-circle flex-none touch-target"
+                    :aria-expanded="accountEditorOpen(account.id)"
+                    :aria-label="`${accountEditorOpen(account.id) ? 'Close' : 'Edit'} preferences for ${settings.accountLabel(account)}`"
+                    :title="accountEditorOpen(account.id) ? 'Close' : 'Edit display name, color, icon, mark-as-read'"
+                    @click="toggleAccountEditor(account.id)"
+                  >
+                    <IconGlyph name="chevron-down" :size="12" :class="accountEditorOpen(account.id) ? '' : '-rotate-90'" class="text-base-content/55 transition-transform" />
+                  </button>
+                </div>
+
+                <!-- editor body: quiet agate fieldsets, tint choices —
+                     never solid-primary "selected" states -->
+                <div v-if="accountEditorOpen(account.id)" class="space-y-3 border-t border-base-300 px-3 pb-3 pt-3" data-testid="account-editor">
+                  <label class="block space-y-1">
+                    <span class="agate block font-semibold uppercase tracking-[0.08em] text-base-content/65">Display name</span>
+                    <input
+                      class="input input-sm h-8 w-full text-[12.5px]"
+                      type="text"
+                      :value="overrideLabel(account)"
+                      :placeholder="account.label"
+                      :aria-label="`Display name for ${account.email}`"
+                      @input="onLabelInput(account, $event)"
+                    />
+                    <span class="agate block">Empty shows the name from Thunderbird.</span>
+                  </label>
+
+                  <div class="space-y-1">
+                    <span class="agate block font-semibold uppercase tracking-[0.08em] text-base-content/65">Color</span>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button
+                        v-for="hue in 6"
+                        :key="hue - 1"
+                        type="button"
+                        class="h-5 w-5 rounded-sm"
+                        :style="{ background: `var(--acct-${hue - 1})` }"
+                        :aria-label="`Accent color ${hue} for ${settings.accountLabel(account)}`"
+                        :aria-pressed="overrideHue(account) === hue - 1"
+                        :class="overrideHue(account) === hue - 1 ? 'ring-2 ring-base-content/70 ring-offset-2 ring-offset-base-100' : 'opacity-75 hover:opacity-100'"
+                        @click="settings.setAccountOverride(account.id, { hue: overrideHue(account) === hue - 1 ? undefined : hue - 1 })"
+                      />
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-xs h-5 agate"
+                        :aria-pressed="overrideHue(account) === undefined"
+                        :class="overrideHue(account) === undefined ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                        title="Auto — the palette color this account was assigned"
+                        @click="settings.setAccountOverride(account.id, { hue: undefined })"
+                      >
+                        Auto
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="space-y-1">
+                    <span class="agate block font-semibold uppercase tracking-[0.08em] text-base-content/65">Icon</span>
+                    <div class="flex flex-wrap items-center gap-1" role="group" :aria-label="`Provider icon for ${settings.accountLabel(account)}`">
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-xs h-7 agate"
+                        :aria-pressed="!overrideIcon(account)"
+                        :class="!overrideIcon(account) ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                        title="Auto — detect the provider from the address"
+                        @click="settings.setAccountOverride(account.id, { icon: undefined })"
+                      >
+                        Auto
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-xs h-7 agate"
+                        :aria-pressed="overrideIcon(account) === 'letter'"
+                        :class="overrideIcon(account) === 'letter' ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                        title="Always the initial letter on the color chip"
+                        @click="settings.setAccountOverride(account.id, { icon: 'letter' })"
+                      >
+                        Letter
+                      </button>
+                      <button
+                        v-for="provider in PICKABLE_PROVIDERS"
+                        :key="provider"
+                        type="button"
+                        class="btn btn-ghost btn-xs h-7 w-7 p-0"
+                        :aria-pressed="overrideIcon(account) === provider"
+                        :aria-label="`${PROVIDER_NAMES[provider]} icon for ${settings.accountLabel(account)}`"
+                        :class="overrideIcon(account) === provider ? 'bg-primary/10 active-rule' : ''"
+                        :title="PROVIDER_NAMES[provider]"
+                        @click="setIcon(account, provider)"
+                      >
+                        <IconGlyph :name="PROVIDER_GLYPH[provider]" :size="14" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="flex items-center justify-between gap-3">
+                    <span class="min-w-0">
+                      <span class="block text-[12.5px] font-medium">Mark as read on open</span>
+                      <span class="agate block">“Default” follows the global switch, which is {{ settings.markReadOnOpen ? "on" : "off" }}.</span>
+                    </span>
+                    <div class="join flex-none" role="group" :aria-label="`Mark as read on open for ${settings.accountLabel(account)}`">
+                      <button
+                        v-for="state in MARK_READ_STATES"
+                        :key="state"
+                        type="button"
+                        class="btn btn-xs join-item agate"
+                        :aria-pressed="markReadState(account) === state"
+                        :class="markReadState(account) === state ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                        @click="setMarkRead(account, state)"
+                      >
+                        {{ state === "default" ? "Default" : state === "on" ? "On" : "Off" }}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="flex items-center justify-between gap-3">
+                    <span class="agate">Stored on this device.</span>
+                    <button
+                      v-if="settings.accountOverride(account.id)"
+                      type="button"
+                      class="btn btn-ghost btn-xs flex-none"
+                      @click="settings.resetAccountOverride(account.id)"
+                    >
+                      Reset to defaults
+                    </button>
+                  </div>
+                </div>
+              </div>
             </div>
 
             <div v-if="accounts.hasHiddenAccounts" class="alert alert-soft py-2.5" role="note">
-              <IconGlyph name="eye-off" :size="16" class="text-base-content/60" />
+              <IconGlyph name="eye-off" :size="16" class="text-base-content/55" />
               <span class="text-[12.5px]">
                 {{ settings.hiddenAccountIds.length }} of {{ accounts.accounts.length }} accounts hidden.
                 The folio in the top bar counts visible accounts only; the sidecar’s
@@ -870,41 +1004,45 @@ const appearanceSummary = computed(
           </div>
         </div>
 
-        <!-- Status (item 6): the live ops facts — versions, backend
-             health, feed cadence, cache. -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
-          <div class="card-body gap-3 p-4 md:p-5">
-            <h3 class="card-title text-[13px] font-semibold">Status</h3>
+        <!-- Review #19: ONE collapsed Diagnostics section holds the
+             engineer-facing facts — connection, capability matrix, the
+             posture notes — with plain language on the summary line. -->
+        <details class="card mt-4 border border-base-300 bg-base-100">
+          <summary
+            class="card-body cursor-pointer list-none gap-1 p-4 md:p-5 [&::-webkit-details-marker]:hidden"
+            aria-label="Diagnostics — expand or collapse"
+          >
+            <div class="flex items-center gap-2">
+              <IconGlyph name="chevron-down" :size="13" class="text-base-content/55 transition-transform" />
+              <h3 class="card-title flex-1 text-[13px] font-semibold">Diagnostics</h3>
+              <span
+                class="status flex-none"
+                :class="(health?.commonpost?.reachable ?? false) ? 'status-success' : 'status-error'"
+                aria-hidden="true"
+              />
+              <span class="agate flex-none" data-testid="diagnostics-summary">{{ diagnosticsSummary }}</span>
+            </div>
+          </summary>
 
-            <!-- minmax(0,1fr): the value column must shrink below the
-                 longest line (truncate handles the rest) — an auto minimum
-                 here blew the card past the phone viewport -->
-            <dl class="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1.5">
-              <template v-if="health?.version">
-                <dt class="agate w-28 text-right">Sidecar</dt>
-                <dd class="min-w-0 text-[12.5px] tabular">
-                  v{{ health.version }}
-                  <template v-if="health.imageTag"> · image {{ health.imageTag }}</template>
-                </dd>
-              </template>
-
-              <dt class="agate w-28 text-right">Backend</dt>
-              <dd class="flex min-w-0 items-center gap-2">
+          <div class="card-body gap-4 border-t border-base-300 p-4 md:p-5">
+            <!-- connection, in plain language -->
+            <div class="space-y-1.5">
+              <div class="flex items-center gap-2">
                 <span
-                  v-if="health"
-                  class="status"
-                  :class="health.commonpost?.reachable ? 'status-success' : 'status-error'"
+                  class="status flex-none"
+                  :class="(health?.commonpost?.reachable ?? false) ? 'status-success' : 'status-error'"
                   aria-hidden="true"
                 />
-                <span class="min-w-0 truncate text-[12.5px]">
-                  <template v-if="health?.commonpost?.reachable">
-                    sidecar up · {{ health.commonpost.serverInfo?.name ?? "commonpost" }}
-                    <template v-if="health.commonpost.serverInfo?.version">
-                      v{{ health.commonpost.serverInfo.version }}</template>
-                    <template v-if="health.commonpost.port"> · port {{ health.commonpost.port }}</template>
+                <span class="min-w-0 flex-1 text-[12.5px]">
+                  <template v-if="isMock">
+                    Demo register — the data lives in this browser tab's memory; nothing
+                    talks to Thunderbird.
                   </template>
-                  <template v-else-if="health">sidecar unreachable</template>
-                  <template v-else>checking…</template>
+                  <template v-else-if="health?.commonpost?.reachable">
+                    The Thunderbird bridge answers. <span class="tabular text-base-content/70">Checked {{ healthAge }}.</span>
+                  </template>
+                  <template v-else-if="health">The Thunderbird bridge is not answering — the register reads stale copies where it has them.</template>
+                  <template v-else>Checking the connection…</template>
                 </span>
                 <button
                   type="button"
@@ -915,29 +1053,51 @@ const appearanceSummary = computed(
                 >
                   <IconGlyph name="refresh" :size="12" :class="healthChecking ? 'animate-spin' : ''" />
                 </button>
-              </dd>
-
-              <dt class="agate w-28 text-right">Live updates</dt>
-              <dd class="min-w-0 text-[12.5px]" data-testid="feed-status">
-                <span v-if="mail.feedLine && mail.feedPollError" class="text-error">{{ mail.feedLine }}</span>
-                <template v-else-if="mail.feedLine">{{ mail.feedLine }}</template>
-                <template v-else>
-                  SSE stream with a 15 s heartbeat; the unread tally is re-checked every 60 s.
+              </div>
+              <!-- versions + uptime: the register's plumbing, named once -->
+              <dl class="grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-4 gap-y-1 pl-5">
+                <template v-if="health?.version">
+                  <dt class="agate w-24 text-right">Sidecar</dt>
+                  <dd class="min-w-0 text-[12.5px] tabular">
+                    v{{ health.version }}
+                    <template v-if="health.imageTag"> · image {{ health.imageTag }}</template>
+                  </dd>
                 </template>
-              </dd>
 
-              <dt class="agate w-28 text-right">Uptime</dt>
-              <dd class="min-w-0 text-[12.5px] tabular">
-                <template v-if="health?.uptime">{{ Math.round(health.uptime / 60) }} min sidecar uptime</template>
-                <template v-else>—</template>
-              </dd>
-            </dl>
+                <dt class="agate w-24 text-right">Bridge</dt>
+                <dd class="min-w-0 text-[12.5px]">
+                  <template v-if="health?.commonpost?.serverInfo?.name">
+                    {{ health.commonpost.serverInfo.name }}
+                    <template v-if="health.commonpost.serverInfo?.version">
+                      v{{ health.commonpost.serverInfo.version }}</template>
+                  </template>
+                  <template v-else>—</template>
+                </dd>
+
+                <dt class="agate w-24 text-right">Write path</dt>
+                <dd class="min-w-0 text-[12.5px]">
+                  <!-- outage 2026-11-28: the initialize probe can stay green
+                       while the tools/call bridge is wedged — say both. -->
+                  <template v-if="health?.bridge">{{ health.bridge.status === "ok" ? "ok" : health.bridge.status === "starting" ? "starting" : "down — retries continue" }}</template>
+                  <template v-else>—</template>
+                </dd>
+
+                <dt class="agate w-24 text-right">Uptime</dt>
+                <dd class="min-w-0 text-[12.5px] tabular">
+                  <template v-if="health?.uptime">running for {{ Math.round(health.uptime / 60) }} min</template>
+                  <template v-else>—</template>
+                </dd>
+
+                <dt class="agate w-24 text-right">Live updates</dt>
+                <dd class="min-w-0 text-[12.5px]" data-testid="feed-status">{{ feedCadenceLine }}</dd>
+              </dl>
+            </div>
 
             <!-- WP 4.7: what the sidecar currently holds cached answers for
                  (tool names + ages, refreshed on demand — never payloads) -->
             <div v-if="canCacheInfo" class="space-y-1">
               <div class="flex items-center gap-2">
-                <h4 class="agate flex-1 font-semibold uppercase tracking-[0.08em] text-base-content/55">Cached answers</h4>
+                <h4 class="agate flex-1 font-semibold uppercase tracking-[0.08em] text-base-content/65">Cached answers</h4>
                 <button
                   type="button"
                   class="btn btn-ghost btn-xs btn-circle"
@@ -948,21 +1108,79 @@ const appearanceSummary = computed(
                   <IconGlyph name="refresh" :size="12" :class="cacheChecking ? 'animate-spin' : ''" />
                 </button>
               </div>
-              <p v-if="cacheInfo" class="agate" data-testid="cache-widget">
-                cached answers: {{ cacheInfo.size }}<template v-if="cacheOldestSeconds !== null">, oldest {{ cacheOldestSeconds }} s</template>
+              <p v-if="cacheInfo" class="agate pl-5" data-testid="cache-widget">
+                {{ cacheInfo.size }} answers<template v-if="cacheOldestSeconds !== null"> · oldest {{ cacheOldestSeconds }} s</template>
               </p>
-              <p v-else class="agate" role="status">Reading the cache stats…</p>
+              <p v-else-if="useConnectionStore().sessionExpired" class="agate pl-5" role="status">
+                Cache stats sit behind the expired session too — sign in from a new tab.
+              </p>
+              <p v-else class="agate pl-5" role="status">Reading the cache stats…</p>
             </div>
-          </div>
-        </div>
 
-        <!-- About (item 6): the app version and the honest posture notice. -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
-          <div class="card-body gap-3 p-4 md:p-5">
-            <h3 class="card-title text-[13px] font-semibold">About</h3>
+            <hr class="border-base-300" />
 
-            <p class="text-[12.5px] tabular">Talaria v{{ appVersion }}</p>
+            <!-- WP 6.1: the capability matrix — what this register may do,
+                 straight from the probes. Plain intro; the details are the
+                 honest tool names (review #19: no tier codes, no jargon
+                 chips — the top bar's posture chip is the one legend). -->
+            <div>
+              <h3 class="mb-1 text-[13px] font-semibold">What this register may do</h3>
+              <p class="agate mb-2">
+                Read, organize, compose and delete — each row lights up when the
+                Thunderbird add-on lists the tool. Anything turned off there stays off here.
+              </p>
 
+              <template v-if="capabilities.report">
+                <div class="grid gap-x-6 gap-y-3 md:grid-cols-2">
+                  <div v-for="group in TOOL_GROUPS" :key="group.label">
+                    <h4 class="agate mb-1 font-semibold uppercase tracking-[0.08em] text-base-content/65">{{ group.label }}</h4>
+                    <ul class="space-y-0.5">
+                      <li
+                        v-for="row in group.rows"
+                        :key="row.name"
+                        class="flex items-center gap-2 rounded-sm px-1 py-0.5 text-[12.5px]"
+                      >
+                        <span
+                          class="status flex-none"
+                          :class="capabilities.hasTool(row.name) ? 'status-success' : 'status-neutral'"
+                          aria-hidden="true"
+                        />
+                        <span
+                          class="min-w-0 flex-1 truncate"
+                          :class="capabilities.hasTool(row.name) ? '' : 'text-base-content/65'"
+                          :title="`${row.name} — ${capabilities.hasTool(row.name) ? 'enabled' : row.disabledLabel ?? 'not enabled'}`"
+                        >
+                          {{ row.label }}
+                        </span>
+                        <span
+                          v-if="!capabilities.hasTool(row.name)"
+                          class="agate flex-none max-w-[18ch] truncate text-right text-base-content/65"
+                          :title="row.disabledLabel ?? 'not enabled'"
+                        >
+                          {{ row.disabledLabel ?? "not enabled" }}
+                        </span>
+                      </li>
+                    </ul>
+                  </div>
+                </div>
+
+                <div v-if="capabilities.report.accounts.length" class="space-y-1">
+                  <h4 class="agate font-semibold uppercase tracking-[0.08em] text-base-content/65">Account access</h4>
+                  <p v-for="account in capabilities.report.accounts" :key="account.id" class="agate">
+                    {{ account.name }} · {{ account.type.toUpperCase() }}
+                  </p>
+                </div>
+              </template>
+              <p v-else-if="capabilities.probeFailed" class="agate">
+                The capability probe could not be read — the matrix stays empty rather than guessing.
+              </p>
+              <p v-else class="agate" role="status">Asking the register what it may do…</p>
+            </div>
+
+            <hr class="border-base-300" />
+
+            <!-- the honest posture notes (the About card, folded in; the
+                 version badge lives in the page head) -->
             <div class="alert alert-soft py-2.5" role="note">
               <IconGlyph name="book" :size="16" class="text-base-content/60" />
               <span v-if="posture === 'send-enabled'" class="text-[12.5px]">
@@ -973,14 +1191,14 @@ const appearanceSummary = computed(
                 flow keep their documented behavior.
               </span>
               <span v-else-if="posture === 'organize-drafts'" class="text-[12.5px]">
-                <strong class="font-semibold">Organize + drafts tier (W1 + W2).</strong>
+                <strong class="font-semibold">Organize + drafts.</strong>
                 Read/unread, flag, move, folder creation and draft-only composition
                 (reply, reply-all, forward, new mail) are enabled. Sending is not part
                 of Talaria — drafts wait in your mailbox for Thunderbird or your phone.
                 Deletion stays in Thunderbird.
               </span>
               <span v-else-if="posture === 'organize'" class="text-[12.5px]">
-                <strong class="font-semibold">Organize tier (W1).</strong>
+                <strong class="font-semibold">Organize.</strong>
                 Mark read/unread, flag, move and folder creation are enabled
                 server-side and in this view. Compose, drafts and every kind of
                 deletion stay in Thunderbird.
@@ -996,13 +1214,8 @@ const appearanceSummary = computed(
                 filing views only — compose, move and delete stay in Thunderbird.
               </span>
             </div>
-
-            <p v-if="ui.backendKind === 'mock'" class="agate text-warning" role="status">
-              Demo data — mock backend. Settings still persist, but nothing here
-              talks to Thunderbird.
-            </p>
           </div>
-        </div>
+        </details>
       </div>
     </div>
   </section>

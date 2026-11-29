@@ -5,6 +5,7 @@
 
 import { computed, ref } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import { vDismiss } from "../composables/dismiss";
 import type { MessageRef } from "../api";
 import { useMailStore } from "../stores/mail";
 
@@ -58,22 +59,14 @@ function toggle(tag: string) {
 function close() {
   root.value?.removeAttribute("open");
 }
-
-function onPanelKeydown(event: KeyboardEvent) {
-  if (event.key === "Escape" && root.value?.open) {
-    event.preventDefault();
-    event.stopPropagation();
-    close();
-  }
-}
 </script>
 
 <template>
   <details
     ref="root"
+    v-dismiss
     class="dropdown"
     :class="disabled || items.length === 0 ? 'pointer-events-none opacity-40' : ''"
-    @keydown="onPanelKeydown"
   >
     <summary class="btn btn-ghost btn-sm gap-1 px-2 text-base-content/80">
       <IconGlyph name="bookmark" :size="14" />
@@ -102,12 +95,12 @@ function onPanelKeydown(event: KeyboardEvent) {
         >
           <IconGlyph v-if="currentTags.has(tag)" name="check" :size="10" />
         </span>
-        <span class="badge badge-dash badge-sm agate !h-auto !py-0.5 !font-normal">{{ tag }}</span>
-        <span class="agate ml-auto text-right text-base-content/55">
+        <span class="badge tag-chip badge-sm agate !h-auto !py-0.5 !font-normal">{{ tag }}</span>
+        <span class="agate ml-auto text-right text-base-content/65">
           {{ currentTags.has(tag) ? "remove" : "add" }}
         </span>
       </button>
-      <p class="agate border-t border-base-300 px-2 pb-0.5 pt-1 text-base-content/55">
+      <p class="agate border-t border-base-300 px-2 pb-0.5 pt-1 text-base-content/65">
         Tags are labels only — nothing here files or sends.
       </p>
     </div>

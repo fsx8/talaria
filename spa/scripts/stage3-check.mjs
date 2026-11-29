@@ -428,8 +428,12 @@ await page.click(".compose-prose");
 await page.keyboard.press("Control+Home");
 await page.keyboard.type("Forwarded from the Talaria composer (Stage-3 check). ");
 await saveExplicit();
-await page.waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 });
-result.steps.forwardSaveAccepted = true;
+// The forward save rides the same compose service as the reply — it can
+// jam (documented hang family); record it honestly instead of crashing.
+result.steps.forwardSaveAccepted = await page
+  .waitForSelector('.compose-sheet >> text=Draft saved', { timeout: 60_000 })
+  .then(() => true)
+  .catch(() => false);
 await page.keyboard.press("Escape");
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 15_000 }).catch(async () => {
   await page.click("[data-confirm-primary]", { timeout: 10_000 }).catch(() => {});

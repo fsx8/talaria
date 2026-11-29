@@ -5,6 +5,7 @@
 import { defineStore } from "pinia";
 import { purgeMessageCache } from "../api/body-cache";
 import type { Account } from "../api/types";
+import type { ProviderId } from "../composables/providerIcon";
 import { normalizeWhitelistDomain } from "../composables/senderDomain";
 import { resolveThemeId, themeEntry } from "../theming";
 
@@ -12,6 +13,9 @@ import { resolveThemeId, themeEntry } from "../theming";
  * User preferences (Round 2): theme, account-label mode, list density —
  * typed, with defaults, persisted in localStorage. Every consumer (rail
  * account rows, TopBar gear, Settings page) reads this store reactively.
+ * Per-account overrides live in `accounts`: client-side preference only,
+ * keyed by the backend's stable account id — an account absent from the
+ * map runs on the global defaults.
  */
 
 export type AccountLabelMode = "email" | "identity";
@@ -20,6 +24,23 @@ export type Density = "comfortable" | "compact";
 export type SearchScope = "all" | "account" | "folder";
 /** WP 2.23: the reader prose size — the register never scales. */
 export type ReaderTextScale = "s" | "m" | "l";
+
+/**
+ * Per-account preference override (Settings → Accounts). Every field is
+ * optional; only present fields change behavior. Stored on this device —
+ * the sidecar keeps no per-account settings.
+ */
+export interface AccountOverride {
+  /** Display-name override — wins everywhere the account name renders. */
+  label?: string;
+  /** Manual hue pin (0–5); absent = the auto-assigned colorIndex. */
+  hue?: number;
+  /** Provider glyph; absent = auto-detect from the address domain,
+   *  "letter" = always the initial-on-chip avatar. */
+  icon?: ProviderId | "letter";
+  /** Per-account override of the global mark-as-read-on-open switch. */
+  markReadOnOpen?: boolean;
+}
 
 /** WP 2.23: the painted token per preference ("m" = empty → the style.css default). */
 const READER_PROSE_SIZE: Record<ReaderTextScale, string> = {
@@ -67,6 +88,10 @@ export interface SettingsSnapshot {
    *  connections). Default OFF — bodies persist in the browser profile's
    *  disk storage (README + Settings privacy notice). */
   offlineBodyCache: boolean;
+  /** Per-account overrides, keyed by the backend's account id. Unknown
+   *  ids are harmless (they override nothing); the load validator drops
+   *  unusable entries and clamps hues. */
+  accounts: Record<string, AccountOverride>;
 }
 
 const STORAGE_KEY = "talaria.settings";
@@ -88,7 +113,48 @@ const DEFAULTS: SettingsSnapshot = {
   readerTextScale: "m",
   richPush: false,
   offlineBodyCache: false,
+  accounts: {},
 };
+
+/** Icon values the validator accepts (the ProviderId union + "letter"). */
+const OVERRIDE_ICONS: ReadonlySet<string> = new Set([
+  "gmail",
+  "outlook",
+  "yahoo",
+  "apple",
+  "proton",
+  "gmx",
+  "webde",
+  "fastmail",
+  "zoho",
+  "local",
+  "letter",
+]);
+
+/** Per-account overrides: valid shapes kept, everything else dropped —
+ *  non-object values and unusable entries are pruned, labels trimmed
+ *  (empty → dropped), hues clamped to 0–5, icons whitelist-checked.
+ *  Ids without a live account are kept (absent account = defaults;
+ *  they override nothing), so a stale snapshot can never break a load. */
+function normalizeAccountOverrides(raw: unknown): Record<string, AccountOverride> {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, AccountOverride> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!id || value === null || typeof value !== "object" || Array.isArray(value)) continue;
+    const v = value as Record<string, unknown>;
+    const entry: AccountOverride = {};
+    if (typeof v.label === "string" && v.label.trim()) entry.label = v.label.trim();
+    if (typeof v.hue === "number" && Number.isFinite(v.hue)) {
+      entry.hue = Math.min(5, Math.max(0, Math.round(v.hue)));
+    }
+    if (typeof v.icon === "string" && OVERRIDE_ICONS.has(v.icon)) {
+      entry.icon = v.icon as ProviderId | "letter";
+    }
+    if (typeof v.markReadOnOpen === "boolean") entry.markReadOnOpen = v.markReadOnOpen;
+    if (Object.keys(entry).length > 0) out[id] = entry;
+  }
+  return out;
+}
 
 function isValidThemeId(id: unknown): id is string {
   return typeof id === "string" && (id === "system" || themeEntry(id) !== undefined);
@@ -103,6 +169,7 @@ function load(): SettingsSnapshot {
       if (legacy === "light" || legacy === "dark" || legacy === "system") {
         const migrated: SettingsSnapshot = {
           ...DEFAULTS,
+          accounts: {},
           themeId: legacy === "light" ? "talaria-light" : legacy === "dark" ? "talaria-dark" : "system",
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(migrated));
@@ -150,12 +217,16 @@ function load(): SettingsSnapshot {
           parsed.offlineBodyCache === undefined
             ? DEFAULTS.offlineBodyCache
             : parsed.offlineBodyCache === true,
+        accounts: normalizeAccountOverrides(parsed.accounts),
       };
     }
   } catch {
     /* storage unavailable or corrupt — defaults */
   }
-  return { ...DEFAULTS };
+  // A FRESH accounts map every call — DEFAULTS.accounts is shared module
+  // state, and a shallow spread would hand every store the same object
+  // (the first override write would pollute all later stores).
+  return { ...DEFAULTS, accounts: {} };
 }
 
 function persist(snapshot: SettingsSnapshot) {
@@ -177,6 +248,30 @@ export const useSettingsStore = defineStore("settings", {
     isDark(state): boolean {
       const entry = themeEntry(state.themeId === "system" ? this.resolvedThemeId : state.themeId);
       return entry?.scheme === "dark";
+    },
+    /** The raw per-account override, or null when the account runs on
+     *  the global defaults. */
+    accountOverride(state): (accountId: string) => AccountOverride | null {
+      return (accountId: string): AccountOverride | null => state.accounts[accountId] ?? null;
+    },
+    /** The hue an account's chip paints with: the manual pin when
+     *  present, else the auto-assigned palette index. */
+    accountHue(state): (account: Account) => number {
+      return (account: Account): number => {
+        const hue = state.accounts[account.id]?.hue;
+        return typeof hue === "number" ? hue : account.colorIndex;
+      };
+    },
+    /** Mark-as-read-on-open, resolved per account: the override when the
+     *  account carries one, the global switch otherwise. */
+    markReadOnOpenFor(state): (accountId: string | null) => boolean {
+      return (accountId: string | null): boolean => {
+        if (accountId) {
+          const override = state.accounts[accountId];
+          if (override && typeof override.markReadOnOpen === "boolean") return override.markReadOnOpen;
+        }
+        return state.markReadOnOpen;
+      };
     },
   },
 
@@ -232,6 +327,11 @@ export const useSettingsStore = defineStore("settings", {
         readerTextScale: this.readerTextScale,
         richPush: this.richPush,
         offlineBodyCache: this.offlineBodyCache,
+        // Deep-copy each entry — callers mutating a snapshot must never
+        // alias live state.
+        accounts: Object.fromEntries(
+          Object.entries(this.accounts).map(([id, override]) => [id, { ...override }]),
+        ),
       };
     },
 
@@ -376,10 +476,59 @@ export const useSettingsStore = defineStore("settings", {
     },
 
     /** The rail label for an account, per the label mode (the Round-2 fix:
-     *  email addresses are distinct where identity names collide). */
+     *  email addresses are distinct where identity names collide). A
+     *  per-account display-name override wins over both. */
     accountLabel(account: Account): string {
+      const override = this.accounts[account.id]?.label;
+      if (override) return override;
       if (this.accountLabelMode === "email") return account.email || account.label;
       return account.label || account.email;
+    },
+
+    /* ---- Per-account overrides (Settings → Accounts) ---- */
+
+    /**
+     * Merge one field-batch into an account's override and persist.
+     * Absent fields keep their current value; a field set to EXPLICIT
+     * `undefined` drops back to the default; an override that ends up
+     * empty removes itself entirely (absent account = full defaults).
+     */
+    setAccountOverride(accountId: string, patch: { label?: string | undefined; hue?: number | undefined; icon?: ProviderId | "letter" | undefined; markReadOnOpen?: boolean | undefined }) {
+      const next: AccountOverride = { ...this.accounts[accountId] };
+      if (Object.hasOwn(patch, "label")) {
+        if (patch.label === undefined) delete next.label;
+        else next.label = patch.label;
+      }
+      if (Object.hasOwn(patch, "hue")) {
+        if (patch.hue === undefined) delete next.hue;
+        else next.hue = patch.hue;
+      }
+      if (Object.hasOwn(patch, "icon")) {
+        if (patch.icon === undefined) delete next.icon;
+        else next.icon = patch.icon;
+      }
+      if (Object.hasOwn(patch, "markReadOnOpen")) {
+        if (patch.markReadOnOpen === undefined) delete next.markReadOnOpen;
+        else next.markReadOnOpen = patch.markReadOnOpen;
+      }
+      if (Object.keys(next).length === 0) {
+        const { [accountId]: _dropped, ...rest } = this.accounts;
+        this.accounts = rest;
+      } else {
+        // Copy-on-write: never mutate the map another store may share.
+        this.accounts = { ...this.accounts, [accountId]: next };
+      }
+      persist(this.snapshot());
+    },
+
+    /** Reset one account to full defaults — the override record is
+     *  dropped outright. No-op for an account without one. */
+    resetAccountOverride(accountId: string) {
+      if (!(accountId in this.accounts)) return;
+      const next = { ...this.accounts };
+      delete next[accountId];
+      this.accounts = next;
+      persist(this.snapshot());
     },
   },
 });

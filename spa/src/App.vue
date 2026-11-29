@@ -21,7 +21,7 @@ import { useAppBadge } from "./composables/useAppBadge";
 import { loadBootSnapshot, persistBootSnapshot } from "./stores/boot";
 import { useAccountsStore } from "./stores/accounts";
 import { useComposeStore } from "./stores/compose";
-import { useConnectionStore } from "./stores/connection";
+import { isSessionExpiredError, useConnectionStore } from "./stores/connection";
 import { useMailStore } from "./stores/mail";
 import { useUiStore } from "./stores/ui";
 
@@ -377,7 +377,11 @@ onMounted(async () => {
       void accounts.refreshUnread();
       void mail.refresh();
     }
-  } catch {
+  } catch (cause) {
+    // An expired access session answers the bootstrap with the login page
+    // (outage 2026-11-28, layer 4) — name it before the classic-burst
+    // fallback, whose own failures classify the same way.
+    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
     // No bootstrap (transient 502, old sidecar): fall back to the classic
     // boot burst — the snapshot, if any, is already on screen.
     await accounts.load().catch(() => {});
@@ -443,7 +447,11 @@ onBeforeUnmount(() => {
     <SettingsView v-else class="min-h-0 flex-col lg:col-span-2" />
   </div>
 
-  <PhoneNav v-if="ui.activeView === 'mail'" />
+  <!-- review #27/#28: the phone nav is on every view (views only — the
+       hamburger owns folders, search stays in the top bar) and steps
+       aside while the rail drawer is open, so the scrim covers the whole
+       screen and nothing under the drawer stays tappable -->
+  <PhoneNav v-if="!ui.railDrawerOpen" />
 
   <!-- write-action confirmations (W1 organize) -->
   <ToastOutlet />

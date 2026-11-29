@@ -159,13 +159,14 @@ const batchButtonsInsidePane = (p) =>
   await ctx.close();
 }
 
-/* ---- desktop 1366×768: reader toolbar counter + Print in viewport ---- */
+/* ---- desktop 1366×768: reader counter + Print in viewport ---- */
 {
   const { ctx, p } = await newPage(1366, 768);
   await clickMailRow(p);
   result.steps.toolbar1366 = await p.evaluate(() => {
+    // review #3: the counter left the toolbar for the subject block
+    const counter = [...document.querySelectorAll("article.record-sheet span")].find((s) => /of \d+ shown/.test(s.textContent ?? ""));
     const toolbar = document.querySelector("article .flex.flex-wrap.items-center.gap-1");
-    const counter = [...(toolbar?.querySelectorAll("span") ?? [])].find((s) => /of \d+ shown/.test(s.textContent ?? ""));
     const printBtn = toolbar?.querySelector('button[aria-label="Print this record"]');
     const cr = counter?.getBoundingClientRect();
     const pr = printBtn?.getBoundingClientRect();
@@ -201,10 +202,30 @@ const batchButtonsInsidePane = (p) =>
   result.steps.reader390 = readerFit;
   result.steps.readerFits390 = readerFit.docScroll <= readerFit.innerWidth && readerFit.sectionW === readerFit.innerWidth;
 
-  // back to the list; select mode on a phone — batch bar must wrap, not clip
-  await p.keyboard.press("Escape"); // close reader → back to the list
-  await p.waitForTimeout(400);
-  await p.click('button[aria-label="Select entries for batch actions"]');
+  /* review #1: EVERY route must fit the phone viewport — settings (527 px)
+   * and agenda (472 px) used to slice off-screen because the shell's grid
+   * track was `1fr` (= minmax(auto, 1fr)) and a wide child widened it. */
+  result.steps.routeOverflow390 = {};
+  for (const route of ["/", "/settings", "/agenda", "/contacts"]) {
+    await p.goto(`${BASE}${route}`, { waitUntil: "domcontentloaded" });
+    await p.waitForTimeout(900);
+    result.steps.routeOverflow390[route] = await p.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+    }));
+  }
+  result.steps.routeFits390 = Object.values(result.steps.routeOverflow390)
+    .every((m) => m.scrollWidth <= m.innerWidth);
+
+  // back to the list; select mode on a phone — the entry lives inside the
+  // Filter disclosure (review #15), the batch bar must wrap, not clip
+  await p.goto(BASE, { waitUntil: "domcontentloaded" });
+  await p.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+  await p.waitForTimeout(600);
+  await p.click('[data-testid="filter-menu"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });
+  await p.click('[data-testid="select-row-phone"]');
+  await p.waitForTimeout(300);
   await p.locator('input[type=checkbox]').first().click();
   await p.waitForTimeout(300);
   result.steps.batchBarPhone = await batchButtonsInsidePane(p);
@@ -250,7 +271,7 @@ const batchButtonsInsidePane = (p) =>
       el.textContent?.includes("Trash"),
     );
     const label = row?.querySelector("button.flex-1");
-    return label?.className.includes("text-base-content/55") ?? false;
+    return label?.className.includes("text-base-content/65") ?? false;
   });
   // scope into the account's Trash via its ordinary row
   const trashBtn = p.locator("aside button", { hasText: "Trash" }).first();
@@ -393,7 +414,7 @@ const batchButtonsInsidePane = (p) =>
   await p.waitForSelector('[role="menu"][aria-label="Tags"]', { timeout: 3_000 });
   await p.click('[role="menu"][aria-label="Tags"] button:has-text("To Do")');
   await p.waitForTimeout(900);
-  result.steps.tagChipAppears = await p.$$eval("article.record-sheet .badge-dash", (els) =>
+  result.steps.tagChipAppears = await p.$$eval("article.record-sheet .tag-chip", (els) =>
     els.some((b) => (b.textContent ?? "").trim() === "To Do" && b.closest('[role="menu"]') === null && b.offsetParent !== null),
   );
   result.steps.tagToast = await p.$$eval(".toast", (els) =>
@@ -405,7 +426,7 @@ const batchButtonsInsidePane = (p) =>
   await p.waitForSelector('[role="menu"][aria-label="Tags"]', { timeout: 3_000 });
   await p.click('[role="menu"][aria-label="Tags"] button:has-text("To Do")');
   await p.waitForTimeout(700);
-  result.steps.tagChipRemoved = await p.$$eval("article.record-sheet .badge-dash", (els) =>
+  result.steps.tagChipRemoved = await p.$$eval("article.record-sheet .tag-chip", (els) =>
     !els.some((b) => (b.textContent ?? "").trim() === "To Do" && b.closest('[role="menu"]') === null && b.offsetParent !== null),
   );
 
@@ -461,9 +482,12 @@ const batchButtonsInsidePane = (p) =>
   ));
 
   // WP 4.5: Match all (N) marks every match read — the head count settles.
+  // (Review #9: the control lives inside the Filter disclosure now.)
   await p.fill("#talaria-search", "Rechnung");
   await p.waitForTimeout(1_000);
-  const matchBtn = p.locator('button:has-text("Match all")').first();
+  await p.click('[data-testid="filter-menu"]');
+  await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });
+  const matchBtn = p.locator('div[role="menu"][aria-label="Filters"] button:has-text("Match all")').first();
   result.steps.matchAllShown = await matchBtn.isVisible();
   await matchBtn.click();
   await p.waitForFunction(
@@ -748,6 +772,7 @@ finish("w1-mock-check", result, {
     "batchBarDesktop",
     "batchBarPhone",
     "reader390",
+    "routeOverflow390",
     "toolbar1366",
     "discardedScopeHead",
     "discardedRows",

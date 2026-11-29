@@ -236,6 +236,8 @@ export const useAccountsStore = defineStore("accounts", {
         }
       } catch (cause) {
         this.error = cause instanceof Error ? cause.message : "Loading the accounts failed.";
+        const { isSessionExpiredError, useConnectionStore } = await import("./connection");
+        if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
       } finally {
         this.loading = false;
       }

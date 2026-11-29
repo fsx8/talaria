@@ -77,6 +77,12 @@ export default defineConfig({
     ...(process.env.TALARIA_MESSAGE_FIXTURE === "1" ? [messageFixturePlugin()] : []),
     VitePWA({
       registerType: "autoUpdate",
+      // The generated sw.js carries skipWaiting() + clientsClaim()
+      // (autoUpdate); the last mile — reloading a page whose worker was
+      // replaced — is owned by spa/src/pwa.ts (guarded reload +
+      // foreground update checks). null disables the plugin's bare
+      // registerSW.js injection, which had neither.
+      injectRegister: null,
       includeAssets: ["favicon.svg", "apple-touch-icon.png"],
       // Chrome fetches the manifest WITHOUT credentials even same-origin —
       // behind the production origin's Cloudflare Access the credential-less

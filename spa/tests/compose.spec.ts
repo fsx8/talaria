@@ -564,7 +564,11 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     };
     useMailStore().messages = [summary];
     await compose.openDraft(id);
-    expect(compose.open).toBe(true);
+    // Earlier tests schedule real-timer mark-as-read callbacks; under
+    // full-suite load one can fire into this test's fresh pinia between
+    // openDraft's awaits — wait for the sheet state to settle instead of
+    // racing it.
+    await vi.waitFor(() => expect(compose.open).toBe(true));
     expect(compose.draftId).toBe(id);
     return { compose, backend, id, draftsPath };
   }

@@ -11,6 +11,7 @@ import { createApp } from "vue";
 import App from "./App.vue";
 import { useSettingsStore } from "./stores/settings";
 import { useUiStore } from "./stores/ui";
+import "./pwa"; // SW registration + update last mile (see pwa.ts)
 
 const app = createApp(App);
 app.use(createPinia());

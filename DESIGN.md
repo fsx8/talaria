@@ -88,7 +88,16 @@ together.
   single-message delete in those scopes). Layout: fixed header areas,
   the folder area scrolls on its own (`flex-1 min-h-0`), searches,
   agenda and footer stay pinned below — a long folder list never pushes
-  them into the page scroll.
+  them into the page scroll. The rail's right column pair means ONE
+  thing per column everywhere (round 2 finding 6c): totals in agate
+  ink, then a "·", then the working unread number in primary — the same
+  format on account rows and folder rows.
+- **Per-account preferences are marginalia on this device (Settings →
+  Accounts).** A display-name override, a hue pin, a provider-glyph
+  choice and a per-account mark-as-read-on-open ride in the settings
+  snapshot's `accounts` map — client-side only, absent account = full
+  defaults; the copy says "stored on this device" because the sidecar
+  keeps no per-account settings.
 
 ## Surfaces
 
@@ -97,11 +106,13 @@ together.
 | `.record-sheet` | The lifted paper of reader/composer (base-100 + sheet shadow) |
 | `.register-row` | One register page row; rhythm via `--row-pad-y` (density) |
 | `.agate` | Small tabular meta line (11.5px, tabular-nums, 66% ink) |
-| `.masthead-rule` | The 2px accent rule under the wordmark |
+| `.masthead-rule` | The 2px accent masthead rule — the app's identity mark (the wordmark is retired, owner decision; the rule carries on) |
 | `.unread-dot` | The accent-colored mark — always paired with heavier ink, never color alone |
-| `.account-chip` | Per-account hue chip (6 stable hues mapped to semantic tokens) |
-| `.register-prose` | Reading typography (Golos Text, 15.5px/1.65 default — scaleable S/M/L via the `--register-prose-size` setting, WP 2.23; the register and agate never scale), max 68ch — table-mail bodies escape the measure (`.prose-wide`, item 8) |
+| `.account-chip` | Per-account hue chip (6 stable hues mapped to semantic tokens) — the register's filed-under marker |
+| `.account-letter` | The account's letter avatar — initial on the hue tint, where no provider glyph applies. Provider marks (`provider-*` in IconGlyph) are drawn SVG in the same 24×24/1.6-stroke discipline: bundled, monochrome `currentColor`, never fetched favicons (zero external requests) |
+| `.register-prose` | Reading typography (Golos Text, 15.5px/1.65 default — scaleable S/M/L via the `--register-prose-size` setting, WP 2.23; the register and agate never scale), measure `min(68ch, 34em)` — table-mail bodies escape the measure (`.prose-wide`, item 8) |
 | `.marginalia` | Toast slips (180ms rise) |
+| `.tag-chip` | A tag as a quiet SOLID chip — tint + ink (round 2 finding 6d; the dashed placeholder look is retired) |
 | `.pending-line` | Inline agate loading line — delayed ≥300 ms, never inside the fast-answer window |
 | `.skeleton` | Pending shape — mirrors the surface's row rhythm, pulse collapses under reduced motion |
 | `.flip-step` / `.arrive-step` | Motion: ≤120 ms two-frame steps, no long eases |
@@ -118,13 +129,41 @@ classes (`base-100/200/300`, `base-content`, `primary`, `accent`, …) so the
 - **Blue is the working color.** Rulings between data rows are
   `border-base-300`. Red survives only as `error` (and the light theme's
   paper drift), reserved — never decorative.
+- **Solid primary fills exactly ONE thing per surface (review
+  2026-11-28).** In the app chrome that is the compose entry; inside a
+  form or menu it is the one affirmative action (Send, Save draft, Keep,
+  Create). Everything else that is merely *active* — filter toggles,
+  active tag chips, chosen radio cards, selected books, checked
+  checkboxes — speaks in tint (`bg-primary/10` or `badge-soft`) plus
+  heavier ink, and where the surface has room, a quiet 2 px left rule
+  (`.active-rule`, a 55% primary mix). A solid primary ring stays
+  reserved for `:focus-visible` and the drop target; using it as an
+  active-state border makes chosen settings read as validation errors
+  (review #5). Round 2 (finding 6a) settled the rule's own voice: it
+  marks the SELECTED control, never "changed" — the choice is already
+  explained by the control itself (radio, `aria-pressed`), so the rule
+  went quieter instead of gaining a changed-marker/reset apparatus.
+- **Ink floors (review 2026-11-28).** Meta TEXT sits at ≥
+  `text-base-content/65` — at agate sizes anything below fails AA on the
+  light paper (measured: /55 ≈ 3.6:1, /60 ≈ 4.2:1, /65 ≈ 4.8:1; pinned by
+  `tests/contrast-floor.spec.ts` against the theme tokens). Icons may
+  stay at /55 — the floor is for text.
 - The app ground is never flat: two faint corner tints ("quiet drift"),
   colored by the active theme.
 
 ## Type & space
 
 - **Archivo Variable** for UI, **Golos Text Variable** for reading.
-- Base 14px UI, 15.5px reading; agate for meta.
+- Base 14px UI, 15.5px reading; agate for meta. The hierarchy leads
+  (review 2026-11-28): a register row's SENDER is 12.5px (medium when
+  unread, muted when read) and its SUBJECT is 13.5px semibold — the who
+  recedes, the content leads. Screen titles ("All mail", "Contacts",
+  "Agenda", "Settings") are 15px semibold, above row ink. The reader's
+  subject is 22–24px with breathing room before the meta grid.
+- **The prose measure is `min(68ch, 34em)`** (composer: `min(72ch,
+  36em)`). In Golos Text `ch` is the width of "0", so a bare `68ch`
+  renders ~80-character lines — the em arm is the honest ~64–68
+  characters.
 - Radii are sharp (`0.25rem` everywhere) — a printed register, not an app
   card farm. Shadows exist to lift sheets, not to decorate.
 
@@ -147,6 +186,16 @@ past the 300 ms window, and static under reduced motion.
   agate-subtle, the thumb gets a real target.
 - Every icon-only control carries an `aria-label`; the register list is a
   `listbox` (`role=option` rows), the view switcher a `tablist`.
+- **Floating surfaces share one dismissal (review round 2, 2026-11-28).**
+  Every dropdown and popover — theme picker, Filter disclosure, date-range,
+  list-mode menu, move/tag pickers, search-operators help, save-search, the
+  digest slip, the record actions menu — closes on an outside pointerdown,
+  on Escape (focus returns to the trigger; the panel yields to the overlays
+  that own the keyboard first: composer, palette, shortcuts, rail drawer,
+  phone reader), and on a view or scope change. One directive,
+  `composables/dismiss.ts`, owns this — no component rolls its own close
+  logic. The rail's inline create forms (virtual folder, subfolder) follow
+  the same contract and additionally die on navigation.
 - **Icon-only is the default for unambiguous controls (owner feedback
   item 5, 2026-11-26).** When a drawn glyph names the control, it
   renders icon-only (with `aria-label` + `title` — both, always).

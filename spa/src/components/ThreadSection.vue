@@ -147,7 +147,7 @@ function listStamp(iso: string): string {
       <h3 v-if="mail.threadSummaries.length > 0" class="text-[12px] font-semibold">
         Thread · {{ mail.threadSummaries.length }} messages
       </h3>
-      <h3 v-else class="text-[12px] font-semibold text-base-content/55">Thread</h3>
+      <h3 v-else class="text-[12px] font-semibold text-base-content/65">Thread</h3>
       <!-- WP 2.6: reply to the newest member of this conversation
            (item 5: icon-only; the glyph names it) -->
       <button
@@ -203,7 +203,7 @@ function listStamp(iso: string): string {
           </span>
           <span class="min-w-0 flex-1 line-clamp-1 text-[12.5px]" :class="entry.isCurrent ? 'font-semibold' : 'text-base-content/70'">
             {{ parseAddress(entry.summary.author).name }}
-            <span v-if="!entry.isCurrent && entry.summary.subject !== mail.selectedDetail?.subject" class="text-base-content/55">
+            <span v-if="!entry.isCurrent && entry.summary.subject !== mail.selectedDetail?.subject" class="text-base-content/65">
               — {{ entry.summary.subject }}
             </span>
           </span>
@@ -231,7 +231,7 @@ function listStamp(iso: string): string {
           <button
             type="button"
             class="btn btn-ghost btn-circle h-7 w-7 touch-target border-base-300 bg-base-100/90 [--hit-inset:-5px]"
-            :class="entry.summary.read ? 'text-base-content/60' : 'text-primary'"
+            :class="entry.summary.read ? 'text-base-content/65' : 'text-primary'"
             :title="entry.summary.read ? 'Mark unread' : 'Mark read'"
             :aria-label="`${entry.summary.read ? 'Mark unread' : 'Mark read'}: ${entry.summary.subject}`"
             @click.stop="toggleRowRead({ id: entry.summary.id, folderPath: entry.summary.folderPath, read: entry.summary.read })"
@@ -241,7 +241,7 @@ function listStamp(iso: string): string {
           <button
             type="button"
             class="btn btn-ghost btn-circle h-7 w-7 touch-target border-base-300 bg-base-100/90 [--hit-inset:-5px]"
-            :class="entry.summary.flagged ? 'text-warning' : 'text-base-content/60'"
+            :class="entry.summary.flagged ? 'text-warning' : 'text-base-content/65'"
             :title="entry.summary.flagged ? 'Remove flag' : 'Flag'"
             :aria-label="`${entry.summary.flagged ? 'Remove flag' : 'Flag'}: ${entry.summary.subject}`"
             @click.stop="toggleRowFlag({ id: entry.summary.id, folderPath: entry.summary.folderPath, flagged: entry.summary.flagged })"

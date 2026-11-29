@@ -164,6 +164,12 @@ const isDraft = computed(() =>
   props.summary ? accounts.folderByPath(props.summary.folderPath)?.kind === "drafts" : false,
 );
 
+/** The hover quick-actions overlay is rendered at all? (Drives review
+ *  #22's date fade: the date gives way while the cluster is up.) */
+const showRowActions = computed(
+  () => mail.canDelete && !accounts.scopeIsDiscarded && !mail.selectMode,
+);
+
 /** WP 2.7: shift-click on the checkbox checks the anchor→clicked range.
  *  The click event (which carries shiftKey) fires BEFORE the change event —
  *  remember the modifier there, act on the store in the change handler, and
@@ -187,11 +193,13 @@ const accountChip = computed(() => {
   return accounts.accounts.find((a) => a.id === accountId) ?? null;
 });
 
-/** WP 2.9: "To me" / "Cc me" — the record is addressed to one of the
- *  user's own addresses. Quiet label, never a color code. */
-const selfBadge = computed(() => {
-  if (!props.summary || isDraft.value) return null;
-  return selfRecipientKind(props.summary.recipients, props.summary.ccList, accounts.selfAddresses);
+/** WP 2.9 (amended by review #21): only the NON-OBVIOUS self case carries
+ *  a badge — "Cc me" is information ("why am I on this?"); "To me" on
+ *  eight of ten rows was noise. The matcher keeps its to/cc/none shape
+ *  (selfMatch.spec pins it); the row shows the cc case only. */
+const selfCc = computed(() => {
+  if (!props.summary || isDraft.value) return false;
+  return selfRecipientKind(props.summary.recipients, props.summary.ccList, accounts.selfAddresses) === "cc";
 });
 const line1 = computed(() => {
   if (props.group) return props.group.label;
@@ -275,7 +283,7 @@ function toggleFlag() {
     <span class="min-w-0">
       <span class="flex items-baseline gap-2">
         <span
-          class="min-w-0 flex-1 truncate text-[13px] leading-[1.45]"
+          class="min-w-0 flex-1 truncate text-[12.5px] leading-[1.45]"
           :class="group.unread > 0 ? 'font-semibold' : 'font-normal text-base-content/70'"
         >{{ group.label }}</span>
         <span class="badge badge-ghost badge-sm agate flex-none gap-1 !font-normal" :title="`${group.count} entries in this group`">
@@ -283,7 +291,7 @@ function toggleFlag() {
         </span>
         <time class="agate flex-none" :datetime="group.latestDate">{{ dateLabel }}</time>
       </span>
-      <span class="mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/55">{{ group.detail }}</span>
+      <span class="mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/65">{{ group.detail }}</span>
     </span>
   </button>
 
@@ -336,7 +344,7 @@ function toggleFlag() {
       >
         <input
           type="checkbox"
-          class="checkbox checkbox-primary checkbox-xs"
+          class="checkbox checkbox-xs"
           :checked="mail.checkedIds.includes(summary.id)"
           :aria-label="mail.checkedIds.includes(summary.id) ? 'Remove from selection' : 'Add to selection'"
           @click.stop="onCheckboxClick"
@@ -347,24 +355,30 @@ function toggleFlag() {
       <span class="min-w-0">
         <!-- line 1: [chip] sender [to-me] · date -->
         <span class="flex items-baseline gap-2">
+          <!-- review #2: the slot NEVER collapses — drafts and scoped views
+               render it invisible so every row's sender line stays on the
+               same grid line (a missing 9 px chip read as a broken column) -->
           <span
-            v-if="accountChip"
             class="account-chip flex-none"
-            :style="{ background: `var(--acct-${accountChip.colorIndex})` }"
-            :title="`Filed under ${settings.accountLabel(accountChip)}`"
+            :class="accountChip ? '' : 'invisible'"
+            :style="accountChip ? { background: `var(--acct-${settings.accountHue(accountChip)})` } : undefined"
+            :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined"
           >
-            <span class="sr-only">Filed under {{ settings.accountLabel(accountChip) }}</span>
+            <span v-if="accountChip" class="sr-only">Filed under {{ settings.accountLabel(accountChip) }}</span>
           </span>
+          <!-- review #11: the row's hierarchy — the sender is a WHO
+               (12.5 px, recedes when read); the SUBJECT is the content
+               (13.5 px, semibold when unread) -->
           <span
-            class="min-w-0 flex-1 truncate text-[13px] leading-[1.45]"
-            :class="summary.read ? 'font-normal text-base-content/70' : 'font-semibold'"
+            class="min-w-0 flex-1 truncate text-[12.5px] leading-[1.45]"
+            :class="summary.read ? 'font-normal text-base-content/70' : 'font-medium'"
           >{{ line1 }}</span>
           <span
-            v-if="selfBadge"
+            v-if="selfCc"
             class="badge badge-ghost badge-sm agate flex-none !font-normal"
-            :title="selfBadge === 'to' ? 'Addressed to one of your addresses' : 'Your address is on the Cc line'"
+            title="Your address is on the Cc line"
           >
-            {{ selfBadge === "to" ? "To me" : "Cc me" }}
+            Cc me
           </span>
           <span class="flex flex-none items-center gap-1.5">
             <IconGlyph
@@ -381,18 +395,26 @@ function toggleFlag() {
               class="text-base-content/55"
               aria-label="Has attachments"
             />
-            <time class="agate" :datetime="summary.date">{{ dateLabel }}</time>
+            <!-- review #22: the date fades out while the quick-action
+                 cluster (pinned over the date slot) is visible on
+                 hover/focus — no more reading "10:17 PM" through three
+                 circular buttons -->
+            <time
+              class="agate"
+              :class="showRowActions ? 'transition-opacity group-focus-within/row:opacity-0 group-hover/row:opacity-0' : ''"
+              :datetime="summary.date"
+            >{{ dateLabel }}</time>
           </span>
         </span>
 
         <!-- line 2: subject -->
         <span
-          class="mt-0.5 block truncate text-[13px] leading-[1.45]"
+          class="mt-0.5 block truncate text-[13.5px] leading-[1.45]"
           :class="summary.read ? 'font-normal text-base-content/70' : 'font-semibold'"
         >{{ summary.subject }}</span>
 
         <!-- line 3: agate preview (+ matched attachments / copies, WP 1.2/1.6) -->
-        <span class="row-preview mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/55">
+        <span class="row-preview mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/65">
           <template v-if="summary.matchedAttachments && summary.matchedAttachments.length > 0">
             <IconGlyph name="paperclip" :size="10" class="mr-0.5 inline align-[-1px] text-base-content/55" />
             Matched: {{ summary.matchedAttachments.map((a) => a.name).join(", ") }} — {{ summary.preview }}
@@ -417,12 +439,12 @@ function toggleFlag() {
          is delete (WP 7.2: Trash semantics + undo slip). Hidden entirely
          in the Discarded scopes (WP 1.7). -->
     <div
-      v-if="mail.canDelete && !accounts.scopeIsDiscarded && !mail.selectMode"
+      v-if="showRowActions"
       class="row-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100"
     >
       <button
         type="button"
-        class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px] text-base-content/60 hover:text-error"
+        class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px] text-base-content/65 hover:text-error"
         title="Delete — moves to Trash (undo from the slip)"
         aria-label="Delete entry (moves to Trash)"
         @click.stop="mail.deleteItems([{ id: summary.id, folderPath: summary.folderPath }])"
@@ -432,7 +454,7 @@ function toggleFlag() {
       <button
         type="button"
         class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px]"
-        :class="summary.flagged ? 'text-warning' : 'text-base-content/60'"
+        :class="summary.flagged ? 'text-warning' : 'text-base-content/65'"
         :title="summary.flagged ? 'Remove flag' : 'Flag'"
         :aria-label="summary.flagged ? 'Remove flag' : 'Flag'"
         @click.stop="toggleFlag"
@@ -442,7 +464,7 @@ function toggleFlag() {
       <button
         type="button"
         class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px]"
-        :class="summary.read ? 'text-base-content/60' : 'text-primary'"
+        :class="summary.read ? 'text-base-content/65' : 'text-primary'"
         :title="summary.read ? 'Mark unread' : 'Mark read'"
         :aria-label="summary.read ? 'Mark unread' : 'Mark read'"
         @click.stop="toggleRead"

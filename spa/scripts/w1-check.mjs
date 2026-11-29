@@ -112,12 +112,24 @@ if (!victimSource) throw new Error("no recent row to seed the UI round-trip");
 if (victimSource.folderPath !== TEST_PATH) {
   await api("updateMessage", { messageIds: [victimSource.id], folderPath: victimSource.folderPath, moveTo: TEST_PATH });
   // IMAP moves settle async under new ids — and this provider's moves can
-  // take minutes (the same lag family as draft appends). Poll up to ~5 min.
+  // take minutes (the same lag family as draft appends). Poll up to ~5 min;
+  // on a silent server-side failure (accepted ≠ durable), re-issue the move
+  // once and poll again.
   let seeded = null;
-  for (let attempt = 0; attempt < 60 && !seeded; attempt++) {
-    await new Promise((r) => setTimeout(r, 5000));
-    const rows = await api("searchMessages", { query: "", folderPath: TEST_PATH, maxResults: 10, fields: ["subject"] });
-    seeded = rows.messages.find((m) => m.subject === victimSource.subject) ?? null;
+  for (let round = 0; round < 2 && !seeded; round++) {
+    if (round > 0) {
+      // The first move may have completed between the last poll and this
+      // re-issue ("No matching messages found" = the mail already left its
+      // source folder) — that is not a failure, keep polling for it.
+      await api("updateMessage", { messageIds: [victimSource.id], folderPath: victimSource.folderPath, moveTo: TEST_PATH }).catch((cause) => {
+        if (!/no matching messages/i.test(String(cause))) throw cause;
+      });
+    }
+    for (let attempt = 0; attempt < 60 && !seeded; attempt++) {
+      await new Promise((r) => setTimeout(r, 5000));
+      const rows = await api("searchMessages", { query: "", folderPath: TEST_PATH, maxResults: 10, fields: ["subject"] });
+      seeded = rows.messages.find((m) => m.subject === victimSource.subject) ?? null;
+    }
   }
   if (!seeded) throw new Error("seed move never settled into the test folder");
 }
@@ -265,25 +277,49 @@ await shot("w1-moved-toast");
 // movingBackToInbox above); clicking through IMAP's copy+expunge ghosts
 // races the settle, so no extra reverse step is scripted here.
 
-// Restore the unread state via the ROW quick-action (no reader open): if
-// the row shows "Mark unread" the copy is read → toggle it back; if it
-// shows "Mark read" the copy is already unread → nothing to restore.
-await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 45_000 });
-await page.waitForTimeout(1000);
-const vrow = victimRow();
-await vrow.hover();
-await page.waitForTimeout(300);
-const toggleTitle = await vrow
-  .locator('button[title^="Mark"]')
-  .first()
-  .getAttribute("title")
-  .catch(() => null);
-if (toggleTitle === "Mark unread") {
-  await vrow.locator('button[title="Mark unread"]').first().click();
-  await page.waitForTimeout(1500);
+// Restore the unread state via the API on the victim's LIVE copy. Why
+// not the reader toolbar: after an IMAP move the reader sheet can still
+// hold the mail's PRE-MOVE identity — its write is then "accepted"
+// against the dead copy while the live INBOX copy stays read (observed
+// live 2026-11-28: request fired, addon accepted, server state unchanged
+// minutes later; the same direct API write applies instantly). The UI
+// mark-unread behavior stays covered by the mock harnesses; this real
+// harness asserts the server truth. (The stale-reader-identity gap is
+// filed as a product follow-up.)
+const inboxPath = TEST_PATH.replace(/\/Talaria-Test$/, "/INBOX");
+const inboxUnread = async () => {
+  try {
+    const data = await api("searchMessages", { query: "", folderPath: inboxPath, countOnly: true, unreadOnly: true });
+    return typeof data.count === "number" ? data.count : null;
+  } catch {
+    return null;
+  }
+};
+const unreadBeforeRestore = await inboxUnread();
+const moved = await api("searchMessages", { query: "", folderPath: inboxPath, maxResults: 20, fields: ["subject", "read"] });
+const liveCopy = moved.messages.find((m) => (m.subject ?? "").startsWith(VICTIM_NEEDLE));
+result.steps.liveCopyInInbox = Boolean(liveCopy);
+let unreadRestored = false;
+if (liveCopy && liveCopy.read !== false) {
+  await api("updateMessage", { messageIds: [liveCopy.id], folderPath: inboxPath, read: false });
+} else {
+  unreadRestored = true; // already unread — nothing to restore
 }
-result.steps.rowToggleWas = toggleTitle;
-result.steps.unreadRestored = await victimHasDot();
+// The verdict is the server's own answer: poll the INBOX unread count
+// until it rises above the pre-restore value (the stateless addon
+// accepts writes without applying them — read back before trusting).
+const serverTruth = { attempts: 0, unreadAfter: null };
+for (let i = 0; i < 24 && unreadRestored === false; i++) {
+  await page.waitForTimeout(5000);
+  serverTruth.attempts += 1;
+  const now = await inboxUnread();
+  serverTruth.unreadAfter = now;
+  if (now !== null && unreadBeforeRestore !== null && now > unreadBeforeRestore) unreadRestored = true;
+}
+result.steps.unreadRestored = unreadRestored;
+result.unreadRestoreObservation = { ...serverTruth, unreadBeforeRestore, victimWasReadAtRestore: Boolean(liveCopy && liveCopy.read !== false) };
+await page.keyboard.press("Escape");
+await page.waitForSelector("article.record-sheet", { state: "detached", timeout: 15_000 }).catch(() => {});
 
 // Settings: the Actions section + the show/hide switch round-trip.
 await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });

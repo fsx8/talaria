@@ -11,6 +11,7 @@ import MoveMenu from "./MoveMenu.vue";
 import RowContextMenu from "./RowContextMenu.vue";
 import TagPicker from "./TagPicker.vue";
 import { groupCount } from "../composables/format";
+import { vDismiss } from "../composables/dismiss";
 import { filterPage, quickFilterActive, type QuickFilterState } from "../composables/quickFilter";
 import { groupedRegisterRows, type RegisterRow } from "../composables/registerRows";
 import { useDelayedFlag } from "../composables/pending";
@@ -314,6 +315,50 @@ const matchAllLabelCompact = computed(() => {
   return count !== null ? `All ${groupCount(count)}` : "All";
 });
 
+/* ---- Review #9/#15: the register head is two tiers. Tier 1 (one line):
+ *      page filter, unread, date range, and ONE Filter disclosure. Tier 2
+ *      (inside the disclosure): flagged, attachment kinds, tags, and the
+ *      match-all action. The disclosure badges how many filters are on. ---- */
+
+const filterMenu = ref<HTMLDetailsElement | null>(null);
+
+function closeFilterMenu() {
+  filterMenu.value?.removeAttribute("open");
+}
+
+/** Filters hidden inside the disclosure (desktop count). */
+const menuFilterCount = computed(
+  () =>
+    (mail.flaggedOnly ? 1 : 0) +
+    (mail.attachmentType ? 1 : 0) +
+    (mail.tagFilter ? 1 : 0) +
+    (quickFilter.value.withAttachments ? 1 : 0),
+);
+
+/** On the phone the unread toggle and the date range also live in the
+ *  disclosure, so their state counts into the badge there. */
+const phoneFilterCount = computed(
+  () => menuFilterCount.value + (mail.unreadOnly ? 1 : 0) + (mail.dateRange !== "default" ? 1 : 0),
+);
+
+/** The badge counts active filters — the accessible name says what it
+ *  counts (review round 2, finding 2: the trigger is icon-only so the
+ *  header holds one line at 1440, and the honest name lives here). On the
+ *  phone the badge also counts the unread/date-range rows that live in the
+ *  disclosure there (isPhone rides the same 767px boundary as the old
+ *  md: class split). */
+const filterBadgeCount = computed(() => (ui.isPhone ? phoneFilterCount.value : menuFilterCount.value));
+const filterTriggerLabel = computed(() => {
+  const count = filterBadgeCount.value;
+  return count > 0 ? `Filters — ${count} active` : "Filters";
+});
+
+/** Batch entry + list mode from inside the disclosure (phone rows). */
+function startSelectFromMenu() {
+  closeFilterMenu();
+  mail.toggleSelectMode();
+}
+
 function matchAllRead() {
   void mail.applyToAllMatching({ read: true });
 }
@@ -401,8 +446,8 @@ function batchFlag() {
     <!-- page head: scope, tally, filters — or the batch bar in select mode.
          Wraps when the pane runs narrow so no control (Done!) ever leaves
          the pane — leaving selection mode must work on a phone. -->
-    <div class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1">
-      <h2 class="min-w-0 truncate text-[13px] font-semibold">{{ mail.scopeLabel }}</h2>
+    <div data-testid="register-head" class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1">
+      <h2 class="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
       <!-- WP 2.4: while the quick filter narrows, the tally says what it
            counts — the loaded page only, never the server's total. -->
       <!-- the pending line rides the tally's slot while a refresh walks
@@ -434,7 +479,7 @@ function batchFlag() {
         <IconGlyph name="folder" :size="11" />
         <span class="truncate">{{ mail.typedScopeLabel }}</span>
       </span>
-      <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
+      <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-0.5">
         <!-- batch bar (selection mode) -->
         <template v-if="mail.selectMode && selectAllowed">
           <span class="agate flex-none px-1" aria-live="polite">
@@ -484,42 +529,44 @@ function batchFlag() {
           </button>
         </template>
 
-        <!-- filters + selection entry -->
+        <!-- filters + selection entry — review #9/#15: two tiers. Tier 1,
+             one line: the page filter, unread, date range, one Filter
+             disclosure (badge = active filters). Tier 2, inside it: the
+             attachment kinds, flagged, tags, match-all; the phone's
+             quick-filter/unread/date/list-mode/select rows live there too,
+             so the phone's first message starts right under the head. -->
         <template v-else>
           <!-- WP 2.4: the quick filter — narrows the LOADED page (local
-               state; the search field stays the register-wide query) -->
+               state; the search field stays the register-wide query).
+               Desktop only: the phone's copy lives in the Filter panel. -->
           <input
             v-if="mail.listMode === 'entries'"
             ref="quickFilterInput"
             :value="quickFilter.text"
             type="text"
-            class="input input-ghost input-xs h-7 w-[9.5rem] min-h-7 border border-base-300 px-2 text-[12px]"
+            class="input input-ghost input-xs hidden h-7 w-28 min-h-7 border border-base-300 px-2 text-[12px] md:block"
             placeholder="Filter this page…"
             aria-label="Filter the loaded entries"
             data-testid="quick-filter"
             @input="onQuickFilterInput"
             @keydown.escape.prevent="clearQuickFilter"
           />
+          <!-- unread (desktop; a labeled row inside the Filter panel on phones) -->
           <button
-            v-if="mail.listMode === 'entries'"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2"
-            :class="quickFilter.withAttachments ? 'btn-primary' : 'btn-ghost text-base-content/70'"
-            :aria-pressed="quickFilter.withAttachments"
-            title="Only entries the backend marked as having attachments — unknown states drop out. Loaded page only."
-            aria-label="Filter: has attachments"
-            data-testid="quick-filter-clip"
-            @click="toggleQuickAttachments"
+            class="btn btn-sm hidden h-7 gap-1 px-1.5 md:inline-flex"
+            :class="mail.unreadOnly ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
+            :aria-pressed="mail.unreadOnly"
+            aria-label="Only unread entries"
+            title="Only unread entries"
+            @click="mail.toggleUnreadFilter()"
           >
-            <IconGlyph name="paperclip" :size="12" />
+            <IconGlyph name="mail-open" :size="13" />
           </button>
-          <details
-            ref="rangeMenu"
-            class="dropdown dropdown-end"
-          >
+          <!-- date range with its label (desktop; rows in the Filter panel on phones) -->
+          <details ref="rangeMenu" v-dismiss class="dropdown dropdown-end hidden md:block">
             <summary
-              class="btn btn-sm h-7 gap-1 px-2 agate"
-              :class="mail.dateRange !== 'default' ? 'btn-primary !text-current' : 'btn-ghost text-base-content/70'"
+              class="btn btn-sm h-7 gap-1 px-2 text-[12px]"
+              :class="mail.dateRange !== 'default' ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
               :aria-label="`Date range: ${activeRangeLabel}`"
               title="Date range of the register page"
             >
@@ -567,67 +614,11 @@ function batchFlag() {
               </div>
             </div>
           </details>
-          <button
-            class="btn btn-sm h-7 gap-1 px-2"
-            :class="mail.unreadOnly ? 'btn-primary' : 'btn-ghost text-base-content/70'"
-            :aria-pressed="mail.unreadOnly"
-            aria-label="Only unread entries"
-            title="Only unread entries"
-            @click="mail.toggleUnreadFilter()"
-          >
-            <IconGlyph name="mail-open" :size="13" />
-          </button>
-          <button
-            class="btn btn-sm h-7 gap-1 px-2"
-            :class="mail.flaggedOnly ? 'btn-warning' : 'btn-ghost text-base-content/70'"
-            :aria-pressed="mail.flaggedOnly"
-            aria-label="Only flagged entries"
-            title="Only flagged entries"
-            @click="mail.toggleFlaggedFilter()"
-          >
-            <IconGlyph name="flag" :size="12" />
-          </button>
-          <!-- WP 1.2: attachment chips (mutually exclusive with each other
-               and with body search — the addon refuses the pair).
-               Item 5: icon-only; the glyph names the attachment kind. -->
-          <button
-            class="btn btn-sm h-7 gap-1 px-2"
-            :class="mail.attachmentType === 'pdf' ? 'btn-primary' : 'btn-ghost text-base-content/70'"
-            :aria-pressed="mail.attachmentType === 'pdf'"
-            aria-label="Messages with a PDF attachment"
-            title="Messages with a PDF attachment — scans the last 500 attachments"
-            @click="mail.toggleAttachmentType('pdf')"
-          >
-            <IconGlyph name="file-text" :size="13" />
-          </button>
-          <button
-            class="btn btn-sm h-7 gap-1 px-2"
-            :class="mail.attachmentType === 'image' ? 'btn-primary' : 'btn-ghost text-base-content/70'"
-            :aria-pressed="mail.attachmentType === 'image'"
-            aria-label="Messages with an image attachment"
-            title="Messages with an image attachment — scans the last 500 attachments"
-            @click="mail.toggleAttachmentType('image')"
-          >
-            <IconGlyph name="image" :size="13" />
-          </button>
-          <!-- WP 1.4: known tags as badge-dash chips (reader's tag look) -->
-          <button
-            v-for="tag in mail.knownTags"
-            :key="tag"
-            class="badge badge-dash badge-sm h-7 cursor-pointer px-2 agate"
-            :class="mail.tagFilter === tag ? 'badge-primary !text-current' : 'text-base-content/60'"
-            :aria-pressed="mail.tagFilter === tag"
-            :title="`Only entries tagged ${tag}`"
-            @click="mail.toggleTagFilter(tag)"
-          >
-            {{ tag }}
-          </button>
-          <!-- WP 1.5: list mode (item 5: icon-only — the picker names the
-               modes; the active mode rides the title/aria state) -->
-          <details ref="modeMenu" class="dropdown dropdown-end">
+          <!-- WP 1.5: list mode (desktop icon dropdown; rows in the panel on phones) -->
+          <details ref="modeMenu" v-dismiss class="dropdown dropdown-end hidden md:block">
             <summary
-              class="btn btn-sm h-7 gap-1 px-2"
-              :class="mail.listMode === 'entries' ? 'btn-ghost text-base-content/70' : 'btn-primary !text-current'"
+              class="btn btn-sm h-7 gap-1 px-1.5"
+              :class="mail.listMode === 'entries' ? 'btn-ghost text-base-content/70' : 'bg-primary/10 !text-current font-medium'"
               :aria-label="`List mode: ${listModes.find((m) => m.value === mail.listMode)?.label}`"
               :title="`List mode: ${listModes.find((m) => m.value === mail.listMode)?.label}`"
             >
@@ -646,36 +637,21 @@ function batchFlag() {
                 {{ mode.label }}
                 <span class="agate ml-auto text-right">{{ mode.hint }}</span>
               </button>
-              <p v-if="mail.listMode !== 'entries'" class="agate px-2 pb-0.5 pt-1 text-base-content/55">
+              <p v-if="mail.listMode !== 'entries'" class="agate px-2 pb-0.5 pt-1 text-base-content/65">
                 Group rows are not messages — selection is off.
               </p>
             </div>
           </details>
+          <!-- batch entry (desktop; a labeled row in the panel on phones) -->
           <button
             v-if="selectAllowed"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-base-content/70"
+            class="btn btn-sm hidden h-7 gap-1 px-1.5 btn-ghost text-base-content/70 md:inline-flex"
             aria-label="Select entries for batch actions"
             title="Select"
             data-testid="select-mode"
             @click="mail.toggleSelectMode()"
           >
             <IconGlyph name="check-square" :size="13" />
-          </button>
-          <!-- WP 4.5: apply the page's query to every match (one explicit
-               click naming scope and count — reversible, no dialog) -->
-          <button
-            v-if="matchAllAllowed"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2.5 btn-ghost text-base-content/70"
-            :disabled="mail.writeBusy || mail.matchAllBusy"
-            :title="mail.matchAllBusy ? 'Applying to every match…' : 'Mark every match of this query as read — the button names the scope and count'"
-            @click="matchAllRead"
-          >
-            <IconGlyph :name="mail.matchAllBusy ? 'refresh' : 'check'" :size="12" :class="mail.matchAllBusy ? 'animate-spin' : ''" />
-            <!-- WP 4.5: the control names scope and count at EVERY
-                 breakpoint — phones get the compact honest form -->
-            <span class="agate md:hidden">{{ matchAllLabelCompact }}</span>
-            <span class="hidden md:inline">{{ matchAllLabel }}</span>
           </button>
           <!-- WP 3.1: the scoped register's Sync-now (item 5: icon-only) -->
           <button
@@ -717,6 +693,202 @@ function batchFlag() {
           >
             <IconGlyph name="filter" :size="12" />
           </button>
+
+          <!-- THE Filter disclosure (review #9): everything that narrows or
+               re-cuts the page, one menu, badged with the active count.
+               Solid fills stay out — active rows carry tint + the (quiet)
+               2 px left rule (review #16). Round 2 finding 2: the trigger
+               is icon-only so the head holds ONE line at 1440; the badge's
+               meaning lives in the aria-label (filterTriggerLabel). -->
+          <details ref="filterMenu" v-dismiss class="dropdown dropdown-end">
+            <summary
+              class="btn btn-sm h-7 gap-1 px-2"
+              :class="filterBadgeCount > 0 ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
+              :aria-label="filterTriggerLabel"
+              title="Filters — attachment kinds, flagged, tags"
+              data-testid="filter-menu"
+            >
+              <IconGlyph name="filter" :size="12" />
+              <span
+                v-if="filterBadgeCount > 0"
+                class="badge badge-soft badge-primary badge-sm h-4 min-h-4 px-1.5 tabular"
+                aria-hidden="true"
+              >{{ filterBadgeCount }}</span>
+            </summary>
+            <div
+              class="dropdown-content z-30 mt-1 max-h-[72vh] w-72 overflow-y-auto overscroll-contain rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]"
+              role="menu"
+              aria-label="Filters"
+            >
+              <!-- phone-only block (review #15): the whole quick-filter
+                   cluster lives here, one button away -->
+              <div class="md:hidden">
+                <input
+                  v-if="mail.listMode === 'entries'"
+                  :value="quickFilter.text"
+                  type="text"
+                  class="input input-ghost input-sm mb-1 h-8 w-full min-h-8 border border-base-300 px-2 text-[12.5px]"
+                  placeholder="Filter this page…"
+                  aria-label="Filter the loaded entries"
+                  data-testid="quick-filter-phone"
+                  @input="onQuickFilterInput"
+                  @keydown.escape.prevent="closeFilterMenu(); clearQuickFilter()"
+                />
+                <button
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                  :class="mail.unreadOnly ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                  role="menuitemcheckbox"
+                  :aria-checked="mail.unreadOnly"
+                  @click.prevent="mail.toggleUnreadFilter()"
+                >
+                  <IconGlyph name="mail-open" :size="13" />
+                  Only unread
+                </button>
+                <details class="group/range">
+                  <summary class="flex w-full cursor-pointer list-none items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-base-content/70 group-open:bg-base-300/60 [&::-webkit-details-marker]:hidden">
+                    <IconGlyph name="calendar" :size="13" />
+                    Date range
+                    <span class="agate ml-auto">{{ activeRangeLabel }}</span>
+                  </summary>
+                  <div class="pb-1">
+                    <button
+                      v-for="preset in rangePresets"
+                      :key="preset.value"
+                      type="button"
+                      class="flex w-full items-center rounded-sm px-2 py-1.5 pl-4 text-left text-[12.5px] hover:bg-base-300/60"
+                      :class="mail.dateRange === preset.value ? 'font-semibold text-primary' : 'text-base-content/70'"
+                      role="menuitem"
+                      @click.prevent="setRange(preset); closeFilterMenu()"
+                    >
+                      {{ preset.label }}
+                    </button>
+                  </div>
+                </details>
+                <details class="group/mode">
+                  <summary class="flex w-full cursor-pointer list-none items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-base-content/70 group-open:bg-base-300/60 [&::-webkit-details-marker]:hidden">
+                    <IconGlyph name="menu" :size="13" />
+                    List mode
+                    <span class="agate ml-auto">{{ listModes.find((m) => m.value === mail.listMode)?.label }}</span>
+                  </summary>
+                  <div class="pb-1">
+                    <button
+                      v-for="mode in listModes"
+                      :key="mode.value"
+                      type="button"
+                      class="flex w-full items-center rounded-sm px-2 py-1.5 pl-4 text-left text-[12.5px] hover:bg-base-300/60"
+                      :class="mail.listMode === mode.value ? 'font-semibold text-primary' : 'text-base-content/70'"
+                      role="menuitem"
+                      @click.prevent="chooseMode(mode.value); closeFilterMenu()"
+                    >
+                      {{ mode.label }}
+                    </button>
+                  </div>
+                </details>
+                <button
+                  v-if="selectAllowed"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                  role="menuitem"
+                  data-testid="select-row-phone"
+                  @click.prevent="startSelectFromMenu"
+                >
+                  <IconGlyph name="check-square" :size="13" />
+                  Select entries…
+                </button>
+                <div class="mb-1 mt-1 border-t border-base-300" />
+                <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">Filters</p>
+              </div>
+
+              <!-- the shared filters: flagged + attachment kinds -->
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="mail.flaggedOnly ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                role="menuitemcheckbox"
+                :aria-checked="mail.flaggedOnly"
+                title="Only flagged entries"
+                @click.prevent="mail.toggleFlaggedFilter()"
+              >
+                <IconGlyph name="flag" :size="13" />
+                Flagged
+              </button>
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="quickFilter.withAttachments ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                role="menuitemcheckbox"
+                :aria-checked="quickFilter.withAttachments"
+                title="Only entries the backend marked as having attachments — unknown states drop out. Loaded page only."
+                @click.prevent="toggleQuickAttachments"
+              >
+                <IconGlyph name="paperclip" :size="13" />
+                Has attachments
+              </button>
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="mail.attachmentType === 'pdf' ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                role="menuitemcheckbox"
+                :aria-checked="mail.attachmentType === 'pdf'"
+                title="Messages with a PDF attachment — scans the last 500 attachments"
+                @click.prevent="mail.toggleAttachmentType('pdf')"
+              >
+                <IconGlyph name="file-text" :size="13" />
+                PDF attachments
+              </button>
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="mail.attachmentType === 'image' ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                role="menuitemcheckbox"
+                :aria-checked="mail.attachmentType === 'image'"
+                title="Messages with an image attachment — scans the last 500 attachments"
+                @click.prevent="mail.toggleAttachmentType('image')"
+              >
+                <IconGlyph name="image" :size="13" />
+                Image attachments
+              </button>
+
+              <!-- WP 1.4: known tags (tier 2 — review #9) -->
+              <template v-if="mail.knownTags.length > 0">
+                <div class="mb-1 mt-1 border-t border-base-300" />
+                <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">Tags</p>
+                <div class="flex flex-wrap gap-1 px-1 pb-1">
+                  <button
+                    v-for="tag in mail.knownTags"
+                    :key="tag"
+                    class="badge tag-chip badge-sm h-6 cursor-pointer px-2 text-[12px]"
+                    :class="mail.tagFilter === tag ? 'tag-chip-on font-medium' : 'text-base-content/70'"
+                    :aria-pressed="mail.tagFilter === tag"
+                    :title="`Only entries tagged ${tag}`"
+                    @click.prevent="mail.toggleTagFilter(tag)"
+                  >
+                    {{ tag }}
+                  </button>
+                </div>
+              </template>
+
+              <!-- WP 4.5: apply the page's query to every match — scope and
+                   count named at EVERY breakpoint (the phone keeps its
+                   compact honest form; review #15: no longer a toolbar
+                   line duplicating the head tally) -->
+              <template v-if="matchAllAllowed">
+                <div class="mb-1 mt-1 border-t border-base-300" />
+                <button
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                  :disabled="mail.writeBusy || mail.matchAllBusy"
+                  :title="mail.matchAllBusy ? 'Applying to every match…' : 'Mark every match of this query as read — the control names the scope and count'"
+                  @click.prevent="matchAllRead(); closeFilterMenu()"
+                >
+                  <IconGlyph :name="mail.matchAllBusy ? 'refresh' : 'check'" :size="13" :class="mail.matchAllBusy ? 'animate-spin' : ''" />
+                  <span class="md:hidden">{{ matchAllLabelCompact }}</span>
+                  <span class="hidden md:inline">{{ matchAllLabel }}</span>
+                </button>
+              </template>
+            </div>
+          </details>
         </template>
       </div>
     </div>
@@ -734,7 +906,7 @@ function batchFlag() {
       </span>
       <button
         type="button"
-        class="btn btn-ghost btn-xs agate h-6 flex-none"
+        class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
         aria-label="Show the new entries"
         data-testid="arrival-show"
         @click="showArrivals"
@@ -747,6 +919,7 @@ function batchFlag() {
     <div
       ref="scrollRef"
       class="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      data-testid="register-scroll"
       @scroll.passive="onScroll"
     >
       <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
@@ -773,7 +946,7 @@ function batchFlag() {
         <p class="text-[13px] font-semibold">
           {{ quickFilterOn ? "Nothing on this page matches the filter" : mail.searchText ? "Nothing filed matches your search" : `Nothing filed under ${mail.scopeLabel}` }}
         </p>
-        <p class="max-w-[34ch] text-[12.5px] text-base-content/55">
+        <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
           {{
             quickFilterOn
               ? "The filter narrows the loaded page only — clear it to see every entry."
@@ -838,7 +1011,7 @@ function batchFlag() {
             class="flex items-center gap-2 border-b border-base-300 px-3 py-1"
             data-testid="date-divider"
           >
-            <span class="agate font-semibold uppercase tracking-[0.08em] text-base-content/60">{{ dividerAt(item.index)!.label }}</span>
+            <span class="agate font-semibold uppercase tracking-[0.08em] text-base-content/65">{{ dividerAt(item.index)!.label }}</span>
             <span class="h-px flex-1 bg-base-300" aria-hidden="true" />
           </div>
         </div>
@@ -863,7 +1036,7 @@ function batchFlag() {
           Incomplete — the register walk stopped early. Narrow the range or the query.
         </p>
         <!-- WP 1.2: the honest scan note while an attachment filter runs -->
-        <p v-if="mail.attachmentType || mail.listMode !== 'entries'" class="agate mt-1 text-base-content/55" role="note">
+        <p v-if="mail.attachmentType || mail.listMode !== 'entries'" class="agate mt-1 text-base-content/65" role="note">
           {{
             mail.attachmentType
               ? "Matched among the last 500 messages with attachments — encrypted, oversize and not-offline copies skipped."

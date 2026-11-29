@@ -8,6 +8,7 @@ import { computed, nextTick, ref, watch } from "vue";
 import { EditorContent, useEditor } from "@tiptap/vue-3";
 import StarterKit from "@tiptap/starter-kit";
 import { Placeholder } from "@tiptap/extensions";
+import AccountIcon from "./AccountIcon.vue";
 import IconGlyph from "./IconGlyph.vue";
 import RecipientField from "./RecipientField.vue";
 import { byteSize, clockTime } from "../composables/format";
@@ -42,6 +43,12 @@ const identities = computed(() =>
         identity.name && identity.name !== identity.email ? `${identity.name} — ${identity.email}` : identity.email,
     })),
   ),
+);
+
+/** The account behind the current From identity — its mark sits before
+ *  the select (the reader's From row carries the same icon). */
+const fromAccount = computed(
+  () => accounts.visibleAccounts.find((account) => account.identities.some((identity) => identity.email === compose.from)) ?? null,
 );
 
 const showCc = ref(false);
@@ -387,20 +394,23 @@ function onSubjectInput(event: Event) {
         <div class="flex flex-none flex-col gap-0.5 px-4 pt-3">
           <div class="grid grid-cols-[52px_1fr] items-center gap-x-2">
             <label class="agate w-[52px] text-right" for="compose-from">From</label>
-            <select
-              id="compose-from"
-              ref="fromSelect"
-              class="select h-8 w-full min-w-0 border-0 bg-transparent px-1 text-[12.5px] font-medium focus:outline-hidden"
-              :value="compose.from"
-              @change="onFromChange"
-            >
-              <option v-if="!identities.some((i) => i.email === compose.from)" :value="compose.from">
-                {{ compose.from }}
-              </option>
-              <option v-for="identity in identities" :key="identity.email" :value="identity.email">
-                {{ identity.label }}
-              </option>
-            </select>
+            <span class="flex min-w-0 items-center gap-1.5">
+              <AccountIcon v-if="fromAccount" :account="fromAccount" :size="14" class="flex-none" />
+              <select
+                id="compose-from"
+                ref="fromSelect"
+                class="select h-8 w-full min-w-0 border-0 bg-transparent px-1 text-[12.5px] font-medium focus:outline-hidden"
+                :value="compose.from"
+                @change="onFromChange"
+              >
+                <option v-if="!identities.some((i) => i.email === compose.from)" :value="compose.from">
+                  {{ compose.from }}
+                </option>
+                <option v-for="identity in identities" :key="identity.email" :value="identity.email">
+                  {{ identity.label }}
+                </option>
+              </select>
+            </span>
           </div>
 
           <div class="grid grid-cols-[52px_1fr] items-start gap-x-2">
@@ -417,7 +427,7 @@ function onSubjectInput(event: Event) {
               <button
                 v-if="!showCc && !showBcc"
                 type="button"
-                class="agate btn btn-ghost btn-xs h-7 flex-none px-1.5 text-base-content/60"
+                class="agate btn btn-ghost btn-xs h-7 flex-none px-1.5 text-base-content/65"
                 aria-label="Show Cc field"
                 @click="revealCc"
               >
@@ -426,7 +436,7 @@ function onSubjectInput(event: Event) {
               <button
                 v-if="!showBcc"
                 type="button"
-                class="agate btn btn-ghost btn-xs h-7 flex-none px-1.5 text-base-content/60"
+                class="agate btn btn-ghost btn-xs h-7 flex-none px-1.5 text-base-content/65"
                 aria-label="Show Bcc field"
                 @click="revealBcc"
               >
@@ -613,13 +623,13 @@ function onSubjectInput(event: Event) {
                never offered on reply/forward (they quote HTML) -->
           <label
             v-if="compose.mode === 'new' || compose.mode === 'draft'"
-            class="agate ml-auto flex cursor-pointer items-center gap-1.5"
-            :class="compose.draftId ? 'cursor-not-allowed text-base-content/40' : ''"
+            class="ml-auto hidden cursor-pointer items-center gap-1.5 text-[12px] md:flex"
+            :class="compose.draftId ? 'cursor-not-allowed text-base-content/40' : 'text-base-content/70'"
             :title="compose.draftId ? 'Format is fixed at first save' : 'Compose this draft in plain text'"
           >
             <input
               type="checkbox"
-              class="checkbox checkbox-primary checkbox-xs"
+              class="checkbox checkbox-xs"
               :checked="compose.plainText"
               :disabled="Boolean(compose.draftId)"
               aria-label="Plain-text mode"
@@ -696,7 +706,7 @@ function onSubjectInput(event: Event) {
               <IconGlyph name="close" :size="12" />
             </button>
           </div>
-          <p v-if="compose.attachments.length > 0" class="agate text-base-content/55">
+          <p v-if="compose.attachments.length > 0" class="agate text-base-content/65">
             Attachments ride every save — up to 20 MB in total.
           </p>
         </div>
@@ -726,6 +736,21 @@ function onSubjectInput(event: Event) {
               <IconGlyph name="paperclip" :size="14" />
             </button>
             <input ref="attachInput" type="file" multiple class="hidden" @change="onAttachmentsPicked" />
+            <!-- review #4: the phone's format control lives here (one
+                 honest text button) — the toolbar copy collapsed into a
+                 3-line fragment at 390 px. The lock state rides disabled +
+                 title; the explanation never wraps inline. -->
+            <button
+              v-if="compose.mode === 'new' || compose.mode === 'draft'"
+              type="button"
+              class="btn btn-ghost btn-sm h-8 gap-1 px-2 text-base-content/70 md:hidden"
+              :disabled="Boolean(compose.draftId)"
+              :aria-pressed="compose.plainText"
+              :title="compose.draftId ? 'Format is fixed at first save' : compose.plainText ? 'Switch this draft to rich text' : 'Compose this draft in plain text'"
+              @click="compose.plainText = !compose.plainText; compose.markDirty()"
+            >
+              {{ compose.plainText ? "Rich text" : "Plain text" }}
+            </button>
           </div>
 
           <!-- the honest footer: probe-gated send copy, or the drafts-only

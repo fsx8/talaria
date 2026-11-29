@@ -158,9 +158,12 @@ if (MODE === "mock") {
   await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
   result.checks["2.18"] = contactsSteps;
 
-  // A–Z jump: the client-side initial filter appears and narrows honestly
+  // A–Z jump: the full alphabet renders (review #25); the first letter
+  // that HAS contacts narrows honestly
   result.checks["2.18"].initialJump = await page.evaluate(async () => {
-    const buttons = [...document.querySelectorAll('button[aria-pressed]')].filter((b) => /^[A-ZÄÖÜ]$/.test((b.textContent ?? "").trim()));
+    const buttons = [...document.querySelectorAll('button[aria-pressed]')].filter(
+      (b) => /^[A-ZÄÖÜ]$/.test((b.textContent ?? "").trim()) && b.getAttribute("aria-disabled") !== "true",
+    );
     if (buttons.length === 0) return false;
     const initial = buttons[0].textContent.trim();
     buttons[0].click();
@@ -182,27 +185,32 @@ if (MODE === "mock") {
   await page.waitForTimeout(400);
   await shot(page, "mock-mail-agenda-docked-desktop");
 
-  // WP 6.1: the capability matrix card — renders from the mock's live
-  // mirror (send/deletes never enabled) and its legend matches the chip.
+  // WP 6.1: the capability matrix — renders from the mock's live mirror
+  // (send/deletes never enabled). Review #19: the matrix lives inside the
+  // collapsed Diagnostics disclosure; the posture legend lives in the top
+  // bar (one chip, one place).
   await page.getByRole("tab", { name: "Settings" }).first().click();
+  await page.waitForSelector('[data-testid="diagnostics-summary"]', { timeout: 15_000 });
+  await page.click('summary[aria-label="Diagnostics — expand or collapse"]');
   await page.waitForSelector("text=What this register may do", { timeout: 15_000 });
   result.checks.mockCapabilityCard = true;
-  result.checks.mockCapabilityLegend = await page.isVisible("text=drafts enabled");
+  result.checks.mockCapabilityLegend = ((await page.$eval("header", (el) => el.textContent)) ?? "").includes("drafts enabled");
   result.checks.mockCapabilityNoSend = !(await page.$$eval("li", (els) =>
     els.some((el) => (el.textContent ?? "").includes("Send mail") && el.querySelector(".status-success")),
   ));
   result.checks.mockCapabilityDisabledNote = await page.isVisible("text=disabled in Thunderbird's add-on settings");
 
   // WP 4.7: ops/status honesty — the feed status block announces the
-  // simulated cadence, the rail footer carries the quiet agate line, and
-  // the answer-cache widget renders (the demo snapshot is honestly empty).
+  // simulated cadence in plain words, the rail footer carries the quiet
+  // agate line, and the answer-cache widget renders (the demo snapshot is
+  // honestly empty).
   result.checks.mockFeedStatus = await page.isVisible('[data-testid="feed-status"]');
   result.checks.mockFeedStatusText = ((await page.$eval('[data-testid="feed-status"]', (el) => el.textContent)) ?? "")
-    .includes("60 s poll");
+    .includes("every 60 s");
   result.checks.mockRailFeedLine = await page.isVisible('aside [data-testid="feed-line"]');
   result.checks.mockCacheWidget = await page.isVisible('[data-testid="cache-widget"]');
   result.checks.mockCacheWidgetText = ((await page.$eval('[data-testid="cache-widget"]', (el) => el.textContent)) ?? "")
-    .includes("cached answers: 0");
+    .includes("0 answers");
   await page.evaluate(() => {
     document.querySelector('[data-testid="cache-widget"]')?.scrollIntoView({ block: "center" });
   });

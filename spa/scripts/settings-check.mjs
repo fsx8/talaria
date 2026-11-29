@@ -194,18 +194,22 @@ result.themeSwitch.inboxDark = await themeColors();
 await shot("inbox-talaria-dark.png");
 
 // ---- 6.5 WP 4.7: the feed status block + cache widget render against the
-// live sidecar (shape, not values). Scoped to a fresh context so the
-// theme churn above can't interfere.
+// live sidecar (shape, not values). Review #19: they live inside the
+// collapsed Diagnostics disclosure — open it first. Scoped to a fresh
+// context so the theme churn above can't interfere.
 {
   const ctx47 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
   const p47 = await ctx47.newPage();
   p47.on("pageerror", (err) => result.errors.push("4.7 pageerror: " + String(err).slice(0, 120)));
   await p47.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
+  await p47.waitForSelector('[data-testid="diagnostics-summary"]', { timeout: 30_000 });
+  await p47.click('summary[aria-label="Diagnostics — expand or collapse"]');
   await p47.waitForSelector('[data-testid="feed-status"]', { timeout: 30_000 });
   await p47.waitForTimeout(600);
+  result.opsStatus.diagnosticsOpens = await p47.isVisible('[data-testid="feed-status"]');
   result.opsStatus.feedStatusText = ((await p47.$eval('[data-testid="feed-status"]', (el) => el.textContent)) ?? "").trim();
-  // the live sidecar's hello announces the 60 s poll cadence
-  result.opsStatus.feedStatusAnnouncesCadence = result.opsStatus.feedStatusText.includes("60 s poll");
+  // the live sidecar's hello announces the 60 s poll cadence, in plain words
+  result.opsStatus.feedStatusAnnouncesCadence = result.opsStatus.feedStatusText.includes("every 60 s");
   result.opsStatus.cacheWidgetRenders = await p47.isVisible('[data-testid="cache-widget"]');
   result.opsStatus.cacheWidgetText = ((await p47.$eval('[data-testid="cache-widget"]', (el) => el.textContent)) ?? "").trim();
   result.opsStatus.sidecarVersionRow = ((await p47.evaluate(() => document.body.innerText)) ?? "").includes("Sidecar");

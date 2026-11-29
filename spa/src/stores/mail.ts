@@ -10,7 +10,7 @@ import { parseAddress } from "../composables/format";
 import { evictMessageCache } from "../api/body-cache";
 import { useAccountsStore } from "./accounts";
 import { scheduleBootSnapshotPersist } from "./boot";
-import { isRetryableError, useConnectionStore } from "./connection";
+import { isRetryableError, isSessionExpiredError, useConnectionStore } from "./connection";
 import { useSearchesStore } from "./searches";
 import { useSettingsStore } from "./settings";
 import { useToastStore } from "./toast";
@@ -407,8 +407,10 @@ export const useMailStore = defineStore("mail", {
         if (seq !== this.refreshSeq) return;
         this.listError =
           cause instanceof Error ? cause.message : "The register page could not be loaded.";
-        // WP 2.12: retryable failures feed the connection banner.
+        // WP 2.12: retryable failures feed the connection banner; an
+        // access-session expiry is sticky and outranks the counter.
         if (isRetryableError(cause)) useConnectionStore().noteFailure();
+        if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
       } finally {
         if (seq === this.refreshSeq) {
           this.listLoading = false;
@@ -645,12 +647,15 @@ export const useMailStore = defineStore("mail", {
     /* ---- W1 organize (Round 3): mark-as-read on open ---- */
 
     /** Arm the delayed mark-as-read for a freshly opened record. Failures
-     *  degrade silently (the entry just stays unread). */
+     *  degrade silently (the entry just stays unread). The per-account
+     *  override wins over the global switch (Settings → Accounts). */
     scheduleMarkRead(id: string) {
       const settings = useSettingsStore();
-      if (!settings.markReadOnOpen || !this.actionsVisible) return;
+      if (!this.actionsVisible) return;
       const summary = this.messages.find((m) => m.id === id);
       if (!summary || summary.read) return;
+      const accounts = useAccountsStore();
+      if (!settings.markReadOnOpenFor(accounts.accountOfFolder(summary.folderPath))) return;
       this.markReadTimer = setTimeout(() => {
         this.markReadTimer = null;
         // Still on the same record, and still unread?
