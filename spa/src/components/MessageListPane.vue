@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { useVirtualizer } from "@tanstack/vue-virtual";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import MessageRow from "./MessageRow.vue";
 import MoveMenu from "./MoveMenu.vue";
@@ -29,6 +29,16 @@ import { useUiStore } from "../stores/ui";
 const mail = useMailStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
+
+/* Second edition: the boot arrival stagger — rows rise in one by one for
+ * the first paint only (the class drops before any later scope switch,
+ * so navigating folders never re-animates the list). */
+const bootStagger = ref(true);
+onMounted(() => {
+  setTimeout(() => {
+    bootStagger.value = false;
+  }, 1_400);
+});
 const accounts = useAccountsStore();
 const compose = useComposeStore();
 
@@ -996,10 +1006,14 @@ function batchFlag() {
         </button>
       </div>
 
-      <!-- rows (virtualized; entries or group rows per list mode) -->
+      <!-- rows (virtualized; entries or group rows per list mode). On the
+           first paint after boot the rows arrive with a 20ms-per-row
+           stagger (capped at 12 rows); the class drops after the moment
+           passes so later scope switches never re-animate. -->
       <div
         v-else
         class="relative w-full"
+        :class="bootStagger ? 'boot-stagger' : ''"
         :style="{ height: `${totalHeight}px` }"
         :data-density="settings.density"
         role="listbox"
@@ -1011,7 +1025,7 @@ function batchFlag() {
           :data-index="item.index"
           :ref="(el) => virtualizer.measureElement(el as Element | null)"
           class="absolute left-0 top-0 w-full"
-          :style="{ transform: `translateY(${item.start}px)` }"
+          :style="{ transform: `translateY(${item.start}px)`, '--row-i': item.index }"
         >
           <MessageRow
             v-if="entryOf(item.index)"

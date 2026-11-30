@@ -661,6 +661,15 @@ input[type="search"]::-webkit-search-cancel-button {
   background: none;
 }
 
+/* the boot arrival stagger: visible rows rise in with a 20ms-per-row
+ * delay (capped at 12 — the fold is where the stagger lives). The
+ * animation rides the row's INNER element so the virtualizer's wrapper
+ * transform is never fought; reduced-motion collapses it globally. */
+.boot-stagger [role="option"] {
+  animation: arrive-step var(--dur-page) var(--ease-product) backwards;
+  animation-delay: calc(min(var(--row-i, 0), 12) * 20ms);
+}
+
 /* tabular figures everywhere data is counted or dated */
 .tabular {
   font-variant-numeric: tabular-nums;
