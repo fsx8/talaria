@@ -36,5 +36,8 @@ const style = computed(() => ({
 </script>
 
 <template>
-  <span class="initial-avatar" :class="`initial-avatar-${size}`" :style="style" aria-hidden="true">{{ initial }}</span>
+  <!-- the letter paints via ::before (content: attr(data-initial)) — it
+       must stay OUT of the row's textContent: harnesses and copy/paste
+       read row text, and a stray initial would corrupt both -->
+  <span class="initial-avatar" :class="`initial-avatar-${size}`" :style="style" :data-initial="initial" aria-hidden="true" />
 </template>

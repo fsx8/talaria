@@ -10,6 +10,7 @@ import MessageRow from "./MessageRow.vue";
 import MoveMenu from "./MoveMenu.vue";
 import RowContextMenu from "./RowContextMenu.vue";
 import TagPicker from "./TagPicker.vue";
+import ToolbarOverflow from "./ui/ToolbarOverflow.vue";
 import { groupCount } from "../composables/format";
 import { vDismiss } from "../composables/dismiss";
 import { filterPage, quickFilterActive, type QuickFilterState } from "../composables/quickFilter";
@@ -446,7 +447,7 @@ function batchFlag() {
     <!-- page head: scope, tally, filters — or the batch bar in select mode.
          Wraps when the pane runs narrow so no control (Done!) ever leaves
          the pane — leaving selection mode must work on a phone. -->
-    <div data-testid="register-head" class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1">
+    <div data-testid="register-head" class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1 transition-colors" :class="mail.selectMode && selectAllowed ? 'bg-primary/10' : ''">
       <h2 class="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
       <!-- WP 2.4: while the quick filter narrows, the tally says what it
            counts — the loaded page only, never the server's total. -->
@@ -459,7 +460,7 @@ function batchFlag() {
         role="status"
         data-testid="register-pending"
       >
-        Consulting the register…
+        Loading…
       </span>
       <span
         v-if="!mail.listLoading && quickFilterOn"
@@ -562,16 +563,19 @@ function batchFlag() {
           >
             <IconGlyph name="mail-open" :size="13" />
           </button>
-          <!-- date range with its label (desktop; rows in the Filter panel on phones) -->
+          <!-- date range (desktop; rows in the Filter panel on phones).
+               Icon-only while the default range is on; the active label
+               becomes visible text the moment a range is chosen (the
+               a11y floor: active values carry visible text). -->
           <details ref="rangeMenu" v-dismiss class="dropdown dropdown-end hidden md:block">
             <summary
-              class="btn btn-sm h-7 gap-1 px-2 text-[12px]"
+              class="btn btn-sm h-7 gap-1 px-1.5"
               :class="mail.dateRange !== 'default' ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
               :aria-label="`Date range: ${activeRangeLabel}`"
               title="Date range of the register page"
             >
               <IconGlyph name="calendar" :size="12" />
-              {{ activeRangeLabel }}
+              <span v-if="mail.dateRange !== 'default'" class="text-[12px]">{{ activeRangeLabel }}</span>
             </summary>
             <div class="dropdown-content z-30 mt-1 w-60 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Date range">
               <button
@@ -653,46 +657,60 @@ function batchFlag() {
           >
             <IconGlyph name="check-square" :size="13" />
           </button>
-          <!-- WP 3.1: the scoped register's Sync-now (item 5: icon-only) -->
-          <button
-            v-if="canSync && accounts.scopeFolder"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-base-content/70"
-            :disabled="accounts.isSyncing(accounts.scopeFolder)"
-            :title="accounts.isSyncing(accounts.scopeFolder) ? 'Checking the folder…' : `Sync now — check ${mail.scopeLabel} for new mail`"
-            aria-label="Sync now: check the scoped folder for new mail"
-            @click="accounts.syncFolder(accounts.scopeFolder)"
+
+          <!-- the head kebab (second edition): the rare, write-leaning
+               controls — sync, empty, run-filters — behind one dots glyph.
+               Select and list-mode stay visible (triage-primary); phones
+               keep their copies inside the Filter panel. -->
+          <ToolbarOverflow
+            class="hidden flex-none md:block"
+            label="List actions"
+            data-testid="list-head-kebab"
           >
-            <IconGlyph name="refresh" :size="12" :class="accounts.isSyncing(accounts.scopeFolder) ? 'animate-spin' : ''" />
-          </button>
-          <!-- WP 7.3: Empty Trash/Junk — the app's one confirm dialog,
-               probe-gated per kind, offered only when scoped to the folder
-               itself; the count comes from a fresh countOnly call
-               (item 5: icon-only, error-tinted, title carries permanence) -->
-          <button
-            v-if="canEmptySeam && accounts.scopeIsDiscarded && emptyTarget"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-error/80 hover:text-error"
-            :disabled="emptyBusy"
-            :title="`Empty ${mail.scopeLabel} — permanent`"
-            :aria-label="`Empty ${mail.scopeLabel} — permanent`"
-            @click="openEmptyDialog"
-          >
-            <IconGlyph name="trash" :size="12" />
-          </button>
-          <!-- WP 4.2: run the account's manually-run filters on the scope
-               (item 5: funnel glyph, icon-only) -->
-          <button
-            v-if="canRunFilters && accounts.scopeFolder && mail.actionsVisible"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-base-content/70"
-            :disabled="mail.writeBusy"
-            title="Run this account's manually-run filters on the scoped folder — a batch of reversible moves"
-            aria-label="Run filters"
-            @click="mail.runFilters()"
-          >
-            <IconGlyph name="filter" :size="12" />
-          </button>
+            <template #default>
+              <!-- WP 3.1: the scoped register's Sync-now -->
+              <button
+                v-if="canSync && accounts.scopeFolder"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                :disabled="accounts.isSyncing(accounts.scopeFolder)"
+                :title="accounts.isSyncing(accounts.scopeFolder) ? 'Checking the folder…' : `Sync now — check ${mail.scopeLabel} for new mail`"
+                aria-label="Sync now: check the scoped folder for new mail"
+                @click.prevent="accounts.syncFolder(accounts.scopeFolder)"
+              >
+                <IconGlyph name="refresh" :size="13" :class="accounts.isSyncing(accounts.scopeFolder) ? 'animate-spin' : ''" />
+                Sync this folder now
+              </button>
+              <!-- WP 7.3: Empty Trash/Junk — the app's one confirm dialog,
+                   probe-gated per kind, offered only when scoped to the
+                   folder itself; the count comes from a fresh countOnly call -->
+              <button
+                v-if="canEmptySeam && accounts.scopeIsDiscarded && emptyTarget"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] text-error/80 hover:bg-base-300/60 hover:text-error"
+                :disabled="emptyBusy"
+                :title="`Empty ${mail.scopeLabel} — permanent`"
+                :aria-label="`Empty ${mail.scopeLabel} — permanent`"
+                @click.prevent="openEmptyDialog"
+              >
+                <IconGlyph name="trash" :size="13" />
+                Empty {{ mail.scopeLabel }} — permanent
+              </button>
+              <!-- WP 4.2: run the account's manually-run filters on the scope -->
+              <button
+                v-if="canRunFilters && accounts.scopeFolder && mail.actionsVisible"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                :disabled="mail.writeBusy"
+                title="Run this account's manually-run filters on the scoped folder — a batch of reversible moves"
+                aria-label="Run filters"
+                @click.prevent="mail.runFilters()"
+              >
+                <IconGlyph name="filter" :size="13" />
+                Run filters
+              </button>
+            </template>
+          </ToolbarOverflow>
 
           <!-- THE Filter disclosure (review #9): everything that narrows or
                re-cuts the page, one menu, badged with the active count.
@@ -897,12 +915,12 @@ function batchFlag() {
          entries and lets the reader pull them in; never auto-inserted -->
     <div
       v-if="mail.pendingNewIds.length > 0"
-      class="flex flex-none items-center gap-2 border-b border-base-300 bg-base-200 px-3 py-1"
+      class="flex flex-none items-center gap-2 border-b border-base-300 bg-primary/10 px-3 py-1"
       role="status"
       data-testid="arrival-banner"
     >
       <span class="agate flex-1 truncate">
-        {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "entry" : "entries" }} — waiting at the top of the page
+        {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "message" : "messages" }} — waiting at the top of the page
       </span>
       <button
         type="button"
@@ -922,11 +940,16 @@ function batchFlag() {
       data-testid="register-scroll"
       @scroll.passive="onScroll"
     >
-      <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
-      <div v-if="listPending && rows.length === 0" class="space-y-3 px-3 py-3" aria-hidden="true" data-testid="register-skeleton">
-        <div v-for="i in 9" :key="i" class="space-y-1.5 py-1">
-          <div class="skeleton h-3 w-1/3" />
-          <div class="skeleton h-3" :style="{ width: `${55 + ((i * 13) % 30)}%` }" />
+      <!-- loading skeleton (delayed: earned only past the 300 ms window),
+           cut to the row's own rhythm: avatar disc + three lines -->
+      <div v-if="listPending && rows.length === 0" class="space-y-4 px-3 py-4" aria-hidden="true" data-testid="register-skeleton">
+        <div v-for="i in 8" :key="i" class="grid grid-cols-[30px_1fr] gap-x-2">
+          <span class="skeleton h-[26px] w-[26px] !rounded-full" />
+          <span class="space-y-1.5 pt-0.5">
+            <span class="skeleton h-3" :style="{ width: `${30 + ((i * 17) % 30)}%` }" />
+            <span class="skeleton h-3" :style="{ width: `${55 + ((i * 13) % 30)}%` }" />
+            <span class="skeleton h-2.5 w-2/3" />
+          </span>
         </div>
         <span class="sr-only">Loading messages…</span>
       </div>
@@ -944,7 +967,7 @@ function batchFlag() {
       <div v-else-if="!mail.listLoading && rows.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
         <IconGlyph name="inbox" :size="26" class="text-base-content/55" />
         <p class="text-[13px] font-semibold">
-          {{ quickFilterOn ? "Nothing on this page matches the filter" : mail.searchText ? "Nothing filed matches your search" : `Nothing filed under ${mail.scopeLabel}` }}
+          {{ quickFilterOn ? "Nothing on this page matches the filter" : mail.searchText ? "No results" : `Nothing in ${mail.scopeLabel} yet` }}
         </p>
         <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
           {{

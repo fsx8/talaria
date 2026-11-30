@@ -324,7 +324,7 @@ result.steps.dupBadgeTitle = await page.$$eval('[aria-label="Messages"] [role=op
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
 
-// WP 1.5: the list modes — group rows carry count badges, Select hides,
+// WP 1.5: list mode — group rows carry count badges, Select hides,
 // a sender row re-files the search as from:, a conversation row opens.
 result.steps.selectVisibleEntries = await page.isVisible('button[aria-label="Select entries for batch actions"]');
 await page.click('summary[aria-label^="List mode"]');

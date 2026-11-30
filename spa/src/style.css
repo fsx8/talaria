@@ -751,7 +751,8 @@ input[type="search"]::-webkit-search-cancel-button {
 
   /* the initial avatar: hue-tinted identity disc (the --acct-* hues),
    * consumed by the InitialAvatar primitive. The letter inks from the
-   * hue pulled toward base-content so it stays readable on the tint. */
+   * hue pulled toward base-content so it stays readable on the tint,
+   * and paints via ::before so it never enters the row's textContent. */
   .initial-avatar {
     display: inline-flex;
     align-items: center;
@@ -765,6 +766,9 @@ input[type="search"]::-webkit-search-cancel-button {
     font-weight: 650;
     line-height: 1;
     user-select: none;
+  }
+  .initial-avatar::before {
+    content: attr(data-initial);
   }
   .initial-avatar-xs {
     width: 22px;

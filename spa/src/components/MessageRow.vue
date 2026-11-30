@@ -5,6 +5,7 @@
 
 import { computed, ref } from "vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
+import InitialAvatar from "./ui/InitialAvatar.vue";
 import { listDate, parseAddress, selfRecipientKind, senderName } from "../composables/format";
 import { INITIAL_SWIPE, swipeMove, swipeShouldCommit, swipeTravel } from "../composables/swipe";
 import type { GroupRow, MessageSummary } from "../api";
@@ -134,7 +135,7 @@ function onTouchCancel() {
 
 /** The tracked translate + the snap-back transition (never while tracking). */
 const swipeStyle = computed(() => {
-  if (!swipe.value.engaged) return snappingBack.value ? { transition: "transform 120ms steps(2, end)" } : {};
+  if (!swipe.value.engaged) return snappingBack.value ? { transition: "transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1)" } : {};
   return { transform: `translateX(${swipeTravel(swipe.value.dx)}px)`, transition: "none" };
 });
 
@@ -143,6 +144,10 @@ const swipeHint = computed(() => {
   if (!swipe.value.engaged) return null;
   return swipe.value.dx > 0 ? (props.summary?.read ? "mail" : "mail-open") : "archive";
 });
+
+/** Armed: travel past the commit threshold — the hint scales up and takes
+ *  its action tint so the thumb knows the gesture will land. */
+const swipeArmed = computed(() => swipe.value.engaged && swipeShouldCommit(swipe.value.dx));
 
 function onContextmenu(event: MouseEvent) {
   (event.currentTarget as HTMLElement)?.focus?.();
@@ -163,6 +168,26 @@ function onRowKeydown(event: KeyboardEvent) {
 const isDraft = computed(() =>
   props.summary ? accounts.folderByPath(props.summary.folderPath)?.kind === "drafts" : false,
 );
+
+/* Second edition: the avatar IS the identity column — the hue-tinted
+ * initial carries whose mail this is (the account hue rides it, so the
+ * All-mail provenance chip retired). The unread mark moves ONTO the
+ * avatar (weight + dot — never color alone). */
+const avatarName = computed(() => {
+  if (props.group) return props.group.label;
+  if (!props.summary) return "?";
+  if (isDraft.value) {
+    const first = props.summary.recipients.split(/[,;]+/)[0]?.trim();
+    return first ? parseAddress(first).name : "?";
+  }
+  return senderName(props.summary.author);
+});
+const avatarHue = computed(() => {
+  if (!props.summary) return 1;
+  const accountId = accounts.accountOfFolder(props.summary.folderPath);
+  const account = accounts.accounts.find((a) => a.id === accountId);
+  return account ? settings.accountHue(account) : 1;
+});
 
 /** The hover quick-actions overlay is rendered at all? (Drives review
  *  #22's date fade: the date gives way while the cluster is up.) */
@@ -267,55 +292,64 @@ function toggleFlag() {
 </script>
 
 <template>
-  <!-- group row (WP 1.5): label · count · unread · latest date -->
+  <!-- group row (WP 1.5): avatar · label · count · unread · latest date -->
   <button
     v-if="group"
-    class="register-row grid w-full grid-cols-[16px_1fr] gap-x-2 px-3 text-left"
-    :class="selected ? 'bg-base-300/70' : 'bg-transparent'"
+    class="register-row grid w-full grid-cols-[30px_1fr] gap-x-2 px-3 text-left transition-colors"
+    :class="selected ? 'bg-primary/10 active-rule' : 'bg-transparent'"
     role="option"
     :aria-selected="selected"
     @click="mail.openGroupLatest(group)"
   >
-    <span class="flex justify-center pt-[7px]" aria-hidden="true">
-      <span v-if="group.unread > 0" class="unread-dot" />
-      <span v-else class="h-[7px] w-[7px]" />
+    <span class="relative flex justify-center pt-[3px]" aria-hidden="true">
+      <InitialAvatar :name="avatarName" :hue="1" size="sm" />
+      <span v-if="group.unread > 0" class="unread-dot absolute right-0 top-[1px] ring-2 ring-[var(--color-base-100)]" />
     </span>
     <span class="min-w-0">
       <span class="flex items-baseline gap-2">
         <span
-          class="min-w-0 flex-1 truncate text-[12.5px] leading-[1.45]"
-          :class="group.unread > 0 ? 'font-semibold' : 'font-normal text-base-content/70'"
+          class="min-w-0 flex-1 truncate text-[14px] leading-[1.45]"
+          :class="group.unread > 0 ? 'font-medium' : 'font-normal text-base-content/70'"
         >{{ group.label }}</span>
         <span class="badge badge-ghost badge-sm agate flex-none gap-1 !font-normal" :title="`${group.count} entries in this group`">
           {{ group.count }}
         </span>
         <time class="agate flex-none" :datetime="group.latestDate">{{ dateLabel }}</time>
       </span>
-      <span class="mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/65">{{ group.detail }}</span>
+      <span class="mt-0.5 block truncate text-[12.5px] leading-[1.4] text-base-content/65">{{ group.detail }}</span>
     </span>
   </button>
 
   <div
     v-else-if="summary"
-    class="group/row relative border-b border-base-300"
-    :class="selected ? 'bg-base-300/70' : 'bg-transparent'"
+    class="group/row relative border-b border-base-300 transition-colors"
+    :class="selected ? 'bg-primary/10 active-rule' : 'bg-transparent'"
     role="option"
     :aria-selected="selected"
     :aria-label="rowAriaLabel"
   >
-    <!-- the swipe reveal hint (WP 2.20): neutral tint, no red, on the
-         edge the gesture opens -->
+    <!-- the swipe reveal edge (WP 2.20): a full-height action strip behind
+         the row on the edge the gesture opens — primary tint for the
+         read/unread side, secondary for archive; red stays reserved -->
+    <span
+      v-if="swipe.engaged"
+      class="absolute inset-y-1 z-0 w-1 rounded-full"
+      :class="swipe.dx > 0 ? 'left-0 bg-primary/50' : 'right-0 bg-secondary/60'"
+      aria-hidden="true"
+    />
+    <!-- the swipe reveal hint: the glyph scales up when the gesture is
+         armed (past the commit threshold) -->
     <span
       v-if="swipeHint"
-      class="swipe-hint"
-      :class="swipe.dx > 0 ? 'left-2' : 'right-2'"
+      class="swipe-hint transition-transform"
+      :class="[swipe.dx > 0 ? 'left-2' : 'right-2', swipeArmed ? 'scale-125 bg-primary/15 text-primary' : '']"
       aria-hidden="true"
     >
       <IconGlyph :name="swipeHint as IconName" :size="16" />
     </span>
     <button
-      class="register-row grid w-full gap-x-2 px-3 text-left"
-      :class="mail.selectMode ? 'grid-cols-[16px_20px_1fr]' : 'grid-cols-[16px_1fr]'"
+      class="register-row relative z-[1] grid w-full gap-x-2 px-3 text-left"
+      :class="mail.selectMode ? 'grid-cols-[30px_20px_1fr]' : 'grid-cols-[30px_1fr]'"
       :data-row-id="summary.id"
       :data-folder-path="summary.folderPath"
       :data-sender-email="parseAddress(summary.author).email"
@@ -330,16 +364,17 @@ function toggleFlag() {
       @touchmove.passive="onTouchMove"
       @touchcancel.passive="onTouchCancel()"
     >
-      <!-- unread dot column -->
-      <span class="flex justify-center pt-[6px]" aria-hidden="true">
-        <span v-if="!summary.read" class="unread-dot arrive-step" />
-        <span v-else class="h-[7px] w-[7px]" />
+      <!-- the avatar column: hue-tinted identity disc; the unread mark
+           rides its corner (dot + heavier ink — never color alone) -->
+      <span class="relative flex justify-center pt-[4px]" :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined">
+        <InitialAvatar :name="avatarName" :hue="avatarHue" size="sm" />
+        <span v-if="!summary.read" class="unread-dot absolute right-0 top-[2px] ring-2 ring-[var(--color-base-100)]" aria-hidden="true" />
       </span>
 
       <!-- batch checkbox column (selection mode only) -->
       <span
         v-if="mail.selectMode"
-        class="flex justify-center pt-[7px]"
+        class="flex justify-center pt-[8px]"
         @click.stop.prevent
       >
         <input
@@ -353,26 +388,19 @@ function toggleFlag() {
       </span>
 
       <span class="min-w-0">
-        <!-- line 1: [chip] sender [to-me] · date -->
+        <!-- line 1: sender [draft chip] [cc-me] · glyphs · date -->
         <span class="flex items-baseline gap-2">
-          <!-- review #2: the slot NEVER collapses — drafts and scoped views
-               render it invisible so every row's sender line stays on the
-               same grid line (a missing 9 px chip read as a broken column) -->
           <span
-            class="account-chip flex-none"
-            :class="accountChip ? '' : 'invisible'"
-            :style="accountChip ? { background: `var(--acct-${settings.accountHue(accountChip)})` } : undefined"
-            :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined"
-          >
-            <span v-if="accountChip" class="sr-only">Filed under {{ settings.accountLabel(accountChip) }}</span>
-          </span>
-          <!-- review #11: the row's hierarchy — the sender is a WHO
-               (12.5 px, recedes when read); the SUBJECT is the content
-               (13.5 px, semibold when unread) -->
-          <span
-            class="min-w-0 flex-1 truncate text-[12.5px] leading-[1.45]"
+            class="min-w-0 flex-1 truncate text-[14px] leading-[1.45]"
             :class="summary.read ? 'font-normal text-base-content/70' : 'font-medium'"
           >{{ line1 }}</span>
+          <span
+            v-if="isDraft"
+            class="badge badge-soft badge-warning agate flex-none !font-semibold uppercase tracking-[0.04em]"
+            title="A draft — opening it opens the composer"
+          >
+            Draft
+          </span>
           <span
             v-if="selfCc"
             class="badge badge-ghost badge-sm agate flex-none !font-normal"
@@ -384,14 +412,14 @@ function toggleFlag() {
             <IconGlyph
               v-if="summary.flagged"
               name="flag"
-              :size="12"
+              :size="13"
               class="text-warning"
               aria-label="Flagged"
             />
             <IconGlyph
               v-if="hasClip"
               name="paperclip"
-              :size="12"
+              :size="13"
               class="text-base-content/55"
               aria-label="Has attachments"
             />
@@ -407,16 +435,16 @@ function toggleFlag() {
           </span>
         </span>
 
-        <!-- line 2: subject -->
+        <!-- line 2: subject (semibold when unread) -->
         <span
-          class="mt-0.5 block truncate text-[13.5px] leading-[1.45]"
-          :class="summary.read ? 'font-normal text-base-content/70' : 'font-semibold'"
+          class="mt-0.5 block truncate text-[14px] leading-[1.45]"
+          :class="summary.read ? 'font-normal text-base-content/85' : 'font-semibold'"
         >{{ summary.subject }}</span>
 
-        <!-- line 3: agate preview (+ matched attachments / copies, WP 1.2/1.6) -->
-        <span class="row-preview mt-0.5 block truncate text-[11.5px] leading-[1.4] text-base-content/65">
+        <!-- line 3: preview (+ matched attachments / copies, WP 1.2/1.6) -->
+        <span class="row-preview mt-0.5 block truncate text-[12.5px] leading-[1.4] text-base-content/65">
           <template v-if="summary.matchedAttachments && summary.matchedAttachments.length > 0">
-            <IconGlyph name="paperclip" :size="10" class="mr-0.5 inline align-[-1px] text-base-content/55" />
+            <IconGlyph name="paperclip" :size="11" class="mr-0.5 inline align-[-1px] text-base-content/55" />
             Matched: {{ summary.matchedAttachments.map((a) => a.name).join(", ") }} — {{ summary.preview }}
           </template>
           <template v-else>{{ summary.preview }}</template>
@@ -426,7 +454,7 @@ function toggleFlag() {
              not requested on the default view, keeping its cache key) -->
         <span
           v-if="copiesLabel"
-          class="agate mt-0.5 block truncate text-[11.5px]"
+          class="agate mt-0.5 block truncate"
           :title="`Also filed under: ${copiesLabel.names}`"
         >
           ×{{ copiesLabel.count + 1 }} copies — also under {{ copiesLabel.names }}
@@ -440,7 +468,7 @@ function toggleFlag() {
          in the Discarded scopes (WP 1.7). -->
     <div
       v-if="showRowActions"
-      class="row-actions absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100"
+      class="row-actions absolute right-1 top-1/2 z-[2] flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100"
     >
       <button
         type="button"

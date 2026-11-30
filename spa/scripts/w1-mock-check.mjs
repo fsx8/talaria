@@ -466,14 +466,18 @@ const batchButtonsInsidePane = (p) =>
   );
 
   // WP 4.2: Run filters appears only when scoped; running files the seeded
-  // row away and the toast names the skipped rule.
+  // row away and the toast names the skipped rule. The control lives in the
+  // head kebab since the second edition — open it to reach it.
   result.steps.runFiltersUnscoped = !(await p.isVisible('button[aria-label="Sync now"], button[aria-label="Run filters"]')) || !(await p.isVisible('button[aria-label="Run filters"]'));
   await p.locator("aside button", { hasText: "Inbox" }).first().click();
   await p.waitForTimeout(1_200);
+  await p.click('[data-testid="list-head-kebab"] summary');
   const runBtn = p.locator('button[aria-label="Run filters"]');
   result.steps.runFiltersScoped = await runBtn.isVisible();
   await runBtn.click();
   await p.waitForTimeout(1_500);
+  await p.keyboard.press("Escape"); // the kebab re-closes over the rows otherwise
+  await p.waitForTimeout(300);
   result.steps.runFiltersSkipToast = await p.$$eval(".toast", (els) =>
     els.some((t) => (t.textContent ?? "").includes("Weekly digest (not Manually Run)")),
   );
@@ -591,8 +595,12 @@ const batchButtonsInsidePane = (p) =>
   await p2.waitForTimeout(900);
   await trashBtn2.click();
   await p2.waitForTimeout(1_200);
+  // the Empty control lives in the head kebab since the second edition
+  await p2.click('[data-testid="list-head-kebab"] summary');
   result.steps.emptyButtonProbeOn = await p2.isVisible('[aria-label="Empty Trash — permanent"]');
   await p2.click('[aria-label="Empty Trash — permanent"]');
+  await p2.keyboard.press("Escape"); // the kebab re-closes over the rows otherwise
+  await p2.waitForTimeout(300);
   await p2.waitForSelector("[role=alertdialog]", { timeout: 6_000 });
   // the count comes from a fresh countOnly call — wait for it to land
   result.steps.emptyDialogCount = await p2
