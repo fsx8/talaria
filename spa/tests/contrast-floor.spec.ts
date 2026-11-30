@@ -14,6 +14,11 @@
  * over the surface; channel-wise sRGB compositing reproduces the
  * reviewer's live DOM measurements (/55 → 3.58–3.64, /60 → ~4.2,
  * /65 → ~4.8–5.0) to within a hundredth.
+ *
+ * Second edition (2026-11-30): the meta floor moved from 11.5px to 12px —
+ * 12px is still normal text (AA 4.5:1 applies; the large-text exception
+ * starts at 18.66px bold). The new canvas ground (`--color-canvas`) is a
+ * third light surface text can sit on, so it joins the pinned grounds.
  */
 
 import { readFileSync } from "node:fs";
@@ -52,7 +57,7 @@ function contrast(a: string, b: string): number {
 }
 
 /** The two tokens a text color sits on in the light identity. */
-function lightThemeTokens(): { ink: string; paper: string; ground: string } {
+function lightThemeTokens(): { ink: string; paper: string; ground: string; canvas: string } {
   const css = readFileSync(join(__dirname, "../src/style.css"), "utf-8");
   const block = css.slice(css.indexOf('name: "talaria-light"'), css.indexOf('name: "talaria-dark"'));
   const token = (name: string) => {
@@ -60,20 +65,25 @@ function lightThemeTokens(): { ink: string; paper: string; ground: string } {
     if (!m) throw new Error(`token --color-${name} not found in the talaria-light block`);
     return m[1]!;
   };
-  return { ink: token("base-content"), paper: token("base-100"), ground: token("base-200") };
+  // the canvas lives in :root (theme-independent, dark remaps by selector)
+  const canvasMatch = css.match(/--color-canvas: (#[0-9a-f]{6})/);
+  if (!canvasMatch) throw new Error("token --color-canvas not found in style.css :root");
+  return { ink: token("base-content"), paper: token("base-100"), ground: token("base-200"), canvas: canvasMatch[1]! };
 }
 
 describe("contrast floor (review #13)", () => {
-  const { ink, paper, ground } = lightThemeTokens();
+  const { ink, paper, ground, canvas } = lightThemeTokens();
 
   it("reads the real light-theme tokens from style.css", () => {
     expect(ink).toMatch(/^#[0-9a-f]{6}$/);
     expect(paper).toMatch(/^#[0-9a-f]{6}$/);
+    expect(canvas).toMatch(/^#[0-9a-f]{6}$/);
   });
 
-  it("the /65 text floor passes AA (≥ 4.5:1) over both light grounds", () => {
+  it("the /65 text floor passes AA (≥ 4.5:1) over paper, base-200 and the canvas", () => {
     expect(contrast(composite(ink, paper, 0.65), paper)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(composite(ink, ground, 0.65), ground)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast(composite(ink, canvas, 0.65), canvas)).toBeGreaterThanOrEqual(4.5);
   });
 
   it("the retired /55 floor fails AA — why the floor moved (pinned)", () => {

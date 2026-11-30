@@ -5,21 +5,31 @@
 /*
  * Talaria theming — daisyUI 5 on Tailwind CSS v4.
  *
- * Round 2 moved the visual system from hand-rolled "Registrar" custom
- * properties onto daisyUI's semantic tokens (base-100/200/300, base-content,
- * primary/secondary/accent, neutral, info/success/warning/error). Components
- * speak only semantic classes, so every theme — the two Talaria identities
- * below plus daisyUI's built-ins — restyles the whole app with no component
- * change.
+ * "The Registrar, second edition" (2026-11-30, the Mailflare uplift): the
+ * register discipline (honesty, pending vocabulary, probe gates, single
+ * solid primary) keeps governing BEHAVIOR — the visual skin moves to an
+ * elevation world. The app ground is a quiet blue-gray CANVAS
+ * (`--color-canvas`); every working surface is an elevated rounded panel
+ * (`.talaria-panel`: base-100, 1px hairline border, soft ambient shadow).
+ * A documented radius scale replaces sharp corners: fields 0.5rem, menus
+ * 0.75rem (`--radius-box`), buttons 0.625rem, panels 1.25rem, pills full.
+ * Hairline rules survive INSIDE panels only (between data rows).
  *
- * Talaria Day / Talaria Night carry the Thunderbird-adjacent blue identity:
- * deep blue #0a6ce0 as the working primary (white-on-primary text ≥ 4.5:1),
- * bright Thunderbird blue #0a84ff as the accent (masthead rule, unread marks),
- * and cool blue-paper grounds instead of the old warm brown ones. The
- * registrar red survives only as `error`, where it always belonged.
+ * Motion is one vocabulary of natural eases (--ease-product): 160ms
+ * hover/colors, 220ms sheets/menus, 260ms page entries, an indeterminate
+ * route bar for slow navigations — all collapsed by prefers-reduced-motion.
+ * The steps() page-turn language is retired (class names survive, eased).
  *
- * The Registrar's structural identity is untouched: the record-sheet reader,
- * agate tabular meta, and blue data-row rulings (now `border-base-300`).
+ * Round 2 moved the visual system onto daisyUI's semantic tokens
+ * (base-100/200/300, base-content, primary/secondary/accent, neutral,
+ * info/success/warning/error). Components speak only semantic classes, so
+ * every theme — the two Talaria identities below plus daisyUI's built-ins —
+ * restyles the whole app with no component change. Talaria Day / Night
+ * carry the Thunderbird-adjacent blue identity: deep blue #0a6ce0 as the
+ * working primary (white-on-primary ≥ 4.5:1), bright #0a84ff accent
+ * (unread marks), cool blue grounds. The registrar red survives only as
+ * `error`. Meta text floor is 12px at ≥65% ink (AA-pinned by
+ * tests/contrast-floor.spec.ts).
  */
 
 /* Layer order (round 2 finding 6d): daisyUI 5 ships its classes INSIDE the
@@ -65,9 +75,9 @@
   --color-warning-content: #fffaf0;
   --color-error: #a83a32;
   --color-error-content: #fff5f2;
-  --radius-selector: 0.25rem;
-  --radius-field: 0.25rem;
-  --radius-box: 0.25rem;
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
   --size-selector: 0.25rem;
   --size-field: 0.25rem;
   --border: 1px;
@@ -100,9 +110,9 @@
   --color-warning-content: #0b1522;
   --color-error: #e05a50;
   --color-error-content: #1b0e0c;
-  --radius-selector: 0.25rem;
-  --radius-field: 0.25rem;
-  --radius-box: 0.25rem;
+  --radius-selector: 0.5rem;
+  --radius-field: 0.5rem;
+  --radius-box: 0.75rem;
   --size-selector: 0.25rem;
   --size-field: 0.25rem;
   --border: 1px;
@@ -129,15 +139,37 @@
   /* the record sheet's lift */
   --sheet-shadow: rgba(20, 30, 48, 0.12);
 
+  /* second edition: the canvas ground + the panel elevation world. The app
+   * sits on `--color-canvas`; working surfaces are `.talaria-panel`s —
+   * base-100 plates with a hairline border and a soft ambient shadow. */
+  --color-canvas: #eef3f9;
+  --panel-radius: 1.25rem;
+  --panel-border: color-mix(in oklab, var(--color-base-content) 8%, transparent);
+  --panel-shadow:
+    0 1px 2px rgba(20, 30, 48, 0.05),
+    0 8px 24px rgba(20, 30, 48, 0.08);
+
+  /* the radius scale (second edition): fields 0.5rem + menus 0.75rem ride
+   * daisyUI's --radius-field/--radius-box (set in the theme blocks); the
+   * rest live here */
+  --radius-button: 0.625rem;
+
+  /* motion vocabulary — one natural ease, three durations */
+  --ease-product: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-hover: 160ms;
+  --dur-surface: 220ms;
+  --dur-page: 260ms;
+
   /* list-row rhythm; compact density tightens it (data-density on <html>) */
-  --row-pad-y: 0.5rem;
+  --row-pad-y: 0.625rem;
 }
 
 [data-density="compact"] {
   --row-pad-y: 0.25rem;
 }
 
-/* dark color-schemes need a heavier shadow to lift the sheet */
+/* dark color-schemes need a heavier shadow to lift the sheet, a deeper
+ * canvas ground, and a stronger panel shadow to survive the dark */
 [data-theme="talaria-dark"],
 [data-theme="dark"],
 [data-theme="black"],
@@ -154,6 +186,10 @@
 [data-theme="aqua"],
 [data-theme="dracula"] {
   --sheet-shadow: rgba(0, 0, 0, 0.45);
+  --color-canvas: #0b1220;
+  --panel-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.4),
+    0 10px 28px rgba(0, 0, 0, 0.5);
 }
 
 /* ---------- tailwind theme mapping (fonts only; color is daisyUI's job) ---------- */
@@ -172,11 +208,11 @@ html {
 body {
   height: 100%;
   margin: 0;
-  background-color: var(--color-base-200);
+  background-color: var(--color-canvas);
   color: var(--color-base-content);
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.45;
+  font-size: 15px;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
 }
@@ -217,7 +253,7 @@ textarea {
 :focus-visible {
   outline: 2px solid var(--color-primary);
   outline-offset: 2px;
-  border-radius: 2px;
+  border-radius: 4px;
 }
 
 * {
@@ -247,12 +283,31 @@ input[type="search"]::-webkit-search-cancel-button {
   background: transparent;
 }
 
-/* ---------- motion: two-frame steps, ≤120 ms, no long eases ---------- */
+/* ---------- motion: one natural ease, three durations ----------
+ * The second-edition vocabulary: hover/colors 160ms, sheets/menus 220ms,
+ * page entries 260ms, all on --ease-product (fast start, gentle landing).
+ * The old two-frame steps() page-turn language is retired; the class
+ * names survive (dozens of call sites) and now carry the eased motion. */
 
 @keyframes flip-step {
   0% {
     opacity: 0;
-    transform: translateY(-45%);
+    transform: translateY(6px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.flip-step {
+  animation: flip-step var(--dur-surface) var(--ease-product);
+}
+
+@keyframes arrive-step {
+  0% {
+    opacity: 0;
+    transform: translateY(4px);
   }
   100% {
     opacity: 1;
@@ -260,21 +315,47 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
-.flip-step {
-  animation: flip-step 110ms steps(2, end);
-}
-
-@keyframes arrive-step {
-  0% {
-    opacity: 0;
-  }
-  100% {
-    opacity: 1;
-  }
-}
-
 .arrive-step {
-  animation: arrive-step 100ms steps(2, end);
+  animation: arrive-step var(--dur-page) var(--ease-product);
+}
+
+/* the route loading bar: an indeterminate accent sweep for navigations
+ * slower than the answer-already-there window (wired to the mail store's
+ * refresh states in the motion phase — the vocabulary ships first) */
+@keyframes route-bar-sweep {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(420%);
+  }
+}
+
+.route-loading-bar {
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 2px;
+  overflow: hidden;
+  z-index: 60;
+  pointer-events: none;
+}
+
+.route-loading-bar::before {
+  content: "";
+  display: block;
+  width: 34%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--color-accent), transparent);
+  animation: route-bar-sweep 1.1s var(--ease-product) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* the bar's whole message is motion — a frozen sliver communicates
+   * nothing, so under reduced motion it simply does not render */
+  .route-loading-bar {
+    display: none;
+  }
 }
 
 @keyframes skeleton-pulse {
@@ -289,7 +370,7 @@ input[type="search"]::-webkit-search-cancel-button {
 
 .skeleton {
   background: var(--color-base-300);
-  border-radius: 3px;
+  border-radius: 4px;
   animation: skeleton-pulse 1.4s ease-in-out infinite;
 }
 
@@ -304,7 +385,7 @@ input[type="search"]::-webkit-search-cancel-button {
  * 300 ms, so fast answers never flicker. Quiet by contract: no spinners,
  * no progress guesses — a wait is stated, not decorated. */
 .pending-line {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: color-mix(in oklab, var(--color-base-content) 66%, transparent);
   font-variant-numeric: tabular-nums;
@@ -625,9 +706,11 @@ input[type="search"]::-webkit-search-cancel-button {
   color: color-mix(in oklab, var(--color-base-content) 72%, transparent);
 }
 
-/* agate: the small tabular line under list rows / headers */
+/* agate: the small tabular meta line (list rows / headers). Second
+ * edition: the 11.5px agate floor is retired — meta text never renders
+ * below 12px (the AA floor at this size is unchanged: /65 ink minimum). */
 .agate {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.4;
   color: color-mix(in oklab, var(--color-base-content) 66%, transparent);
   font-variant-numeric: tabular-nums;
@@ -657,6 +740,44 @@ input[type="search"]::-webkit-search-cancel-button {
     inset: var(--hit-inset);
     border-radius: inherit;
   }
+
+  /* the initial avatar: hue-tinted identity disc (the --acct-* hues),
+   * consumed by the InitialAvatar primitive. The letter inks from the
+   * hue pulled toward base-content so it stays readable on the tint. */
+  .initial-avatar {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 26px;
+    height: 26px;
+    border-radius: 9999px;
+    background: color-mix(in oklab, var(--avatar-hue, var(--acct-0)) 16%, var(--color-base-100));
+    color: color-mix(in oklab, var(--avatar-hue, var(--acct-0)) 72%, var(--color-base-content));
+    font-weight: 650;
+    line-height: 1;
+    user-select: none;
+  }
+  .initial-avatar-xs {
+    width: 22px;
+    height: 22px;
+    font-size: 10px;
+  }
+  .initial-avatar-sm {
+    width: 26px;
+    height: 26px;
+    font-size: 11.5px;
+  }
+  .initial-avatar-md {
+    width: 34px;
+    height: 34px;
+    font-size: 14px;
+  }
+  .initial-avatar-lg {
+    width: 44px;
+    height: 44px;
+    font-size: 18px;
+  }
 }
 
 /* the active-state left rule (review 2026-11-28 + round 2 finding 6a):
@@ -667,6 +788,25 @@ input[type="search"]::-webkit-search-cancel-button {
 @layer talaria-overrides {
   .active-rule {
     box-shadow: inset 2px 0 0 color-mix(in oklab, var(--color-primary) 55%, transparent);
+  }
+
+  /* the elevated panel (second edition): the app's working surfaces —
+   * rail, register, reader, composer, settings sections — sit as rounded
+   * plates on the canvas ground. Hairline rules stay INSIDE panels. */
+  .talaria-panel {
+    background: var(--color-base-100);
+    border: 1px solid var(--panel-border);
+    border-radius: var(--panel-radius);
+    box-shadow: var(--panel-shadow);
+  }
+
+  /* the radius scale: buttons speak their own voice (0.625rem) against the
+   * 0.5rem fields; modals are panels, so they take the panel radius */
+  .btn {
+    border-radius: var(--radius-button);
+  }
+  .modal-box {
+    border-radius: var(--panel-radius);
   }
 }
 
@@ -763,7 +903,7 @@ input[type="search"]::-webkit-search-cancel-button {
 }
 
 .marginalia {
-  animation: marginalia-rise 180ms ease-out;
+  animation: marginalia-rise var(--dur-surface) var(--ease-product);
 }
 
 /* the theme picker's swatch strip (nested data-theme scopes daisyUI vars) */

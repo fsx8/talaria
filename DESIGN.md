@@ -1,9 +1,13 @@
 # DESIGN.md — the Talaria design contract
 
-The design language is **"The Registrar"**: the mailbox as a bound register
-you consult — never amend. Every screen answers "what does the record say?",
-not "what can I do?". Read/triage actions are quiet; write actions confirm
-in marginalia; nothing ever destroys.
+The design language is **"The Registrar, second edition"** (2026-11-30, the
+Mailflare uplift): the register **discipline** keeps governing behavior —
+honesty, pending vocabulary, probe-gated writes, one solid primary per
+surface — while the **skin and voice** move to a modern elevation world.
+The mailbox is still a record you consult, never amend; it just no longer
+dresses like one. Every surface answers "what does the record say?" with
+product-grade craft: an elevated panel on a canvas ground, room to breathe,
+natural motion, plain copy.
 
 Tokens and rules live in `spa/src/style.css`; this file is the contract they
 implement. When touching UI, work *with* these rules, and update both
@@ -11,40 +15,40 @@ together.
 
 ## Posture
 
-- **Register, not inbox.** The list is a register page (rows, rulings,
-  agate columns). Messages are *entries*; the reader is a *record sheet*.
-- **Write actions are marginalia.** Organize results confirm as small
-  toasts (marginalia slips) — never dialogs unless irreversible-ish
-  (discard draft, close unsaved composer). A batch of *reversible*
-  moves (WP 4.2's filter run, WP 4.5's mark-all) is also marginalia:
-  one explicit click on a control that names scope and count.
+- **Record, not inbox.** The list is the record of what arrived; the reader
+  is the record of one message. Messages are messages; the reading pane is
+  the reader. The metaphor stays in *code and docs*, never in UI copy.
+- **Write actions confirm quietly.** Organize results confirm as small
+  toasts (undo slips) — never dialogs unless irreversible-ish (discard
+  draft, close unsaved composer). A batch of *reversible* moves (the filter
+  run, mark-all) is also a slip: one explicit click on a control that names
+  scope and count.
 - **Honesty over polish.** Loading, empty, error and truncation states say
   what is true ("Draft saved" = the addon accepted it, not IMAP-durable;
   the composer says so). A state that can't be verified is labeled as not
-  verified.
+  verified. The copy is plain product voice: "Loading…", "No results",
+  "Select a message to read".
 - **Pending states are earned, rhythmic, and quiet (loading vocabulary,
   2026-11-27).** One small vocabulary serves every fetch surface: skeleton
   blocks (`.skeleton`) cut to mirror the surface's REAL row rhythm —
-  register rows as agate lines, the rail tree with its indent, the
-  contact card as its meta grid — and inline agate pending lines
-  (`.pending-line`, "Consulting the register…", role="status"). Never
-  spinners, never progress guesses. The one decision lives in
-  `composables/pending.ts`: **nothing appears before ~300 ms** — a fast
-  answer never flickers a skeleton, a slow sidecar or IMAP walk earns one,
-  and the flag drops the moment the fetch settles. During a re-file the
-  stale page stays visible (the pending line carries the news); a waiting
-  inline part (`data-cid-loading`) reads as arriving, never as the final
-  "could not be recovered" look. `prefers-reduced-motion` collapses every
-  pulse to a static block.
+  register rows as meta lines, the rail tree with its indent, the contact
+  card as its meta grid — and inline pending lines (`.pending-line`,
+  role="status"). Never spinners, never progress guesses. The one decision
+  lives in `composables/pending.ts`: **nothing appears before ~300 ms** — a
+  fast answer never flickers a skeleton, a slow sidecar or IMAP walk earns
+  one, and the flag drops the moment the fetch settles. During a re-file
+  the stale page stays visible (the pending line carries the news); a
+  waiting inline part (`data-cid-loading`) reads as arriving, never as the
+  final "could not be recovered" look. `prefers-reduced-motion` collapses
+  every pulse to a static block.
 - **Send & delete are probe-gated affordances (Tier 1, owner decision
-  2026-11-24; gates flipped live 2026-11-25, Tier 3 WP 3.6/3.7).** The old
-  "no send, no delete" invariant is rewritten: the seam carries the
-  methods, but every affordance renders only where the `tools/list` probe
-  lists the tool — a rolled-back gate means no Send button again, while
-  delete keeps riding the always-enabled `updateMessage { trash }` (its
-  rollback switch is the SPA-side flag). Send is marginalia-honest
-  ("Sending… / Sent · HH:MM / failed — reason"), deletes are
-  Trash-semantics with an Undo slip, and permanence (empty Trash/Junk)
+  2026-11-24; gates flipped live 2026-11-25, Tier 3 WP 3.6/3.7).** The seam
+  carries the methods, but every affordance renders only where the
+  `tools/list` probe lists the tool — a rolled-back gate means no Send
+  button again, while delete keeps riding the always-enabled
+  `updateMessage { trash }` (its rollback switch is the SPA-side flag).
+  Send is honest ("Sending… / Sent · HH:MM / failed — reason"), deletes
+  are Trash-semantics with an Undo slip, and permanence (empty Trash/Junk)
   stays behind the app's one dialog. Assertions live in
   `backend-seam.spec.ts` + the harnesses.
 - **Composer sanitizer policy (WP 5.2).** Draft bodies may carry
@@ -89,93 +93,136 @@ together.
   the folder area scrolls on its own (`flex-1 min-h-0`), searches,
   agenda and footer stay pinned below — a long folder list never pushes
   them into the page scroll. The rail's right column pair means ONE
-  thing per column everywhere (round 2 finding 6c): totals in agate
+  thing per column everywhere (round 2 finding 6c): totals in meta
   ink, then a "·", then the working unread number in primary — the same
   format on account rows and folder rows.
-- **Per-account preferences are marginalia on this device (Settings →
+- **Per-account preferences are local on this device (Settings →
   Accounts).** A display-name override, a hue pin, a provider-glyph
   choice and a per-account mark-as-read-on-open ride in the settings
   snapshot's `accounts` map — client-side only, absent account = full
   defaults; the copy says "stored on this device" because the sidecar
   keeps no per-account settings.
 
+## Elevation & radius (second edition)
+
+- **The canvas ground.** The app sits on `--color-canvas` — a quiet
+  blue-gray (light `#eef3f9`, dark `#0b1220`), deeper than any panel. The
+  faint corner tints ("quiet drift") breathe on the canvas, never on
+  panels.
+- **Panels are the working surfaces.** Rail, register, reader, composer,
+  settings sections are `.talaria-panel`s (or the `TalariaPanel`
+  primitive): base-100 plates with a 1px hairline border
+  (`--panel-border`), radius `--panel-radius` (1.25rem), and a soft
+  ambient shadow (`--panel-shadow`). Panels never nest more than one
+  level — inside a panel, separation is hairline rules and spacing, not
+  more cards.
+- **The radius scale:** fields 0.5rem (`--radius-field`), menus and
+  dropdowns 0.75rem (`--radius-box`), buttons 0.625rem
+  (`--radius-button`), panels 1.25rem (`--panel-radius`), pills full.
+  The 0.25rem-everywhere rule is retired.
+- **Shadows lift, never decorate.** One soft ambient shadow per panel and
+  one stronger lift for floating surfaces (menus, composer); nothing else
+  casts shadow.
+
 ## Surfaces
 
 | Class | Role |
 | --- | --- |
-| `.record-sheet` | The lifted paper of reader/composer (base-100 + sheet shadow) |
-| `.register-row` | One register page row; rhythm via `--row-pad-y` (density) |
-| `.agate` | Small tabular meta line (11.5px, tabular-nums, 66% ink) |
-| `.masthead-rule` | The 2px accent masthead rule — the app's identity mark (the wordmark is retired, owner decision; the rule carries on) |
+| `.talaria-panel` | The elevated working surface (canvas world; see Elevation) — `TalariaPanel.vue` is its component voice |
+| `.record-sheet` | The reader/composer surface inside its panel (base-100 + sheet shadow) |
+| `.register-row` | One register row; rhythm via `--row-pad-y` (0.625rem comfortable / 0.25rem compact) |
+| `.agate` | Small tabular meta line — **12px floor** (11.5px retired), tabular-nums, 66% ink |
+| `.initial-avatar` | The hue-tinted identity disc (`InitialAvatar.vue`) — rows, thread cards, reader meta, contacts; consumes `--acct-*` |
+| `.masthead-rule` | RETIRING with the shell phase — replaced by the wordmark lockup in the top bar |
 | `.unread-dot` | The accent-colored mark — always paired with heavier ink, never color alone |
-| `.account-chip` | Per-account hue chip (6 stable hues mapped to semantic tokens) — the register's filed-under marker |
-| `.account-letter` | The account's letter avatar — initial on the hue tint, where no provider glyph applies. Provider marks (`provider-*` in IconGlyph) are drawn SVG in the same 24×24/1.6-stroke discipline: bundled, monochrome `currentColor`, never fetched favicons (zero external requests) |
-| `.register-prose` | Reading typography (Golos Text, 15.5px/1.65 default — scaleable S/M/L via the `--register-prose-size` setting, WP 2.23; the register and agate never scale), measure `min(68ch, 34em)` — table-mail bodies escape the measure (`.prose-wide`, item 8) |
-| `.marginalia` | Toast slips (180ms rise) |
-| `.tag-chip` | A tag as a quiet SOLID chip — tint + ink (round 2 finding 6d; the dashed placeholder look is retired) |
-| `.pending-line` | Inline agate loading line — delayed ≥300 ms, never inside the fast-answer window |
+| `.account-chip` | Per-account hue chip (6 stable hues mapped to semantic tokens) |
+| `.account-letter` | The account's letter avatar — initial on the hue tint. Provider marks (`provider-*` in IconGlyph) are drawn SVG in the same 24×24/1.6-stroke discipline: bundled, monochrome `currentColor`, never fetched favicons (zero external requests) |
+| `.register-prose` | Reading typography (Golos Text, 15.5px/1.65 default — scaleable S/M/L via the `--register-prose-size` setting; the register and meta never scale), measure `min(68ch, 34em)` — table-mail bodies escape the measure (`.prose-wide`) |
+| `.marginalia` | Undo/toast slips (220ms rise+fade) |
+| `.tag-chip` | A tag as a quiet SOLID chip — tint + ink (the badge rule) |
+| `.pending-line` | Inline loading line — delayed ≥300 ms, never inside the fast-answer window |
 | `.skeleton` | Pending shape — mirrors the surface's row rhythm, pulse collapses under reduced motion |
-| `.flip-step` / `.arrive-step` | Motion: ≤120 ms two-frame steps, no long eases |
+| `.route-loading-bar` | Indeterminate accent sweep for slow navigations (hidden under reduced motion) |
+| `.flip-step` / `.arrive-step` | Motion: eased surface/page entries (220/260ms on `--ease-product`) — the steps() language is retired, class names survive |
 
 ## Color
 
 daisyUI 5 semantic tokens on Tailwind v4. Components speak only semantic
 classes (`base-100/200/300`, `base-content`, `primary`, `accent`, …) so the
-37-theme system restyles everything with no component change.
+37-theme system restyles everything with no component change. No raw hex in
+components, no `dark:` variants — theming is a token remap.
 
 - **Talaria Day / Talaria Night** are the identity themes: deep blue
   `#0a6ce0` primary (white-on-primary ≥ 4.5:1), bright blue `#0a84ff`
-  accent (masthead rule + unread marks), cool blue-paper grounds.
-- **Blue is the working color.** Rulings between data rows are
-  `border-base-300`. Red survives only as `error` (and the light theme's
-  paper drift), reserved — never decorative.
+  accent (unread marks, the route bar), cool blue grounds.
+- **Blue is the working color.** Rulings between data rows (inside panels)
+  are `border-base-300`. Red survives only as `error` — reserved, never
+  decorative.
 - **Solid primary fills exactly ONE thing per surface (review
   2026-11-28).** In the app chrome that is the compose entry; inside a
   form or menu it is the one affirmative action (Send, Save draft, Keep,
   Create). Everything else that is merely *active* — filter toggles,
-  active tag chips, chosen radio cards, selected books, checked
-  checkboxes — speaks in tint (`bg-primary/10` or `badge-soft`) plus
-  heavier ink, and where the surface has room, a quiet 2 px left rule
-  (`.active-rule`, a 55% primary mix). A solid primary ring stays
-  reserved for `:focus-visible` and the drop target; using it as an
-  active-state border makes chosen settings read as validation errors
-  (review #5). Round 2 (finding 6a) settled the rule's own voice: it
-  marks the SELECTED control, never "changed" — the choice is already
-  explained by the control itself (radio, `aria-pressed`), so the rule
-  went quieter instead of gaining a changed-marker/reset apparatus.
-- **Ink floors (review 2026-11-28).** Meta TEXT sits at ≥
-  `text-base-content/65` — at agate sizes anything below fails AA on the
-  light paper (measured: /55 ≈ 3.6:1, /60 ≈ 4.2:1, /65 ≈ 4.8:1; pinned by
-  `tests/contrast-floor.spec.ts` against the theme tokens). Icons may
-  stay at /55 — the floor is for text.
-- The app ground is never flat: two faint corner tints ("quiet drift"),
+  active tag chips, chosen radio cards, selected rows and nav — speaks in
+  tint (`bg-primary/10`) plus heavier ink, and where the surface has room,
+  a quiet 2 px left rule (`.active-rule`, a 55% primary mix). Selection is
+  never a gray fill: **selection answers "where am I?" in color.** A solid
+  primary ring stays reserved for `:focus-visible` and the drop target.
+- **Ink floors (review 2026-11-28; re-pinned for the second edition).**
+  Meta TEXT sits at ≥ `text-base-content/65` — from the 12px floor up,
+  anything below fails AA on the light grounds (measured: /55 ≈ 3.6:1,
+  /60 ≈ 4.2:1, /65 ≈ 4.8:1; pinned by `tests/contrast-floor.spec.ts`
+  against the theme tokens AND the canvas). Icons may stay at /55 — the
+  floor is for text.
+- The canvas is never flat: two faint corner tints ("quiet drift"),
   colored by the active theme.
 
 ## Type & space
 
 - **Archivo Variable** for UI, **Golos Text Variable** for reading.
-- Base 14px UI, 15.5px reading; agate for meta. The hierarchy leads
-  (review 2026-11-28): a register row's SENDER is 12.5px (medium when
-  unread, muted when read) and its SUBJECT is 13.5px semibold — the who
-  recedes, the content leads. Screen titles ("All mail", "Contacts",
-  "Agenda", "Settings") are 15px semibold, above row ink. The reader's
-  subject is 22–24px with breathing room before the meta grid.
+- **Base 15px UI** (14px retired), 15.5px reading, **meta floor 12px**
+  (11.5px agate retired). The hierarchy leads: a register row's SENDER is
+  14px medium (semibold when unread), SUBJECT 14px (semibold when unread),
+  preview 12.5px; screen titles ("All mail", "Contacts", "Agenda",
+  "Settings") 20px semibold; section headings 12px semibold caps at the
+  ink floor (visible, never whisper). The reader's subject is 24px.
+  (Sizes land per-surface as the phases rebuild them; the tokens lead.)
 - **The prose measure is `min(68ch, 34em)`** (composer: `min(72ch,
   36em)`). In Golos Text `ch` is the width of "0", so a bare `68ch`
   renders ~80-character lines — the em arm is the honest ~64–68
   characters.
-- Radii are sharp (`0.25rem` everywhere) — a printed register, not an app
-  card farm. Shadows exist to lift sheets, not to decorate.
+- Spacing rhythm: panels sit in a 12–16px gutter on the canvas; inside a
+  panel, more space above a heading than below it; tight groups, generous
+  separation.
 
 ## Motion
 
-Two-frame steps, ≤120 ms, `steps(2, end)` — page turns, not physics.
-Reduced-motion collapses to opacity (see `prefers-reduced-motion` block).
+One vocabulary of natural eases — `--ease-product`
+(`cubic-bezier(0.2, 0.8, 0.2, 1)`), fast start, gentle landing:
 
-The skeleton pulse is the one deliberate exception to "no long eases": a
-1.4 s opacity loop so a waiting surface reads as alive. It is part of the
-pending vocabulary (see "Honesty over polish" in Posture) — earned only
-past the 300 ms window, and static under reduced motion.
+- **160ms** (`--dur-hover`): hover states, color and tint changes.
+- **220ms** (`--dur-surface`): sheets, menus, dialogs (fade + rise 6px +
+  scale 0.97→1), undo slips.
+- **260ms** (`--dur-page`): page/pane content entries (fade + 4px rise).
+- The **route loading bar** (`.route-loading-bar`) covers navigations that
+  outrun the answer-already-there window.
+- The **skeleton pulse** (1.4s loop) stays the one deliberate ambient
+  motion — part of the pending vocabulary, earned only past the 300ms
+  window.
+- `prefers-reduced-motion` collapses ALL of it to opacity (the route bar
+  hides entirely).
+
+The steps() page-turn language is retired.
+
+## Components (the primitive layer)
+
+`spa/src/components/ui/` holds the dumb, typed primitives every surface
+consumes — no stores, no fetching: `TalariaPanel` (elevated surface),
+`SectionHeading` (12px caps), `FieldRow` (label + control + hint),
+`IconButton` (icon-only with the aria-label + title + touch-target floor
+built in), `Toolbar` (action row), `ToolbarOverflow` (kebab on the shared
+`v-dismiss` directive), `StatusBadge` (tint+ink chip), `EmptyState`
+(designed empty state), `InitialAvatar` (hue-tinted identity disc). New
+surfaces speak through these before reaching for one-off classes.
 
 ## Accessibility floor
 
@@ -183,19 +230,20 @@ past the 300 ms window, and static under reduced motion.
 - Focus-visible: 2px primary outline, 2px offset.
 - Touch targets: quiet icon controls carry a `.touch-target` ring —
   visually unchanged, ≥44 px hit area (`style.css`); the register stays
-  agate-subtle, the thumb gets a real target.
-- Every icon-only control carries an `aria-label`; the register list is a
-  `listbox` (`role=option` rows), the view switcher a `tablist`.
+  quiet, the thumb gets a real target.
+- Every icon-only control carries an `aria-label` (+ `title` — both,
+  always); the register list is a `listbox` (`role=option` rows), the view
+  switcher a `tablist`.
 - **Floating surfaces share one dismissal (review round 2, 2026-11-28).**
   Every dropdown and popover — theme picker, Filter disclosure, date-range,
   list-mode menu, move/tag pickers, search-operators help, save-search, the
-  digest slip, the record actions menu — closes on an outside pointerdown,
-  on Escape (focus returns to the trigger; the panel yields to the overlays
-  that own the keyboard first: composer, palette, shortcuts, rail drawer,
-  phone reader), and on a view or scope change. One directive,
-  `composables/dismiss.ts`, owns this — no component rolls its own close
-  logic. The rail's inline create forms (virtual folder, subfolder) follow
-  the same contract and additionally die on navigation.
+  digest slip, the record actions menu, the toolbar kebab — closes on an
+  outside pointerdown, on Escape (focus returns to the trigger; the panel
+  yields to the overlays that own the keyboard first: composer, palette,
+  shortcuts, rail drawer, phone reader), and on a view or scope change. One
+  directive, `composables/dismiss.ts`, owns this — no component rolls its
+  own close logic. The rail's inline create forms (virtual folder,
+  subfolder) follow the same contract and additionally die on navigation.
 - **Icon-only is the default for unambiguous controls (owner feedback
   item 5, 2026-11-26).** When a drawn glyph names the control, it
   renders icon-only (with `aria-label` + `title` — both, always).
@@ -204,5 +252,5 @@ past the 300 ms window, and static under reduced motion.
   entry ("New"), Send and Save draft, the match-all control's
   scope+count (WP 4.5's contract), search-operators help, active
   values (date-range label, tag chips), and pure navigation rows.
-- Print isolates the record sheet: chrome drops away (`print:hidden`,
+- Print isolates the reader: chrome drops away (`print:hidden`,
   dedicated print rules).
