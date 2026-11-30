@@ -1027,6 +1027,13 @@ input[type="search"]::-webkit-search-cancel-button {
   flex: none;
 }
 
+/* the recipient field loses its own underline inside the composer's boxed
+ * field stack — the stack's row borders are the only rules */
+.compose-fields .recipient-field > div {
+  border-bottom: none;
+  min-height: 34px;
+}
+
 /* the Tiptap surface: same reading metrics as the record sheet's prose,
  * with an editor's affordances (caret, placeholder, quote rail) */
 .compose-editor {

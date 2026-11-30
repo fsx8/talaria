@@ -354,7 +354,7 @@ await page.waitForTimeout(1200);
 await page.keyboard.press("c");
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
 result.steps.plainToggleOffered = await page.isVisible('[aria-label="Plain-text mode"]');
-await page.check('[aria-label="Plain-text mode"]');
+await page.click('[aria-label="Plain-text mode"]');
 await page.waitForTimeout(300);
 result.steps.plainTextareaShown = await page.isVisible('[aria-label="Message body (plain text)"]');
 await page.fill("#compose-subject", "Plain harness draft");
@@ -379,7 +379,7 @@ if (!(await plainRow.isVisible().catch(() => false))) {
   await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
   await page.waitForTimeout(800);
   result.steps.plainReopenedAsTextarea = await page.isVisible('[aria-label="Message body (plain text)"]');
-  result.steps.plainReopenLocked = await page.$$eval('input[aria-label="Plain-text mode"]', (els) =>
+  result.steps.plainReopenLocked = await page.$$eval('button[aria-label="Plain-text mode"], button[aria-label="Rich text mode"]', (els) =>
     els.every((el) => el.disabled),
   );
   result.steps.plainBodyVerbatim = await page.$eval(

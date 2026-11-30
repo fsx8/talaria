@@ -8,13 +8,14 @@ import { computed, nextTick, ref, watch } from "vue";
 import { EditorContent, useEditor } from "@tiptap/vue-3";
 import StarterKit from "@tiptap/starter-kit";
 import { Placeholder } from "@tiptap/extensions";
-import AccountIcon from "./AccountIcon.vue";
+import InitialAvatar from "./ui/InitialAvatar.vue";
 import IconGlyph from "./IconGlyph.vue";
 import RecipientField from "./RecipientField.vue";
 import { byteSize, clockTime } from "../composables/format";
 import { createFocusTrap } from "../composables/focusTrap";
 import { useAccountsStore } from "../stores/accounts";
 import { sanitizeComposerBody, useComposeStore } from "../stores/compose";
+import { useSettingsStore } from "../stores/settings";
 import { useToastStore } from "../stores/toast";
 
 /**
@@ -32,6 +33,7 @@ import { useToastStore } from "../stores/toast";
 
 const compose = useComposeStore();
 const accounts = useAccountsStore();
+const settings = useSettingsStore();
 const toast = useToastStore();
 
 /** Every identity of every visible account, flattened for the From select. */
@@ -57,7 +59,6 @@ const showBcc = ref(false);
 /* ---- WP 2.16: focus trap + restore ---- */
 
 const overlayRef = ref<HTMLElement | null>(null);
-const fromSelect = ref<HTMLSelectElement | null>(null);
 const trap = createFocusTrap();
 
 watch(
@@ -69,10 +70,13 @@ watch(
       void nextTick(() => {
         const overlay = overlayRef.value;
         if (!overlay) return;
-        // new/draft sheets open on the From select; reply/forward keep the
-        // editor-end focus (the quote is where the eye continues reading).
+        // second edition: new/draft sheets open on the TO field (who it's
+        // for is the first decision); reply/forward keep the editor-end
+        // focus (the quote is where the eye continues reading).
         const initial =
-          compose.mode === "new" || compose.mode === "draft" ? fromSelect.value : null;
+          compose.mode === "new" || compose.mode === "draft"
+            ? overlay.querySelector<HTMLElement>('[aria-label="To recipients"]')
+            : null;
         trap.engage(overlay, initial);
         if (!initial) editor.value?.commands.focus("end");
       });
@@ -357,7 +361,7 @@ function onSubjectInput(event: Event) {
     <div
       ref="overlayRef"
       v-if="compose.open"
-      class="compose-overlay fixed inset-0 z-50 flex flex-col items-center justify-center bg-[rgba(8,14,22,0.45)] md:p-6 print:hidden"
+      class="compose-overlay fixed inset-0 z-50 flex flex-col items-stretch justify-end bg-[rgba(8,14,22,0.45)] flip-step md:items-end md:justify-end md:bg-[rgba(8,14,22,0.18)] md:p-6 print:hidden"
       role="dialog"
       aria-modal="true"
       aria-label="Drafts composer"
@@ -365,11 +369,17 @@ function onSubjectInput(event: Event) {
       @keydown="onSheetKeydown"
     >
       <div
-        class="compose-sheet flex h-full w-full max-w-[760px] flex-col overflow-hidden border border-base-300 bg-base-100 md:h-auto md:max-h-[min(88vh,780px)] md:rounded-field md:shadow-[0_18px_56px_var(--sheet-shadow)]"
+        class="compose-sheet flex h-[92dvh] w-full flex-col overflow-hidden border border-base-300 bg-base-100 md:h-auto md:max-h-[min(80vh,720px)] md:w-[640px] md:rounded-2xl md:shadow-[0_24px_64px_var(--sheet-shadow)]"
       >
-        <!-- head: what this sheet is, and where the last save stands -->
+        <!-- head: account avatar + what this sheet is + where the last save stands -->
         <header class="flex flex-none items-center gap-2 border-b border-base-300 px-4 py-2.5">
-          <IconGlyph :name="compose.mode === 'draft' ? 'mail' : 'compose'" :size="15" class="text-base-content/70" />
+          <InitialAvatar
+            v-if="fromAccount"
+            :name="compose.from"
+            :hue="settings.accountHue(fromAccount)"
+            size="sm"
+          />
+          <IconGlyph v-else :name="compose.mode === 'draft' ? 'mail' : 'compose'" :size="15" class="text-base-content/70" />
           <h2 class="text-[13px] font-semibold">{{ compose.title }}</h2>
           <span v-if="compose.mode !== 'new'" class="agate hidden min-w-0 truncate md:inline" :title="compose.targetSubject">
             {{ compose.targetSubject }}
@@ -390,32 +400,29 @@ function onSubjectInput(event: Event) {
           </button>
         </header>
 
-        <!-- fields: the reader's meta grid, mirrored -->
-        <div class="flex flex-none flex-col gap-0.5 px-4 pt-3">
-          <div class="grid grid-cols-[52px_1fr] items-center gap-x-2">
-            <label class="agate w-[52px] text-right" for="compose-from">From</label>
-            <span class="flex min-w-0 items-center gap-1.5">
-              <AccountIcon v-if="fromAccount" :account="fromAccount" :size="14" class="flex-none" />
-              <select
-                id="compose-from"
-                ref="fromSelect"
-                class="select h-8 w-full min-w-0 border-0 bg-transparent px-1 text-[12.5px] font-medium focus:outline-hidden"
-                :value="compose.from"
-                @change="onFromChange"
-              >
-                <option v-if="!identities.some((i) => i.email === compose.from)" :value="compose.from">
-                  {{ compose.from }}
-                </option>
-                <option v-for="identity in identities" :key="identity.email" :value="identity.email">
-                  {{ identity.label }}
-                </option>
-              </select>
-            </span>
+        <!-- fields: one boxed stack, one grammar — From / To / Cc / Bcc /
+             Subject as stacked rows with inline labels -->
+        <div class="compose-fields mx-4 mt-3 flex flex-none flex-col overflow-hidden rounded-field border border-base-300">
+          <div class="flex items-center gap-2 border-b border-base-300 px-3">
+            <label class="w-11 flex-none text-[12px] font-medium text-base-content/65" for="compose-from">From</label>
+            <select
+              id="compose-from"
+              class="h-10 w-full min-w-0 flex-1 border-0 bg-transparent pl-0 text-[13.5px] font-medium focus:outline-hidden"
+              :value="compose.from"
+              @change="onFromChange"
+            >
+              <option v-if="!identities.some((i) => i.email === compose.from)" :value="compose.from">
+                {{ compose.from }}
+              </option>
+              <option v-for="identity in identities" :key="identity.email" :value="identity.email">
+                {{ identity.label }}
+              </option>
+            </select>
           </div>
 
-          <div class="grid grid-cols-[52px_1fr] items-start gap-x-2">
-            <label class="agate w-[52px] pt-[7px] text-right">To</label>
-            <div class="flex min-w-0 items-center gap-2">
+          <div class="flex items-start gap-2 border-b border-base-300 px-3 py-1">
+            <label class="w-11 flex-none pt-[7px] text-[12px] font-medium text-base-content/65">To</label>
+            <div class="flex min-w-0 flex-1 items-center gap-1">
               <RecipientField
                 class="min-w-0 flex-1"
                 :model-value="compose.to"
@@ -445,9 +452,10 @@ function onSubjectInput(event: Event) {
             </div>
           </div>
 
-          <div v-if="showCc" class="grid grid-cols-[52px_1fr] items-start gap-x-2">
-            <label class="agate w-[52px] pt-[7px] text-right">Cc</label>
+          <div v-if="showCc" class="flex items-start gap-2 border-b border-base-300 px-3 py-1">
+            <label class="w-11 flex-none pt-[7px] text-[12px] font-medium text-base-content/65">Cc</label>
             <RecipientField
+              class="min-w-0 flex-1"
               :model-value="compose.cc"
               aria-label="Cc recipients"
               placeholder="name@example.de"
@@ -456,9 +464,10 @@ function onSubjectInput(event: Event) {
             />
           </div>
 
-          <div v-if="showBcc" class="grid grid-cols-[52px_1fr] items-start gap-x-2">
-            <label class="agate w-[52px] pt-[7px] text-right">Bcc</label>
+          <div v-if="showBcc" class="flex items-start gap-2 border-b border-base-300 px-3 py-1">
+            <label class="w-11 flex-none pt-[7px] text-[12px] font-medium text-base-content/65">Bcc</label>
             <RecipientField
+              class="min-w-0 flex-1"
               :model-value="compose.bcc"
               aria-label="Bcc recipients"
               placeholder="name@example.de"
@@ -467,12 +476,12 @@ function onSubjectInput(event: Event) {
             />
           </div>
 
-          <div class="grid grid-cols-[52px_1fr] items-center gap-x-2">
-            <label class="agate w-[52px] text-right" for="compose-subject">Subject</label>
+          <div class="flex items-center gap-2 px-3">
+            <label class="w-11 flex-none text-[12px] font-medium text-base-content/65" for="compose-subject">Subject</label>
             <input
               id="compose-subject"
               type="text"
-              class="w-full border-0 border-b border-base-300 bg-transparent px-1 py-1.5 text-[13.5px] font-semibold transition-colors placeholder:text-base-content/40 focus:border-primary focus:outline-hidden"
+              class="h-10 w-full min-w-0 flex-1 border-0 bg-transparent pl-0 text-[13.5px] font-semibold placeholder:text-base-content/40 focus:outline-hidden"
               placeholder="Subject"
               :value="compose.subject"
               @input="onSubjectInput"
@@ -619,25 +628,35 @@ function onSubjectInput(event: Event) {
             </button>
           </template>
           <span v-else class="agate px-1" aria-hidden="true">Plain text — no formatting</span>
-          <!-- WP 5.3: the format toggle — locked once the draft exists,
-               never offered on reply/forward (they quote HTML) -->
-          <label
+          <!-- WP 5.3: the format toggle — a segmented pill, locked once the
+               draft exists, never offered on reply/forward (they quote HTML) -->
+          <div
             v-if="compose.mode === 'new' || compose.mode === 'draft'"
-            class="ml-auto hidden cursor-pointer items-center gap-1.5 text-[12px] md:flex"
-            :class="compose.draftId ? 'cursor-not-allowed text-base-content/40' : 'text-base-content/70'"
+            class="ml-auto hidden items-center rounded-full border border-base-300 p-0.5 md:flex"
+            :class="compose.draftId ? 'opacity-45' : ''"
             :title="compose.draftId ? 'Format is fixed at first save' : 'Compose this draft in plain text'"
           >
-            <input
-              type="checkbox"
-              class="checkbox checkbox-xs"
-              :checked="compose.plainText"
+            <button
+              type="button"
+              class="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+              :class="!compose.plainText ? 'bg-base-300 font-semibold text-base-content' : 'text-base-content/65'"
+              :disabled="Boolean(compose.draftId)"
+              aria-label="Rich text mode"
+              @click="compose.plainText = false; compose.markDirty()"
+            >
+              Rich
+            </button>
+            <button
+              type="button"
+              class="rounded-full px-2.5 py-0.5 text-[11.5px] font-medium transition-colors"
+              :class="compose.plainText ? 'bg-base-300 font-semibold text-base-content' : 'text-base-content/65'"
               :disabled="Boolean(compose.draftId)"
               aria-label="Plain-text mode"
-              @change="compose.plainText = ($event.target as HTMLInputElement).checked; compose.markDirty()"
-            />
-            Plain text
-            <span v-if="compose.draftId" class="text-base-content/40">— format is fixed at first save</span>
-          </label>
+              @click="compose.plainText = true; compose.markDirty()"
+            >
+              Plain
+            </button>
+          </div>
           <span
             v-if="compose.mode === 'forward' && !compose.plainText && compose.attachments.length === 0 && !compose.attachmentsLoading"
             class="agate ml-auto hidden xl:inline"
