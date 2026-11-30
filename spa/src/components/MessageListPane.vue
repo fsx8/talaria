@@ -442,7 +442,7 @@ function batchFlag() {
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-1 flex-col bg-base-200" aria-label="Message list">
+  <section class="flex min-h-0 flex-1 flex-col" aria-label="Message list">
     <!-- page head: scope, tally, filters — or the batch bar in select mode.
          Wraps when the pane runs narrow so no control (Done!) ever leaves
          the pane — leaving selection mode must work on a phone. -->

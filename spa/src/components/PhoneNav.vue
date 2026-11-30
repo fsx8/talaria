@@ -42,7 +42,7 @@ function goBack() {
 
 <template>
   <nav
-    class="flex h-14 flex-none items-stretch border-t border-base-300 bg-base-200 pb-[env(safe-area-inset-bottom)] md:hidden"
+    class="flex h-14 flex-none items-stretch border-t border-base-300/70 bg-base-100/90 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
     aria-label="Phone navigation"
   >
     <template v-if="reading">
@@ -72,17 +72,21 @@ function goBack() {
       </button>
     </template>
     <template v-else>
-      <!-- review #27: views only, the active one marked -->
+      <!-- review #27: views only, the active one a tint pill -->
       <button
         v-for="entry in views"
         :key="entry.view"
-        class="flex flex-1 flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium"
-        :class="ui.activeView === entry.view ? 'text-primary' : 'text-base-content/70'"
+        class="flex flex-1 items-center justify-center"
         :aria-current="ui.activeView === entry.view ? 'page' : undefined"
         @click="ui.openView(entry.view)"
       >
-        <IconGlyph :name="entry.icon" :size="17" />
-        {{ entry.label }}
+        <span
+          class="flex flex-col items-center gap-0.5 rounded-full px-4 py-1 text-[10.5px] font-medium transition-colors"
+          :class="ui.activeView === entry.view ? 'bg-primary/10 text-primary' : 'text-base-content/70'"
+        >
+          <IconGlyph :name="entry.icon" :size="17" />
+          {{ entry.label }}
+        </span>
       </button>
     </template>
   </nav>

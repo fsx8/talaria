@@ -415,10 +415,19 @@ input[type="search"]::-webkit-search-cancel-button {
   min-height: 0;
 }
 
-/* phone (<768): one pane at a time, bottom nav owns the rest */
+/* phone (<768): one pane at a time, bottom nav owns the rest. The panels
+ * break apart full-bleed — the frame is a desktop/tablet grammar. The rail
+ * (aside) is exempt: below lg it is either hidden or the fixed drawer,
+ * which keeps its floating-panel look over the scrim. */
 @media (max-width: 767px) {
   .app-shell {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .app-shell > :not(aside) {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    box-shadow: none;
   }
 }
 
@@ -436,13 +445,12 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
-/* ---------- the record sheet (reader) ---------- */
-
+/* ---------- the record sheet (reader) ----------
+ * Second edition: elevation is the PANEL's job (.talaria-panel in App.vue)
+ * — the sheet keeps only its paper: base-100, nothing cast. The class stays
+ * on the reader's article as a semantic + shortcut anchor. */
 .record-sheet {
   background: var(--color-base-100);
-  box-shadow:
-    0 1px 2px var(--sheet-shadow),
-    0 10px 28px var(--sheet-shadow);
 }
 
 /* ---------- reader typography (sanitized markdown output) ---------- */
@@ -837,14 +845,8 @@ input[type="search"]::-webkit-search-cancel-button {
   flex: none;
 }
 
-/* the masthead rule — the app's identity mark in the top bar (the
- * wordmark is retired; the rule carries on) */
-.masthead-rule {
-  display: block;
-  height: 2px;
-  width: 100%;
-  background: var(--color-accent);
-}
+/* the masthead rule retired with the second edition — the wordmark lockup
+ * in the top bar is the identity mark now */
 
 /* register-page row rhythm (density switch tightens via --row-pad-y) */
 .register-row {
@@ -949,28 +951,24 @@ input[type="search"]::-webkit-search-cancel-button {
     display: none !important;
   }
 
+  /* the reader section IS the sheet now (the panel): reset its chrome,
+   * not the inner article's */
   section[aria-label="Message reader"] {
     display: block !important;
     min-height: 0;
     max-height: none;
     overflow: visible !important;
     border: none;
+    border-radius: 0;
+    box-shadow: none;
+    background: #fff;
     padding: 0;
     margin: 0;
   }
 
   /* actionless paper: toggles, pickers, buttons, skeletons out */
-  .record-sheet {
-    box-shadow: none;
-    border-radius: 0;
-    background: #fff;
-    color: #111;
-    max-height: none;
-    overflow: visible;
-  }
-
-  .record-sheet button,
-  .record-sheet details {
+  section[aria-label="Message reader"] button,
+  section[aria-label="Message reader"] details {
     display: none !important;
   }
 

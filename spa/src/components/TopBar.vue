@@ -284,9 +284,10 @@ function toggleBodySearchFromMenu(event: Event) {
   (event.currentTarget as HTMLElement).closest("details")?.removeAttribute("open");
 }
 
-/* Stage 3: the posture chip grows a third state — with the draft tier live
- * (and its controls shown) this view drafts, files and flags. WP 7.1: a
- * fourth state when the sendMail probe passed. */
+/* WP 6.1 (review #19): the posture legend — the one chip that names what
+ * this session may do (the Settings capability matrix is the detail). It
+ * survives the second edition as a quiet status element of the rebuilt
+ * bar; phase4-check pins its place in the header. */
 const posture = computed<{ label: string; icon: IconName; hint: string }>(() => {
   if (compose.canSend) {
     return { label: "send enabled", icon: "forward", hint: "The add-on lists sendMail — the composer can send directly. Organize and drafts remain available." };
@@ -302,46 +303,32 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
 </script>
 
 <template>
-  <header
-    class="relative z-20 border-b border-base-300 bg-base-200"
-    role="banner"
-  >
-    <nav class="navbar h-14 min-h-14 gap-3 px-3 md:px-4">
-      <!-- masthead: the 2px accent rule IS the identity (the wordmark is
-           retired — owner decision). On phones the rule rides beside the
-           rail-drawer toggle; on desktop the rail is always in view, so
-           the rule stands alone. -->
+  <header class="relative z-20" role="banner">
+    <nav class="flex h-14 items-center gap-2 px-3 md:h-16 md:gap-3 md:px-4">
+      <!-- the rail drawer toggle (the rail owns folders below lg) -->
       <button
-        class="flex items-center gap-2 rounded-sm pr-1 lg:hidden"
+        class="btn btn-ghost btn-sm btn-circle touch-target flex-none lg:hidden"
         :aria-label="ui.railDrawerOpen ? 'Close folders' : 'Open folders'"
         @click="ui.toggleRailDrawer()"
       >
-        <IconGlyph :name="ui.railDrawerOpen ? 'close' : 'menu'" :size="18" class="flex-none text-base-content/70" />
-        <!-- the rule paints inside a sized wrapper: .masthead-rule itself is
-             display:block width:100% (unlayered — it beats utilities), so
-             the wrapper owns the width -->
-        <span class="w-6 flex-none" aria-hidden="true">
-          <span class="masthead-rule" />
-        </span>
+        <IconGlyph :name="ui.railDrawerOpen ? 'close' : 'menu'" :size="18" class="text-base-content/70" />
       </button>
-      <span class="hidden w-7 flex-none lg:inline-block" aria-hidden="true">
-        <span class="masthead-rule" />
-      </span>
 
-      <span
-        class="badge badge-ghost badge-sm agate hidden gap-1 !font-normal md:inline-flex"
-        :title="posture.hint"
-      >
-        <IconGlyph :name="posture.icon" :size="12" />
-        {{ posture.label }}
-      </span>
+      <!-- the wordmark: name + mark (the masthead-rule stub retired with
+           the second edition) -->
+      <div class="flex flex-none items-center gap-2" aria-hidden="true">
+        <span class="grid h-7 w-7 place-items-center rounded-lg bg-primary/10 text-primary">
+          <IconGlyph name="mail" :size="15" />
+        </span>
+        <span class="hidden text-[15px] font-bold tracking-tight sm:inline">Talaria</span>
+      </div>
 
-      <!-- Stage 3: the drafts composer entry (hidden when the backend or
-           the courtesy switch says no) -->
+      <!-- the drafts composer entry (below lg only — at lg+ the rail owns
+           the compose pill) -->
       <button
         v-if="compose.entryVisible"
         type="button"
-        class="btn btn-primary btn-sm h-8 gap-1.5 px-2.5 md:px-3"
+        class="btn btn-primary btn-sm h-8 gap-1.5 rounded-full px-2.5 md:px-3 lg:hidden"
         title="New message — saves as a draft (C)"
         @click="compose.openNew()"
       >
@@ -350,90 +337,103 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
         <span class="md:hidden">New</span>
       </button>
 
-      <!-- search: operators pass through to the sidecar; own row on phones -->
-      <div class="hidden min-w-[110px] flex-1 md:block md:max-w-[460px]">
-        <div class="relative flex w-full items-center">
-          <label class="input input-sm h-8 min-w-0 flex-1 items-center gap-0 pl-2 pr-1">
-            <IconGlyph
-              name="search"
-              :size="15"
-              class="pointer-events-none text-base-content/55"
-            />
-            <input
-              id="talaria-search"
-              ref="searchInput"
-              type="search"
-              class="grow bg-transparent px-2 text-[13px]"
-              placeholder="Search — from:, subject:, participant:@domain…"
-              aria-label="Search mail"
-              role="combobox"
-              aria-autocomplete="list"
-              :aria-expanded="activeField === 'desktop' && suggestOpen && suggestions.length > 0"
-              :value="mail.searchText"
-              @input="onSearchInput($event, 'desktop')"
-              @focus="onFocusSearchField('desktop')"
-              @blur="onBlurSearchField"
-              @keydown="onSearchKeydown"
-            />
-            <button
-              v-if="mail.searchText"
-              class="btn btn-ghost btn-xs btn-circle"
-              aria-label="Clear search"
-              @click="clearSearch"
-            >
-              <IconGlyph name="close" :size="13" />
-            </button>
-          </label>
-          <!-- WP 2.14: the suggestion panel (combobox listbox) -->
-          <div
-            v-if="activeField === 'desktop' && suggestOpen && suggestions.length > 0"
-            class="absolute left-0 right-14 top-9 z-30 overflow-hidden rounded-field border border-base-300 bg-base-100 py-1 shadow-[0_8px_28px_var(--sheet-shadow)]"
-            role="listbox"
-            aria-label="Search suggestions"
-            data-testid="search-suggest"
-          >
-            <button
-              v-for="(suggestion, index) in suggestions"
-              :key="suggestion.kind + suggestion.insert"
-              type="button"
-              role="option"
-              :aria-selected="index === suggestIndex"
-              class="flex w-full items-center gap-2 px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
-              :class="index === suggestIndex ? 'bg-base-300/60' : ''"
-              @mousedown.prevent="pickSuggestion(suggestion)"
-              @mousemove="suggestIndex = index"
-            >
-              <IconGlyph
-                :name="suggestion.kind === 'contact' ? 'people' : suggestion.kind === 'saved' ? 'bookmark' : 'search'"
-                :size="12"
-                class="flex-none text-base-content/55"
-              />
-              <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
-              <span class="agate max-w-[16ch] flex-none truncate text-base-content/65">{{ suggestion.detail }}</span>
-            </button>
-          </div>
+      <!-- search: one honest pill. Operators pass through to the sidecar;
+           `/` focuses, ⌘K is the palette's badge. -->
+      <div class="hidden min-w-[140px] max-w-[560px] flex-1 items-center md:flex">
+        <label
+          class="input relative h-11 w-full min-w-0 items-center gap-0 rounded-full border-transparent bg-base-300/45 pl-10 pr-4 shadow-none focus-within:border-primary/40"
+        >
+          <IconGlyph
+            name="search"
+            :size="16"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-base-content/55"
+          />
+          <input
+            id="talaria-search"
+            ref="searchInput"
+            type="search"
+            class="grow bg-transparent px-1 text-[14px]"
+            placeholder="Search mail — from:, subject:, participant:@domain…"
+            aria-label="Search mail"
+            role="combobox"
+            aria-autocomplete="list"
+            :aria-expanded="activeField === 'desktop' && suggestOpen && suggestions.length > 0"
+            :value="mail.searchText"
+            @input="onSearchInput($event, 'desktop')"
+            @focus="onFocusSearchField('desktop')"
+            @blur="onBlurSearchField"
+            @keydown="onSearchKeydown"
+          />
           <button
-            type="button"
-            class="btn btn-sm ml-1 h-7 flex-none px-2 agate"
-            :class="mail.bodySearch ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
-            :aria-pressed="mail.bodySearch"
-            :disabled="!mail.searchText"
-            title="Full text — searches bodies via the index; slower. Needs a search term."
-            @click="mail.toggleBodySearch()"
+            v-if="mail.searchText"
+            class="btn btn-ghost btn-xs btn-circle flex-none"
+            aria-label="Clear search"
+            @click="clearSearch"
           >
-            Full text
+            <IconGlyph name="close" :size="13" />
           </button>
-          <SaveSearchControl />
-          <SearchOperatorHelp />
+          <span v-else class="kbd kbd-sm pointer-events-none absolute right-3 hidden font-sans text-[10px] lg:inline-flex">⌘K</span>
+        </label>
+        <!-- WP 2.14: the suggestion panel (combobox listbox) -->
+        <div
+          v-if="activeField === 'desktop' && suggestOpen && suggestions.length > 0"
+          class="absolute inset-x-0 top-full z-30 overflow-hidden rounded-box border border-base-300 bg-base-100 py-1 shadow-[0_8px_28px_var(--sheet-shadow)]"
+          role="listbox"
+          aria-label="Search suggestions"
+          data-testid="search-suggest"
+        >
+          <button
+            v-for="(suggestion, index) in suggestions"
+            :key="suggestion.kind + suggestion.insert"
+            type="button"
+            role="option"
+            :aria-selected="index === suggestIndex"
+            class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+            :class="index === suggestIndex ? 'bg-base-300/60' : ''"
+            @mousedown.prevent="pickSuggestion(suggestion)"
+            @mousemove="suggestIndex = index"
+          >
+            <IconGlyph
+              :name="suggestion.kind === 'contact' ? 'people' : suggestion.kind === 'saved' ? 'bookmark' : 'search'"
+              :size="12"
+              class="flex-none text-base-content/55"
+            />
+            <span class="min-w-0 flex-1 truncate">{{ suggestion.label }}</span>
+            <span class="agate max-w-[16ch] flex-none truncate text-base-content/65">{{ suggestion.detail }}</span>
+          </button>
         </div>
       </div>
+
+      <!-- Full text: the body-search mode toggle (kept beside the search —
+           it changes what the query means, stage2 pins the interaction) -->
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm hidden h-9 flex-none rounded-full px-3 text-[12.5px] md:inline-flex"
+        :class="mail.bodySearch ? 'bg-primary/10 !text-current font-semibold' : 'text-base-content/70'"
+        :aria-pressed="mail.bodySearch"
+        :disabled="!mail.searchText"
+        title="Full text — searches bodies via the index; slower. Needs a search term."
+        @click="mail.toggleBodySearch()"
+      >
+        Full text
+      </button>
+      <SaveSearchControl />
+      <SearchOperatorHelp />
 
       <!-- folio: date, live unread tally, late-entries stamp. The stamp
            stays above md — on phones the arrival toast carries the news
            and the bar must never clip the theme control. -->
-      <div class="ml-auto flex min-w-0 flex-none items-center gap-2">
+      <div class="ml-auto flex min-w-0 flex-none items-center gap-1.5 md:gap-2">
         <span class="agate hidden xl:inline">{{ today }}</span>
-        <!-- WP 1.9: the "new since last visit" marginalia popover -->
+        <!-- WP 6.1: the posture legend (the one chip; hint carries the truth) -->
+        <span
+          class="badge badge-ghost badge-sm agate hidden gap-1 !font-normal md:inline-flex"
+          :title="posture.hint"
+        >
+          <IconGlyph :name="posture.icon" :size="12" />
+          {{ posture.label }}
+        </span>
+        <!-- WP 1.9: the "new since last visit" slip -->
         <details v-if="digest.rows.length > 0" ref="digestMenu" v-dismiss class="dropdown dropdown-end">
           <summary
             class="badge badge-soft badge-primary agate cursor-pointer list-none gap-1 !font-semibold"
@@ -442,13 +442,13 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             <IconGlyph name="bell" :size="12" />
             {{ digest.rows.length }} new
           </summary>
-          <div class="dropdown-content z-40 mt-2 w-80 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="New since last visit">
+          <div class="dropdown-content z-40 mt-2 w-80 rounded-box border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="New since last visit">
             <p class="agate px-2 pb-1 pt-0.5 font-semibold">{{ digestHeading }}</p>
             <button
               v-for="row in digest.rows.slice(0, 8)"
               :key="row.id"
               type="button"
-              class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left hover:bg-base-300/60"
+              class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left hover:bg-base-300/60"
               @click.prevent="openDigestRow(row)"
             >
               <span v-if="!row.read" class="unread-dot flex-none" aria-hidden="true" />
@@ -466,13 +466,13 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
              walk runs — never a false "0" -->
         <span
           v-if="folioPending"
-          class="skeleton h-[26px] w-16 rounded-field"
+          class="skeleton h-[26px] w-16 rounded-full"
           aria-hidden="true"
           data-testid="folio-pending"
         />
         <span
           v-else-if="accounts.accounts.length > 0"
-          class="flex items-center gap-1.5 rounded-field border border-base-300 bg-base-100 px-2 py-1"
+          class="flex items-center gap-1.5 rounded-full border border-base-300 bg-base-100 px-2.5 py-1"
           title="Unread across all accounts (Trash and Junk excluded)"
         >
           <span class="unread-dot" aria-hidden="true" />
@@ -495,32 +495,34 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
         <ThemeMenu />
         <button
           type="button"
-          class="btn btn-ghost btn-square btn-sm h-7 w-7 flex-none"
-          :class="ui.activeView === 'settings' ? 'bg-base-300 text-base-content' : ''"
+          class="btn btn-ghost btn-sm btn-square h-8 w-8 flex-none rounded-full"
+          :class="ui.activeView === 'settings' ? 'bg-primary/10 text-primary' : 'text-base-content/70'"
           :aria-current="ui.activeView === 'settings' ? 'page' : undefined"
           aria-label="Settings"
           title="Settings"
           @click="ui.openView('settings')"
         >
-          <IconGlyph name="gear" :size="14" />
+          <IconGlyph name="gear" :size="15" />
         </button>
       </div>
     </nav>
 
     <!-- phone: full-width search row -->
-    <div class="relative border-t border-base-300 px-3 py-2 md:hidden">
+    <div class="relative px-3 pb-2 pt-1 md:hidden">
       <div class="relative flex w-full items-center">
-        <label class="input input-sm h-9 min-w-0 flex-1 items-center gap-0 pl-2 pr-1">
+        <label
+          class="input relative h-10 min-w-0 flex-1 items-center gap-0 rounded-full border-transparent bg-base-300/45 pl-10 pr-4 shadow-none focus-within:border-primary/40"
+        >
           <IconGlyph
             name="search"
-            :size="15"
-            class="pointer-events-none text-base-content/55"
+            :size="16"
+            class="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-base-content/55"
           />
           <input
             id="talaria-search-phone"
             type="search"
-            class="grow bg-transparent px-2 text-[13px]"
-            placeholder="Search — from:, subject:, participant:@domain…"
+            class="grow bg-transparent px-1 text-[14px]"
+            placeholder="Search mail — from:, subject:…"
             aria-label="Search mail"
             role="combobox"
             aria-autocomplete="list"
@@ -533,7 +535,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
           />
           <button
             v-if="mail.searchText"
-            class="btn btn-ghost btn-xs btn-circle"
+            class="btn btn-ghost btn-xs btn-circle flex-none"
             aria-label="Clear search"
             @click="clearSearch"
           >
@@ -543,7 +545,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
         <!-- WP 2.14: the suggestion panel (phone row) -->
         <div
           v-if="activeField === 'phone' && suggestOpen && suggestions.length > 0"
-          class="absolute left-0 right-12 top-11 z-30 overflow-hidden rounded-field border border-base-300 bg-base-100 py-1 shadow-[0_8px_28px_var(--sheet-shadow)]"
+          class="absolute inset-x-0 top-full z-30 overflow-hidden rounded-box border border-base-300 bg-base-100 py-1 shadow-[0_8px_28px_var(--sheet-shadow)]"
           role="listbox"
           aria-label="Search suggestions"
           data-testid="search-suggest"
@@ -554,7 +556,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             type="button"
             role="option"
             :aria-selected="index === suggestIndex"
-            class="flex w-full items-center gap-2 px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+            class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
             :class="index === suggestIndex ? 'bg-base-300/60' : ''"
             @mousedown.prevent="pickSuggestion(suggestion)"
             @mousemove="suggestIndex = index"
@@ -568,17 +570,6 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             <span class="agate max-w-[16ch] flex-none truncate text-base-content/65">{{ suggestion.detail }}</span>
           </button>
         </div>
-        <button
-          type="button"
-          class="btn btn-sm ml-1 hidden h-8 flex-none px-2 agate md:inline-flex"
-          :class="mail.bodySearch ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
-          :aria-pressed="mail.bodySearch"
-          :disabled="!mail.searchText"
-          title="Full text — searches bodies via the index; slower. Needs a search term."
-          @click="mail.toggleBodySearch()"
-        >
-          Full text
-        </button>
         <SaveSearchControl />
         <SearchOperatorHelp />
         <!-- review #15: the phone search row keeps its width — Full text
@@ -592,10 +583,10 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
           >
             <IconGlyph name="menu" :size="14" />
           </summary>
-          <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Search options">
+          <div class="dropdown-content z-30 mt-1 w-56 rounded-box border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Search options">
             <button
               type="button"
-              class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+              class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
               :class="mail.bodySearch ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
               role="menuitemcheckbox"
               :aria-checked="mail.bodySearch"

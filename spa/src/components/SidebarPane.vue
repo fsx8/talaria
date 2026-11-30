@@ -8,12 +8,14 @@ import { getBackend } from "../api";
 import type { HealthInfo } from "../api";
 import type { Folder } from "../api/types";
 import AgendaWidget from "./AgendaWidget.vue";
-import AccountIcon from "./AccountIcon.vue";
+import InitialAvatar from "./ui/InitialAvatar.vue";
+import SectionHeading from "./ui/SectionHeading.vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
 import { MOVABLE_KINDS } from "../composables/moveTargets";
 import { useDelayedFlag } from "../composables/pending";
 import { DISCARDED_KINDS, useAccountsStore } from "../stores/accounts";
+import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
 import { useToastStore } from "../stores/toast";
@@ -28,6 +30,7 @@ const settings = useSettingsStore();
 const searches = useSearchesStore();
 const toast = useToastStore();
 const mail = useMailStore();
+const compose = useComposeStore();
 
 const switcher: Array<{ view: ActiveView; icon: "book" | "people" | "calendar" | "gear"; label: string }> = [
   { view: "mail", icon: "book", label: "Register" },
@@ -334,16 +337,16 @@ function pressCancel() {
 
 <template>
   <div class="flex min-h-0 flex-1 flex-col">
-    <!-- fixed header areas: switcher + scope + accounts (item 3: they stay
-         put while the folder list below scrolls on its own) -->
-    <div class="flex-none px-2 pt-2">
+    <!-- fixed header areas: compose + switcher + scope + accounts (item 3:
+         they stay put while the folder list below scrolls on its own) -->
+    <div class="flex-none px-2 pt-3">
       <!-- review #28: the drawer covers 68% of the phone and its header
            replaced the top bar — an explicit exit lives IN the drawer -->
       <div
         v-if="ui.railDrawerOpen"
         class="mb-1 flex items-center justify-between px-1 lg:hidden"
       >
-        <span class="agate font-semibold uppercase tracking-[0.08em] text-base-content/65">Folders</span>
+        <SectionHeading tag="h2" class="flex-1">Folders</SectionHeading>
         <button
           type="button"
           class="btn btn-ghost btn-sm btn-circle touch-target"
@@ -354,14 +357,29 @@ function pressCancel() {
           <IconGlyph name="close" :size="15" />
         </button>
       </div>
-      <!-- switcher: the four consultations this register offers -->
-      <div role="tablist" aria-label="Views" class="tabs tabs-sm mb-1 grid w-full grid-cols-4 rounded-field border border-base-300 bg-base-300/30 p-0.5">
+
+      <!-- the compose pill: the rail's one action anchor (the chrome's
+           solid-primary lives in forms; here it is the quiet tint) -->
+      <button
+        v-if="compose.entryVisible"
+        type="button"
+        class="mb-2 flex h-10 w-full items-center justify-center gap-2 rounded-full bg-primary/10 px-3 text-[14px] font-semibold text-primary transition-colors hover:bg-primary/15"
+        title="New message — saves as a draft (C)"
+        @click="compose.openNew()"
+      >
+        <IconGlyph name="compose" :size="16" />
+        Compose
+      </button>
+
+      <!-- switcher: the four views — a segmented control, the active view
+           a raised surface pill -->
+      <div role="tablist" aria-label="Views" class="mb-2 grid w-full grid-cols-4 gap-0.5 rounded-full bg-base-300/40 p-1">
         <button
           v-for="entry in switcher"
           :key="entry.view"
           role="tab"
-          class="tab flex-col gap-0.5 px-1 py-1.5 text-[10.5px] leading-tight"
-          :class="ui.activeView === entry.view ? 'tab-active' : ''"
+          class="flex flex-col items-center gap-0.5 rounded-full px-1 py-1 text-[10.5px] leading-tight transition-colors"
+          :class="ui.activeView === entry.view ? 'bg-base-100 font-semibold text-base-content shadow-[0_1px_3px_var(--sheet-shadow)]' : 'text-base-content/65 hover:text-base-content'"
           :aria-current="ui.activeView === entry.view ? 'page' : undefined"
           @click="ui.openView(entry.view)"
         >
@@ -372,14 +390,14 @@ function pressCancel() {
 
       <!-- scope: the whole register -->
       <button
-        class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[13px]"
-        :class="!accounts.scopeFolder && ui.activeView === 'mail' ? 'bg-base-300 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
+        class="flex w-full items-center gap-2 rounded-full px-2.5 py-1.5 text-left text-[13px] transition-colors"
+        :class="!accounts.scopeFolder && ui.activeView === 'mail' ? 'bg-primary/10 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
         :aria-current="!accounts.scopeFolder && ui.activeView === 'mail' ? 'true' : undefined"
         @click="selectScope('all')"
       >
         <IconGlyph name="book" :size="15" class="text-base-content/55" />
         <span class="flex-1 truncate">All mail</span>
-        <span v-if="accounts.registerUnread > 0" class="tabular text-[11.5px] font-semibold text-primary">
+        <span v-if="accounts.registerUnread > 0" class="tabular text-[12px] font-semibold text-primary">
           {{ groupCount(accounts.registerUnread) }}
         </span>
       </button>
@@ -387,26 +405,26 @@ function pressCancel() {
       <!-- accounts (visible only — Stage 2 per-account visibility). Item 1:
            selecting an account scopes the register to its INBOX. -->
       <div class="mt-3">
-        <!-- boot skeleton: mark + line, the account row's own rhythm -->
+        <!-- boot skeleton: avatar + line, the account row's own rhythm -->
         <div v-if="railPending" class="space-y-0.5" aria-hidden="true" data-testid="rail-accounts-skeleton">
-          <div v-for="i in 2" :key="i" class="flex items-center gap-2 px-2 py-1.5">
-            <span class="skeleton h-[15px] w-[15px] !rounded-sm" />
+          <div v-for="i in 2" :key="i" class="flex items-center gap-2 px-2.5 py-1.5">
+            <span class="skeleton h-[22px] w-[22px] !rounded-full" />
             <span class="skeleton h-3" :style="{ width: `${76 + i * 22}px` }" />
           </div>
         </div>
         <button
           v-for="account in accounts.visibleAccounts"
           :key="account.id"
-          class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[13px]"
-          :class="accounts.selectedAccountId === account.id ? 'bg-base-300 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
+          class="flex w-full items-center gap-2 rounded-full px-2 py-1.5 text-left text-[13px] transition-colors"
+          :class="accounts.selectedAccountId === account.id ? 'bg-primary/10 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
           :aria-current="accounts.selectedAccountId === account.id ? 'true' : undefined"
           :title="settings.accountLabel(account) + (settings.accountLabel(account) !== account.email ? ` · ${account.email}` : '')"
           data-testid="account-row"
           @click="selectAccount(account.id)"
         >
-          <AccountIcon :account="account" :size="15" />
+          <InitialAvatar :name="settings.accountLabel(account)" :hue="settings.accountHue(account)" size="xs" />
           <span class="flex-1 truncate">{{ settings.accountLabel(account) }}</span>
-          <!-- review #10: one semantic per column pair — totals in agate
+          <!-- review #10: one semantic per column pair — totals in meta
                ink (folders read the same way), the working unread number
                in primary. -->
           <span
@@ -421,7 +439,7 @@ function pressCancel() {
           >·</span>
           <span
             v-if="accounts.accountUnread(account.id) > 0"
-            class="tabular min-w-fit text-[11.5px] font-semibold text-primary"
+            class="tabular min-w-fit text-[12px] font-semibold text-primary"
           >
             {{ groupCount(accounts.accountUnread(account.id)) }}
           </span>
@@ -434,12 +452,12 @@ function pressCancel() {
          this area scrolls ON ITS OWN — very long lists never push the
          searches/agenda/footer out of the rail. Item 2: classic order;
          item 4: junk/trash are ordinary muted rows at the bottom. -->
-    <div v-if="folders.length" data-testid="folder-scroll" class="mb-2 mt-3 min-h-0 flex-1 overflow-y-auto border-t border-base-300 pt-2 overscroll-contain">
+    <div v-if="folders.length" data-testid="folder-scroll" class="mb-2 mt-3 min-h-0 flex-1 overflow-y-auto overscroll-contain">
       <div
         v-for="folder in folders"
         :key="folder.path"
-        class="group/folder flex w-full items-center rounded-field pr-0.5"
-        :class="accounts.scopeFolder === folder.path ? 'bg-base-300' : ''"
+        class="group/folder flex w-full items-center rounded-full pr-0.5 transition-colors"
+        :class="accounts.scopeFolder === folder.path ? 'bg-primary/10' : ''"
       >
         <!-- collapse chevron (parents only) -->
         <button
@@ -455,7 +473,7 @@ function pressCancel() {
         <span v-else class="ml-3 flex-none" aria-hidden="true" />
 
         <button
-          class="flex min-w-0 flex-1 items-center gap-2 rounded-field py-1.5 text-left text-[13px]"
+          class="flex min-w-0 flex-1 items-center gap-2 rounded-full py-1.5 text-left text-[13px] transition-colors"
           :class="[accounts.scopeFolder === folder.path ? 'font-semibold' : isDiscarded(folder) ? 'text-base-content/65 hover:bg-base-300/50' : 'text-base-content/70 hover:bg-base-300/50', dragOverPath === folder.path ? 'drop-target arrive-step' : '']"
           :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
           @click="selectScope(folder.path)"
@@ -466,13 +484,13 @@ function pressCancel() {
           <IconGlyph :name="folderIcon(folder.kind)" :size="14" class="text-base-content/55" />
           <span class="flex-1 truncate">{{ folder.name }}</span>
           <!-- round 2 finding 6c: the SAME column pair as the account rows —
-               totals in agate ink, then "·", then the working unread in
+               totals in meta ink, then "·", then the working unread in
                primary (folders used to render bare "12 4" next to "30 · 5") -->
           <span class="agate">{{ groupCount(folder.total) }}</span>
           <span v-if="folder.unread > 0" class="agate" aria-hidden="true">·</span>
           <span
             v-if="folder.unread > 0"
-            class="tabular min-w-fit text-[11.5px] font-semibold text-primary"
+            class="tabular min-w-fit text-[12px] font-semibold text-primary"
           >
             {{ folder.unread }}
           </span>
@@ -559,9 +577,9 @@ function pressCancel() {
     <div class="flex min-h-0 flex-none max-h-[45%] flex-col overflow-y-auto overscroll-contain" data-testid="rail-pinned">
       <!-- WP 3.2: the account's Thunderbird virtual folders (feature-detected;
            click scopes the register, creation is the honest minimal template) -->
-      <div v-if="accounts.savedSearches.length || canCreateSavedSearch" class="mb-2 mt-1 flex-none border-t border-base-300 px-2 pt-2">
+      <div v-if="accounts.savedSearches.length || canCreateSavedSearch" class="mb-2 mt-1 flex-none px-2 pt-3">
       <div class="flex items-center gap-1 px-2 pb-1">
-        <h3 class="agate flex-1 font-semibold uppercase tracking-[0.08em]">Virtual folders</h3>
+        <SectionHeading class="flex-1">Virtual folders</SectionHeading>
         <button
           v-if="canCreateSavedSearch"
           type="button"
@@ -581,8 +599,8 @@ function pressCancel() {
         <button
           v-for="folder in accounts.savedSearches"
           :key="folder.path"
-          class="flex w-full items-center gap-2 rounded-field py-1.5 pr-2 pl-2 text-left text-[13px]"
-          :class="accounts.scopeFolder === folder.path ? 'bg-base-300 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
+          class="flex w-full items-center gap-2 rounded-full py-1.5 pr-2 pl-2.5 text-left text-[13px] transition-colors"
+          :class="accounts.scopeFolder === folder.path ? 'bg-primary/10 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
           :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
           @click="openSavedSearch(folder.path)"
         >
@@ -639,14 +657,14 @@ function pressCancel() {
          (own tab stop, revealed on focus) — right-click / long-press still
          removes; hover-only controls have no keyboard, no touch. Item 3:
          pinned below the scroll area; bounded on its own when long. -->
-    <div v-if="searches.sorted.length" class="mt-1 flex-none border-t border-base-300 px-2 pt-2">
+    <div v-if="searches.sorted.length" class="mt-1 flex-none px-2 pt-3">
       <div class="max-h-40 overflow-y-auto overscroll-contain" data-testid="searches-scroll">
-        <h3 class="agate mb-1 px-2 font-semibold uppercase tracking-[0.08em]">Searches</h3>
+        <SectionHeading class="mb-1 px-2">Searches</SectionHeading>
         <div
           v-for="entry in searches.sorted"
           :key="entry.id"
-          class="group/entry flex w-full items-center gap-0.5 rounded-field pr-0.5"
-          :class="mail.searchText.trim() === entry.query ? 'bg-base-300' : ''"
+          class="group/entry flex w-full items-center gap-0.5 rounded-full pr-0.5"
+          :class="mail.searchText.trim() === entry.query ? 'bg-primary/10' : ''"
           @contextmenu.prevent="removeSearch(entry.id)"
           @touchstart.passive="pressStart(entry.id)"
           @touchend.passive="pressCancel"
@@ -654,7 +672,7 @@ function pressCancel() {
           @touchcancel.passive="pressCancel"
         >
           <button
-            class="flex min-w-0 flex-1 items-center gap-2 rounded-field px-2 py-1.5 text-left text-[13px] text-base-content/70 hover:bg-base-300/50"
+            class="flex min-w-0 flex-1 items-center gap-2 rounded-full px-2.5 py-1.5 text-left text-[13px] text-base-content/70 transition-colors hover:bg-base-300/50"
             :class="mail.searchText.trim() === entry.query ? 'font-semibold text-base-content' : ''"
             :aria-current="mail.searchText.trim() === entry.query ? 'true' : undefined"
             :title="`${entry.query} — right-click or long-press to remove${searchSuffixTitle(entry) ? ` · ${searchSuffixTitle(entry)}` : ''}`"
@@ -662,7 +680,7 @@ function pressCancel() {
           >
             <IconGlyph name="search" :size="14" class="text-base-content/55" />
             <span class="min-w-0 flex-1 truncate">{{ searches.displayName(entry) }}</span>
-            <span v-if="searchSuffix(entry)" class="agate max-w-[14ch] flex-none truncate text-[10.5px] text-base-content/65">{{ searchSuffix(entry) }}</span>
+            <span v-if="searchSuffix(entry)" class="agate max-w-[14ch] flex-none truncate text-base-content/65">{{ searchSuffix(entry) }}</span>
           </button>
           <button
             type="button"

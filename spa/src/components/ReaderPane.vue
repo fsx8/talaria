@@ -675,7 +675,7 @@ function fromMore(action: () => void) {
 </script>
 
 <template>
-  <section class="flex min-h-0 min-w-0 flex-1 bg-base-200" aria-label="Message reader">
+  <section class="flex min-h-0 min-w-0 flex-1" aria-label="Message reader">
     <!-- nothing selected -->
     <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
       <IconGlyph name="book" :size="28" class="text-base-content/55" />
@@ -708,7 +708,7 @@ function fromMore(action: () => void) {
     </div>
 
     <!-- the record sheet -->
-    <article v-else-if="mail.selectedDetail" ref="sheetRef" class="record-sheet mx-2 my-2 mb-2 min-w-0 flex-1 overflow-y-auto rounded-field">
+    <article v-else-if="mail.selectedDetail" ref="sheetRef" class="record-sheet min-w-0 flex-1 overflow-y-auto">
       <div class="px-5 pb-5 pt-4 md:px-7">
         <!-- toolbar. Review #3: ONE row on the phone — the primary actions
              (reply, forward, move, delete) plus a ⋯ menu for the rest; the

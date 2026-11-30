@@ -488,9 +488,10 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
  * through the seam (getBackend().saveDraft with the draftId), then the
  * autosave probe must raise the conflict and block the write. ---- */
 {
-  // 2.16: click the Compose button (the trigger), Tab cycles INSIDE the
+  // 2.16: click the Compose button (the trigger; the rail pill since the
+  // second edition moved the entry there), Tab cycles INSIDE the
   // sheet, Escape closes and hands focus back to the trigger.
-  await page.click('button:has-text("Compose")');
+  await page.click('aside button:has-text("Compose")');
   await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
   // 2.17 setup: a real saved draft with an aged open timestamp
   await page.evaluate(async () => {
