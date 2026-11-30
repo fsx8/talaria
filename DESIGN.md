@@ -105,17 +105,18 @@ together.
 
 ## Elevation & radius (second edition)
 
-- **The canvas ground.** The app sits on `--color-canvas` — a quiet
-  blue-gray (light `#eef3f9`, dark `#0b1220`), deeper than any panel. The
-  faint corner tints ("quiet drift") breathe on the canvas, never on
-  panels.
+- **The canvas ground.** The app sits on `--color-canvas` — near-white in
+  the light identity (`#f5f7fb`; dark `#0b1220`), just deep enough that
+  the white panels read as plates. The faint corner tints ("quiet drift")
+  breathe on the canvas, never on panels.
 - **Panels are the working surfaces.** Rail, register, reader, composer,
   settings sections are `.talaria-panel`s (or the `TalariaPanel`
-  primitive): base-100 plates with a 1px hairline border
-  (`--panel-border`), radius `--panel-radius` (1.25rem), and a soft
-  ambient shadow (`--panel-shadow`). Panels never nest more than one
-  level — inside a panel, separation is hairline rules and spacing, not
-  more cards.
+  primitive): white plates with a 1px hairline border, radius
+  `--panel-radius` (1.25rem), and a soft ambient shadow (`--panel-shadow`).
+  Panels never nest more than one level — inside a panel, separation is
+  spacing first: **register rows separate by whitespace, never by rules**;
+  hairline rules survive only where data genuinely stacks (field stacks,
+  the composer's footer, attachment inventories).
 - **The radius scale:** fields 0.5rem (`--radius-field`), menus and
   dropdowns 0.75rem (`--radius-box`), buttons 0.625rem
   (`--radius-button`), panels 1.25rem (`--panel-radius`), pills full.

@@ -416,7 +416,7 @@ onBeforeUnmount(() => {
        or calls keep failing) -->
   <ConnectionBanner />
 
-  <div class="app-shell gap-2 p-2 max-md:gap-0 max-md:p-0 md:gap-3 md:p-3">
+  <div class="app-shell gap-3 p-3 max-md:gap-0 max-md:p-0 md:gap-4 md:p-4">
     <!-- Register rail: persistent pane on desktop, drawer below 1024px.
          Second edition: every pane is an elevated panel on the canvas. -->
     <aside

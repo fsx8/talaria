@@ -681,7 +681,7 @@ function fromMore(action: () => void) {
          never reflows the pane) over one honest line -->
     <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col">
       <div
-        class="flex min-h-[52px] flex-none items-center gap-1 border-b border-base-300 px-5 pt-3 pb-2 opacity-40 select-none md:px-7"
+        class="flex min-h-[56px] flex-none items-center gap-1 border-b border-base-300 px-6 pt-4 pb-3 opacity-40 select-none md:px-10"
         aria-hidden="true"
       >
         <span
@@ -722,14 +722,14 @@ function fromMore(action: () => void) {
 
     <!-- the record sheet -->
     <article v-else-if="mail.selectedDetail" ref="sheetRef" class="record-sheet min-w-0 flex-1 overflow-y-auto">
-      <div class="px-5 pb-5 pt-4 md:px-7">
+      <div class="px-6 pb-8 pt-5 md:px-10 md:pt-6">
         <!-- toolbar. Review #3: ONE row on the phone — the primary actions
              (reply, forward, move, delete) plus a ⋯ menu for the rest; the
              "11 of 36 shown" counter moved to the subject block (it used to
              land inside the wrap, at the end of the second glyph row).
              Desktop (≥md) keeps the full inline set. Every icon-only
              control carries .touch-target (the ≥44 px floor). -->
-        <div class="mb-3 flex flex-wrap items-center gap-1">
+        <div class="mb-4 flex flex-wrap items-center gap-1">
           <button
             class="btn btn-ghost btn-sm gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40"
             :disabled="!mail.prevId"
@@ -937,19 +937,19 @@ function fromMore(action: () => void) {
           <span v-if="position" class="agate flex-none whitespace-nowrap">{{ position }}</span>
         </div>
 
-        <p v-if="isDraftRecord && canCompose" class="agate mt-1.5" role="note">
+        <p v-if="isDraftRecord && canCompose" class="agate mt-2" role="note">
           Draft — open it again from the register (or press O) to keep writing in the composer.
         </p>
 
         <!-- second edition: the meta line — avatar + sender + recipients +
              time. The account hue rides the avatar (tooltip names it);
              details live in the seals/headers disclosures below. -->
-        <div class="mt-4 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+        <div class="mt-5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           <span
             class="flex flex-none items-center"
             :title="readerAccount ? `Account: ${settings.accountLabel(readerAccount)}` : undefined"
           >
-            <InitialAvatar :name="sender.name" :hue="accountColor" size="md" />
+            <InitialAvatar :name="sender.name" :hue="accountColor" size="lg" />
           </span>
           <span class="truncate text-[14px] font-semibold">{{ sender.name }}</span>
           <span v-if="sender.email !== sender.name" class="truncate text-[12.5px] text-base-content/65">{{ sender.email }}</span>
@@ -1047,7 +1047,7 @@ function fromMore(action: () => void) {
           </div>
         </details>
 
-        <hr class="my-4 border-base-300" />
+        <hr class="my-5 border-base-300" />
 
         <!-- Stage 2 + item 7: the remote-image consent card. Two offers:
              load once for this record, or remember the sender's domain

@@ -457,8 +457,8 @@ function batchFlag() {
     <!-- page head: scope, tally, filters — or the batch bar in select mode.
          Wraps when the pane runs narrow so no control (Done!) ever leaves
          the pane — leaving selection mode must work on a phone. -->
-    <div data-testid="register-head" class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1 transition-colors" :class="mail.selectMode && selectAllowed ? 'bg-primary/10' : ''">
-      <h2 class="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
+    <div data-testid="register-head" class="flex min-h-12 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-4 py-2 transition-colors" :class="mail.selectMode && selectAllowed ? 'bg-primary/10' : ''">
+      <h2 class="min-w-0 truncate text-[16px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
       <!-- WP 2.4: while the quick filter narrows, the tally says what it
            counts — the loaded page only, never the server's total. -->
       <!-- the pending line rides the tally's slot while a refresh walks
@@ -952,9 +952,9 @@ function batchFlag() {
     >
       <!-- loading skeleton (delayed: earned only past the 300 ms window),
            cut to the row's own rhythm: avatar disc + three lines -->
-      <div v-if="listPending && rows.length === 0" class="space-y-4 px-3 py-4" aria-hidden="true" data-testid="register-skeleton">
-        <div v-for="i in 8" :key="i" class="grid grid-cols-[30px_1fr] gap-x-2">
-          <span class="skeleton h-[26px] w-[26px] !rounded-full" />
+      <div v-if="listPending && rows.length === 0" class="space-y-5 px-4 py-5" aria-hidden="true" data-testid="register-skeleton">
+        <div v-for="i in 7" :key="i" class="grid grid-cols-[38px_1fr] gap-x-3">
+          <span class="skeleton h-[34px] w-[34px] !rounded-full" />
           <span class="space-y-1.5 pt-0.5">
             <span class="skeleton h-3" :style="{ width: `${30 + ((i * 17) % 30)}%` }" />
             <span class="skeleton h-3" :style="{ width: `${55 + ((i * 13) % 30)}%` }" />

@@ -339,7 +339,7 @@ function pressCancel() {
   <div class="flex min-h-0 flex-1 flex-col">
     <!-- fixed header areas: compose + switcher + scope + accounts (item 3:
          they stay put while the folder list below scrolls on its own) -->
-    <div class="flex-none px-2 pt-3">
+    <div class="flex-none px-3 pt-4">
       <!-- review #28: the drawer covers 68% of the phone and its header
            replaced the top bar — an explicit exit lives IN the drawer -->
       <div
@@ -363,7 +363,7 @@ function pressCancel() {
       <button
         v-if="compose.entryVisible"
         type="button"
-        class="mb-2 flex h-10 w-full items-center justify-center gap-2 rounded-full bg-primary/10 px-3 text-[14px] font-semibold text-primary transition-colors hover:bg-primary/15"
+        class="mb-3 flex h-10 w-full items-center justify-center gap-2 rounded-full bg-primary/10 px-3 text-[14px] font-semibold text-primary transition-colors hover:bg-primary/15"
         title="New message — saves as a draft (C)"
         @click="compose.openNew()"
       >
@@ -390,7 +390,7 @@ function pressCancel() {
 
       <!-- scope: the whole register -->
       <button
-        class="flex w-full items-center gap-2 rounded-full px-2.5 py-1.5 text-left text-[13px] transition-colors"
+        class="flex w-full items-center gap-2 rounded-full px-2.5 py-2 text-left text-[13px] transition-colors"
         :class="!accounts.scopeFolder && ui.activeView === 'mail' ? 'bg-primary/10 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
         :aria-current="!accounts.scopeFolder && ui.activeView === 'mail' ? 'true' : undefined"
         @click="selectScope('all')"
@@ -404,7 +404,7 @@ function pressCancel() {
 
       <!-- accounts (visible only — Stage 2 per-account visibility). Item 1:
            selecting an account scopes the register to its INBOX. -->
-      <div class="mt-3">
+      <div class="mt-5">
         <!-- boot skeleton: avatar + line, the account row's own rhythm -->
         <div v-if="railPending" class="space-y-0.5" aria-hidden="true" data-testid="rail-accounts-skeleton">
           <div v-for="i in 2" :key="i" class="flex items-center gap-2 px-2.5 py-1.5">
@@ -415,7 +415,7 @@ function pressCancel() {
         <button
           v-for="account in accounts.visibleAccounts"
           :key="account.id"
-          class="flex w-full items-center gap-2 rounded-full px-2 py-1.5 text-left text-[13px] transition-colors"
+          class="flex w-full items-center gap-2 rounded-full px-2 py-2 text-left text-[13px] transition-colors"
           :class="accounts.selectedAccountId === account.id ? 'bg-primary/10 font-semibold' : 'text-base-content/70 hover:bg-base-300/50'"
           :aria-current="accounts.selectedAccountId === account.id ? 'true' : undefined"
           :title="settings.accountLabel(account) + (settings.accountLabel(account) !== account.email ? ` · ${account.email}` : '')"
@@ -452,7 +452,7 @@ function pressCancel() {
          this area scrolls ON ITS OWN — very long lists never push the
          searches/agenda/footer out of the rail. Item 2: classic order;
          item 4: junk/trash are ordinary muted rows at the bottom. -->
-    <div v-if="folders.length" data-testid="folder-scroll" class="mb-2 mt-3 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+    <div v-if="folders.length" data-testid="folder-scroll" class="mb-2 mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
       <div
         v-for="folder in folders"
         :key="folder.path"
@@ -473,7 +473,7 @@ function pressCancel() {
         <span v-else class="ml-3 flex-none" aria-hidden="true" />
 
         <button
-          class="flex min-w-0 flex-1 items-center gap-2 rounded-full py-1.5 text-left text-[13px] transition-colors"
+          class="flex min-w-0 flex-1 items-center gap-2 rounded-full py-2 text-left text-[13px] transition-colors"
           :class="[accounts.scopeFolder === folder.path ? 'font-semibold' : isDiscarded(folder) ? 'text-base-content/65 hover:bg-base-300/50' : 'text-base-content/70 hover:bg-base-300/50', dragOverPath === folder.path ? 'drop-target arrive-step' : '']"
           :aria-current="accounts.scopeFolder === folder.path ? 'true' : undefined"
           @click="selectScope(folder.path)"
@@ -672,7 +672,7 @@ function pressCancel() {
           @touchcancel.passive="pressCancel"
         >
           <button
-            class="flex min-w-0 flex-1 items-center gap-2 rounded-full px-2.5 py-1.5 text-left text-[13px] text-base-content/70 transition-colors hover:bg-base-300/50"
+            class="flex min-w-0 flex-1 items-center gap-2 rounded-full px-2.5 py-2 text-left text-[13px] text-base-content/70 transition-colors hover:bg-base-300/50"
             :class="mail.searchText.trim() === entry.query ? 'font-semibold text-base-content' : ''"
             :aria-current="mail.searchText.trim() === entry.query ? 'true' : undefined"
             :title="`${entry.query} — right-click or long-press to remove${searchSuffixTitle(entry) ? ` · ${searchSuffixTitle(entry)}` : ''}`"

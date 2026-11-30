@@ -312,14 +312,14 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
   <!-- group row (WP 1.5): avatar · label · count · unread · latest date -->
   <button
     v-if="group"
-    class="register-row grid w-full grid-cols-[30px_1fr] gap-x-2 px-3 text-left transition-colors"
+    class="register-row grid w-full grid-cols-[38px_1fr] gap-x-3 px-4 text-left transition-colors"
     :class="selected ? 'bg-primary/10 active-rule' : 'bg-transparent'"
     role="option"
     :aria-selected="selected"
     @click="mail.openGroupLatest(group)"
   >
-    <span class="relative flex justify-center pt-[3px]" aria-hidden="true">
-      <InitialAvatar :name="avatarName" :hue="1" size="sm" />
+    <span class="relative flex justify-center pt-[2px]" aria-hidden="true">
+      <InitialAvatar :name="avatarName" :hue="1" size="md" />
       <span v-if="group.unread > 0" class="unread-dot absolute right-0 top-[1px] ring-2 ring-[var(--color-base-100)]" />
     </span>
     <span class="min-w-0">
@@ -339,8 +339,8 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
 
   <div
     v-else-if="summary"
-    class="group/row relative border-b border-base-300 transition-colors"
-    :class="selected ? 'bg-primary/10 active-rule' : 'bg-transparent'"
+    class="group/row relative transition-colors"
+    :class="[selected ? 'bg-primary/10 active-rule' : 'bg-transparent hover:bg-base-200/60']"
     role="option"
     :aria-selected="selected"
     :aria-label="rowAriaLabel"
@@ -365,8 +365,8 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
       <IconGlyph :name="swipeHint as IconName" :size="16" />
     </span>
     <button
-      class="register-row relative z-[1] grid w-full gap-x-2 px-3 text-left"
-      :class="mail.selectMode ? 'grid-cols-[30px_20px_1fr]' : 'grid-cols-[30px_1fr]'"
+      class="register-row relative z-[1] grid w-full gap-x-3 px-4 text-left"
+      :class="mail.selectMode ? 'grid-cols-[38px_20px_1fr]' : 'grid-cols-[38px_1fr]'"
       :data-row-id="summary.id"
       :data-folder-path="summary.folderPath"
       :data-sender-email="parseAddress(summary.author).email"
@@ -385,15 +385,15 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
     >
       <!-- the avatar column: hue-tinted identity disc; the unread mark
            rides its corner (dot + heavier ink — never color alone) -->
-      <span class="relative flex justify-center pt-[4px]" :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined">
-        <InitialAvatar :name="avatarName" :hue="avatarHue" size="sm" />
-        <span v-if="!summary.read" class="unread-dot absolute right-0 top-[2px] ring-2 ring-[var(--color-base-100)]" aria-hidden="true" />
+      <span class="relative flex justify-center pt-[2px]" :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined">
+        <InitialAvatar :name="avatarName" :hue="avatarHue" size="md" />
+        <span v-if="!summary.read" class="unread-dot absolute right-0 top-0 ring-2 ring-[var(--color-base-100)]" aria-hidden="true" />
       </span>
 
       <!-- batch checkbox column (selection mode only) -->
       <span
         v-if="mail.selectMode"
-        class="flex justify-center pt-[8px]"
+        class="flex justify-center pt-[10px]"
         @click.stop.prevent
       >
         <input
@@ -410,7 +410,7 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
         <!-- line 1: sender [draft chip] [cc-me] · glyphs · date -->
         <span class="flex items-baseline gap-2">
           <span
-            class="min-w-0 flex-1 truncate text-[14px] leading-[1.45]"
+            class="min-w-0 flex-1 truncate text-[14px] leading-[1.5]"
             :class="summary.read ? 'font-normal text-base-content/70' : 'font-medium'"
           >{{ line1 }}</span>
           <span
@@ -456,12 +456,12 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
 
         <!-- line 2: subject (semibold when unread) -->
         <span
-          class="mt-0.5 block truncate text-[14px] leading-[1.45]"
+          class="mt-1 block truncate text-[14px] leading-[1.5]"
           :class="summary.read ? 'font-normal text-base-content/85' : 'font-semibold'"
         >{{ summary.subject }}</span>
 
         <!-- line 3: preview (+ matched attachments / copies, WP 1.2/1.6) -->
-        <span class="row-preview mt-0.5 block truncate text-[12.5px] leading-[1.4] text-base-content/65">
+        <span class="row-preview mt-1 block truncate text-[12.5px] leading-[1.5] text-base-content/65">
           <template v-if="summary.matchedAttachments && summary.matchedAttachments.length > 0">
             <IconGlyph name="paperclip" :size="11" class="mr-0.5 inline align-[-1px] text-base-content/55" />
             Matched: {{ summary.matchedAttachments.map((a) => a.name).join(", ") }} — {{ summary.preview }}

@@ -402,7 +402,7 @@ function onSubjectInput(event: Event) {
 
         <!-- fields: one boxed stack, one grammar — From / To / Cc / Bcc /
              Subject as stacked rows with inline labels -->
-        <div class="compose-fields mx-4 mt-3 flex flex-none flex-col overflow-hidden rounded-field border border-base-300">
+        <div class="compose-fields mx-5 mt-4 flex flex-none flex-col overflow-hidden rounded-field border border-base-300">
           <div class="flex items-center gap-2 border-b border-base-300 px-3">
             <label class="w-11 flex-none text-[12px] font-medium text-base-content/65" for="compose-from">From</label>
             <select
@@ -669,7 +669,7 @@ function onSubjectInput(event: Event) {
         </div>
 
         <!-- the writing surface (WP 5.3: plain mode = an honest textarea) -->
-        <div class="min-h-0 flex-1 overflow-y-auto px-4">
+        <div class="min-h-0 flex-1 overflow-y-auto px-5 md:px-6">
           <textarea
             v-if="compose.plainText"
             class="h-full min-h-[240px] w-full resize-none border-0 bg-transparent py-3 font-mono text-[13.5px] leading-[1.6] text-base-content outline-none"

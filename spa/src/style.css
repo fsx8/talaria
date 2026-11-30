@@ -55,9 +55,9 @@
   default: true;
   prefersdark: false;
   color-scheme: light;
-  --color-base-100: #fcfdfe;
-  --color-base-200: #f2f6fa;
-  --color-base-300: #dde6ef;
+  --color-base-100: #ffffff;
+  --color-base-200: #f3f6fa;
+  --color-base-300: #e2e8f1;
   --color-base-content: #16233a;
   --color-primary: #0a6ce0;
   --color-primary-content: #ffffff;
@@ -132,22 +132,25 @@
   --acct-4: var(--color-error);
   --acct-5: var(--color-info);
 
-  /* the quiet drift behind the app ground: one blue, one error-tinted corner */
-  --paper-drift-1: color-mix(in oklab, var(--color-primary) 6%, transparent);
-  --paper-drift-2: color-mix(in oklab, var(--color-error) 4%, transparent);
+  /* the quiet drift behind the app ground: one blue, one error-tinted corner
+   * — faint enough that the canvas still reads white */
+  --paper-drift-1: color-mix(in oklab, var(--color-primary) 4%, transparent);
+  --paper-drift-2: color-mix(in oklab, var(--color-error) 3%, transparent);
 
   /* the record sheet's lift */
   --sheet-shadow: rgba(20, 30, 48, 0.12);
 
   /* second edition: the canvas ground + the panel elevation world. The app
    * sits on `--color-canvas`; working surfaces are `.talaria-panel`s —
-   * base-100 plates with a hairline border and a soft ambient shadow. */
-  --color-canvas: #eef3f9;
+   * white plates with a hairline border and a soft ambient shadow. The
+   * canvas stays NEAR-WHITE (the airy read) — the frame is depth, not
+   * color. */
+  --color-canvas: #f5f7fb;
   --panel-radius: 1.25rem;
-  --panel-border: color-mix(in oklab, var(--color-base-content) 8%, transparent);
+  --panel-border: color-mix(in oklab, var(--color-base-content) 7%, transparent);
   --panel-shadow:
-    0 1px 2px rgba(20, 30, 48, 0.05),
-    0 8px 24px rgba(20, 30, 48, 0.08);
+    0 1px 2px rgba(16, 24, 40, 0.04),
+    0 6px 20px rgba(16, 24, 40, 0.06);
 
   /* the radius scale (second edition): fields 0.5rem + menus 0.75rem ride
    * daisyUI's --radius-field/--radius-box (set in the theme blocks); the
@@ -161,7 +164,7 @@
   --dur-page: 260ms;
 
   /* list-row rhythm; compact density tightens it (data-density on <html>) */
-  --row-pad-y: 0.625rem;
+  --row-pad-y: 0.75rem;
 }
 
 [data-density="compact"] {
