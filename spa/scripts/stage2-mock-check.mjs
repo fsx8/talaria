@@ -144,19 +144,21 @@ await page.fill("#talaria-search", "");
 await page.waitForTimeout(600);
 
 /* export .eml (mock raw source). Row 1 may be a draft entry — clicking it
- * opens the composer, not the reader — so walk rows until a mail opens. */
+ * opens the composer, not the reader — so walk rows until a mail opens.
+ * The export lives in the reader's More-actions kebab since the regroup. */
 const rows = await page.$$('[aria-label="Messages"] [role=option]');
 for (let i = 0; i < Math.min(rows.length, 6); i++) {
   const label = ((await rows[i].textContent()) ?? "").trim();
   if (label.startsWith("To: ")) continue; // draft row
   await rows[i].click();
   try {
-    await page.waitForSelector('article.record-sheet button[aria-label="Export as .eml"]', { timeout: 5_000 });
+    await page.waitForSelector("article.record-sheet", { timeout: 5_000 });
     break;
   } catch { /* next row */ }
 }
 const dl = page.waitForEvent("download", { timeout: 20_000 });
-await page.click('button[aria-label="Export as .eml"]');
+await page.click('[aria-label="More actions"]');
+await page.click('div[role="menu"][aria-label="More record actions"] button:has-text("Export as .eml")');
 const eml = await dl;
 const emlPath = join("/tmp/opencode", `mock-${eml.suggestedFilename().replace(/[^\w.-]/g, "_")}`);
 await eml.saveAs(emlPath);
@@ -371,9 +373,11 @@ await page.waitForTimeout(1_200);
 result.steps.cidImageSpliced = await page.$$eval('article.record-sheet img[src^="blob:"]', (els) => els.length > 0);
 result.steps.noConsentCard = !(await page.isVisible("text=remote images blocked"));
 
-// WP 2.4: the raw-source overlay — open, exact-byte caption, Esc closes.
-result.steps.sourceButton = await page.isVisible('button[aria-label="View message source"]');
-await page.click('button[aria-label="View message source"]');
+// WP 2.4: the raw-source overlay — open (via the More-actions kebab),
+// exact-byte caption, Esc closes.
+await page.click('[aria-label="More actions"]');
+result.steps.sourceButton = await page.isVisible('div[role="menu"][aria-label="More record actions"] button:has-text("Message source")');
+await page.click('div[role="menu"][aria-label="More record actions"] button:has-text("Message source")');
 await page.waitForSelector('[aria-label="Message source"]', { timeout: 10_000 });
 await page.waitForTimeout(600);
 result.steps.sourceCaption = await page.$eval('[aria-label="Message source"] .agate', (el) => /bytes/.test(el.textContent ?? ""));

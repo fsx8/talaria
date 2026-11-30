@@ -187,6 +187,9 @@ export const useMailStore = defineStore("mail", {
     writeBusy: false,
     /** The open-then-mark-read timer for the current selection. */
     markReadTimer: null as ReturnType<typeof setTimeout> | null,
+    /** The rows the optimistic read-flip flipped (rolled back on every
+     *  non-accepting exit — see armReadFlip/scheduleMarkRead). */
+    markReadFlipped: [] as MessageSummary[],
     /** Rows moved out of a folder, suppressed until an IMAP echo settles:
      *  id → { until, to } — the row stays hidden while the register still
      *  shows it under its OLD folder. */
@@ -558,14 +561,17 @@ export const useMailStore = defineStore("mail", {
       }, delay);
     },
 
-    async select(id: string, via?: MessageSummary, opts: { route?: "push" | "replace" | "none" } = {}) {
-      if (this.selectedId === id) return;
+    async select(id: string, via?: MessageSummary, opts: { route?: "push" | "replace" | "none" } = {}) {      if (this.selectedId === id) return;
       const previous = this.selectedId;
       this.cancelMarkRead(); // a new selection abandons the previous open's timer
       this.selectedId = id;
       this.detailError = null;
       this.bodyError = null;
       this.resetThread();
+      // Second edition: the optimistic read-flip fires BEFORE the fetch —
+      // an unread row reads as read instantly; every failure path below
+      // rolls it back via cancelMarkRead.
+      this.armReadFlip(id);
       // WP 2.1: the URL follows the open record — push by default, replace
       // on prev/next walks (no history spam), "none" when a popstate or
       // boot restore applied the route itself.
@@ -605,6 +611,7 @@ export const useMailStore = defineStore("mail", {
           // with the reverted selection (the plain list when nothing was
           // selected before).
           useUiStore().syncRoute("replace");
+          this.cancelMarkRead(); // the open failed — the flip rolls back
           return;
         } finally {
           this.detailLoading = false;
@@ -623,6 +630,20 @@ export const useMailStore = defineStore("mail", {
       // WP 2.2: the raw headers trail the open (one lazy call per record);
       // failures stay silent — the headers viewer simply doesn't appear.
       void this.loadHeaders(id, via ?? this.fromGroupRow(id) ?? undefined);
+    },
+
+    /** Prefetch on intent (second edition): a row hover/focus fires the
+     *  detail fetch into the cache without selecting — opening a
+     *  prefetched record is instant. Silent by contract: a failed prefetch
+     *  means nothing, the real open fetches (and reports) honestly. */
+    async prefetch(row: MessageRef) {
+      if (this.detailById.has(row.id) || this.selectedId === row.id || this.writeBusy) return;
+      try {
+        const detail = await getBackend().getMessage(row.id, row.folderPath);
+        this.cacheDetail(this.withFolderPath(detail, row.folderPath));
+      } catch {
+        /* nothing owed — the open path owns the error surface */
+      }
     },
 
     /** Fire-and-forget headers fetch (List-Unsubscribe + raw viewer). */
@@ -646,23 +667,62 @@ export const useMailStore = defineStore("mail", {
 
     /* ---- W1 organize (Round 3): mark-as-read on open ---- */
 
-    /** Arm the delayed mark-as-read for a freshly opened record. Failures
-     *  degrade silently (the entry just stays unread). The per-account
-     *  override wins over the global switch (Settings → Accounts). */
-    scheduleMarkRead(id: string) {
+    /** The optimistic read-flip (second edition): the opened row READS as
+     *  read the moment it opens — the perceived-speed win. All gates
+     *  (actions visible, actually unread, not a draft, per-account
+     *  mark-on-open pref) are checked synchronously; the WRITE still waits
+     *  for the dwell delay in scheduleMarkRead. Every exit path rolls the
+     *  flip back honestly — a row never stays visually read that the
+     *  backend did not accept. */
+    armReadFlip(id: string) {
       const settings = useSettingsStore();
-      if (!this.actionsVisible) return;
+      const accounts = useAccountsStore();
       const summary = this.messages.find((m) => m.id === id);
       if (!summary || summary.read) return;
-      const accounts = useAccountsStore();
+      if (!this.actionsVisible) return;
+      if (accounts.folderByPath(summary.folderPath)?.kind === "drafts") return;
       if (!settings.markReadOnOpenFor(accounts.accountOfFolder(summary.folderPath))) return;
-      this.markReadTimer = setTimeout(() => {
+      this.markReadFlipped = this.rowsById(id).filter((row) => !row.read);
+      for (const row of this.markReadFlipped) row.read = true;
+    },
+
+    /** Arm the delayed mark-as-read write for the opened record. If the
+     *  optimistic flip hasn't happened yet (this is the only entry point —
+     *  the unit-tested seam), it flips here under the same gates. The addon
+     *  is stateless — "accepted" is not durability; the next folder refresh
+     *  reconciles. A refused write rolls the flip back silently (the entry
+     *  returns to unread; the honest state wins). */
+    scheduleMarkRead(id: string) {
+      if (!this.actionsVisible || this.markReadFlipped.length === 0) this.armReadFlip(id);
+      if (!this.actionsVisible || this.markReadFlipped.length === 0) return;
+      this.markReadTimer = setTimeout(async () => {
         this.markReadTimer = null;
-        // Still on the same record, and still unread?
-        if (this.selectedId !== id) return;
+        const rows = this.markReadFlipped;
+        this.markReadFlipped = [];
         const current = this.messages.find((m) => m.id === id) ?? this.selectedSummary;
-        if (!current || current.read) return;
-        void this.setRead([{ id: current.id, folderPath: current.folderPath }], true, { silent: true });
+        if (!current) {
+          for (const row of rows) row.read = false;
+          return;
+        }
+        // NOTE: current.read is true by now — that is OUR OWN optimistic
+        // flip, not a reason to skip the write. (cancelMarkRead is the path
+        // that undoes a flip whose open was abandoned; reaching a fired
+        // timer means the open held.)
+        const backend = getBackend();
+        if (typeof backend.updateMessages !== "function") {
+          for (const row of rows) row.read = false;
+          return;
+        }
+        try {
+          const result = await backend.updateMessages([{ id: current.id, folderPath: current.folderPath }], { read: true });
+          if (result.notFound.length > 0) {
+            // gone or moved between open and write — un-flip honestly
+            for (const row of rows) row.read = false;
+          }
+          void useAccountsStore().refreshUnread();
+        } catch {
+          for (const row of rows) row.read = false;
+        }
       }, MARK_READ_DELAY_MS);
     },
 
@@ -670,6 +730,11 @@ export const useMailStore = defineStore("mail", {
       if (this.markReadTimer) {
         clearTimeout(this.markReadTimer);
         this.markReadTimer = null;
+      }
+      // an abandoned open un-flips — the write never happened
+      if (this.markReadFlipped.length > 0) {
+        for (const row of this.markReadFlipped) row.read = false;
+        this.markReadFlipped = [];
       }
     },
 

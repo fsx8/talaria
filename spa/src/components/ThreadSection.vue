@@ -7,8 +7,9 @@ import DOMPurify from "dompurify";
 import { marked } from "marked";
 import { computed, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import InitialAvatar from "./ui/InitialAvatar.vue";
 import MoveMenu from "./MoveMenu.vue";
-import { byteSize, clockTime, dayMonthFormat, initials, parseAddress } from "../composables/format";
+import { byteSize, clockTime, dayMonthFormat, parseAddress } from "../composables/format";
 import type { MessageDetail } from "../api/types";
 import type { MessageRef } from "../api/backend-interface";
 import { useDelayedFlag } from "../composables/pending";
@@ -185,26 +186,32 @@ function listStamp(iso: string): string {
       <li
         v-for="entry in mail.thread"
         :key="entry.summary.id"
-        class="group/entry relative rounded-field"
-        :class="entry.isCurrent ? 'border border-primary/40 bg-base-200' : 'border border-transparent'"
+        class="group/entry relative rounded-field transition-colors"
+        :class="entry.isCurrent ? 'border border-primary/30 bg-primary/5' : 'border border-transparent hover:bg-base-300/40'"
       >
-        <!-- entry line -->
+        <!-- entry line: avatar · sender (— subject when it differs) ·
+             snippet · clip · unread · stamp -->
         <button
           class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left"
-          :class="entry.isCurrent ? '' : 'hover:bg-base-300/50'"
+          :class="entry.isCurrent ? '' : ''"
           :aria-expanded="isOpen(entry.summary.id)"
           @click="entry.isCurrent ? undefined : toggle(entry.summary.id)"
         >
-          <span
-            class="flex h-5 w-5 flex-none items-center justify-center rounded-full bg-base-300 text-[9px] font-bold text-base-content/70"
-            aria-hidden="true"
-          >
-            {{ initials(parseAddress(entry.summary.author).name) }}
-          </span>
-          <span class="min-w-0 flex-1 line-clamp-1 text-[12.5px]" :class="entry.isCurrent ? 'font-semibold' : 'text-base-content/70'">
-            {{ parseAddress(entry.summary.author).name }}
-            <span v-if="!entry.isCurrent && entry.summary.subject !== mail.selectedDetail?.subject" class="text-base-content/65">
-              — {{ entry.summary.subject }}
+          <InitialAvatar
+            :name="parseAddress(entry.summary.author).name"
+            size="xs"
+            :hue="entry.isCurrent ? 0 : 1"
+          />
+          <span class="min-w-0 flex-1">
+            <span class="block truncate text-[13px]" :class="entry.isCurrent ? 'font-semibold' : entry.summary.read ? 'text-base-content/70' : 'font-medium'">
+              {{ parseAddress(entry.summary.author).name }}
+              <span v-if="!entry.isCurrent && entry.summary.subject !== mail.selectedDetail?.subject" class="text-base-content/65">
+                — {{ entry.summary.subject }}
+              </span>
+            </span>
+            <!-- the snippet line: what the entry says, when folded -->
+            <span v-if="!entry.isCurrent && !isOpen(entry.summary.id)" class="block truncate text-[12px] leading-snug text-base-content/65">
+              {{ entry.summary.preview || entry.summary.recipients }}
             </span>
           </span>
           <span v-if="entry.detail && entry.detail.attachments.length > 0" class="flex flex-none items-center gap-1">
@@ -219,7 +226,7 @@ function listStamp(iso: string): string {
             :size="12"
             class="flex-none text-base-content/55"
           />
-          <span v-if="entry.isCurrent" class="agate flex-none text-primary">this record</span>
+          <span v-if="entry.isCurrent" class="agate flex-none text-primary">this message</span>
         </button>
 
         <!-- WP 2.6: the per-row quiet actions (hover/focus overlay, over the

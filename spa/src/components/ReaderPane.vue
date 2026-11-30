@@ -5,12 +5,12 @@
 
 import { marked } from "marked";
 import { computed, nextTick, ref, watch } from "vue";
-import AccountIcon from "./AccountIcon.vue";
+import InitialAvatar from "./ui/InitialAvatar.vue";
 import IconGlyph from "./IconGlyph.vue";
 import MoveMenu from "./MoveMenu.vue";
 import TagPicker from "./TagPicker.vue";
 import ThreadSection from "./ThreadSection.vue";
-import { byteSize, fullDate, groupCount, initials, parseAddress, selfRecipientKind } from "../composables/format";
+import { byteSize, fullDate, groupCount, parseAddress, selfRecipientKind } from "../composables/format";
 import { vDismiss } from "../composables/dismiss";
 import type { AttachmentInfo, MessageRef } from "../api";
 import { getBackend } from "../api";
@@ -676,13 +676,26 @@ function fromMore(action: () => void) {
 
 <template>
   <section class="flex min-h-0 min-w-0 flex-1" aria-label="Message reader">
-    <!-- nothing selected -->
-    <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center">
-      <IconGlyph name="book" :size="28" class="text-base-content/55" />
-      <p class="text-[13px] font-semibold">Choose an entry from the register</p>
-      <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
-        The record sheet opens here — headers, delivery seals and attachments included.
-      </p>
+    <!-- nothing selected: a ghost toolbar keeps the pane's geometry (the
+         real toolbar row below is the same height — opening a message
+         never reflows the pane) over one honest line -->
+    <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col">
+      <div
+        class="flex min-h-[52px] flex-none items-center gap-1 border-b border-base-300 px-5 pt-3 pb-2 opacity-40 select-none md:px-7"
+        aria-hidden="true"
+      >
+        <span
+          v-for="i in 10"
+          :key="i"
+          class="h-7 w-7 flex-none rounded-[0.625rem] bg-base-300/60"
+          :class="i === 3 || i === 9 ? 'ml-3' : ''"
+        />
+      </div>
+      <EmptyState class="flex-1" title="Select a message to read" hint="Headers, delivery checks and attachments included.">
+        <template #icon>
+          <IconGlyph name="book" :size="28" />
+        </template>
+      </EmptyState>
     </div>
 
     <!-- loading (delayed: earned only past the 300 ms window) -->
@@ -821,26 +834,28 @@ function fromMore(action: () => void) {
             </button>
           </template>
 
-          <!-- review #3: the phone ⋯ menu — the whole secondary set, one
-               honest label per row -->
+          <!-- review #3: the ⋯ kebab — the secondary set, one honest label
+               per row. The phone-only rows hide at md (their controls are
+               inline on the desktop toolbar); export/source/print serve
+               every width. -->
           <details
             v-if="(mail.actionsVisible || canCompose || canExport) && !isDraftRecord"
             ref="moreMenu"
             v-dismiss
-            class="dropdown dropdown-end md:hidden"
+            class="dropdown dropdown-end"
           >
             <summary
               class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px]"
               aria-label="More actions"
               title="More actions"
             >
-              <IconGlyph name="menu" :size="14" />
+              <IconGlyph name="dots" :size="15" />
             </summary>
             <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="More record actions">
               <button
                 v-if="mail.actionsVisible"
                 type="button"
-                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60 md:hidden"
                 role="menuitem"
                 @click.prevent="fromMore(toggleRead)"
               >
@@ -850,7 +865,7 @@ function fromMore(action: () => void) {
               <button
                 v-if="mail.actionsVisible"
                 type="button"
-                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60 md:hidden"
                 role="menuitem"
                 @click.prevent="fromMore(toggleFlag)"
               >
@@ -860,7 +875,7 @@ function fromMore(action: () => void) {
               <button
                 v-if="canCompose"
                 type="button"
-                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60 md:hidden"
                 role="menuitem"
                 @click.prevent="fromMore(() => compose.openReply(true))"
               >
@@ -870,7 +885,7 @@ function fromMore(action: () => void) {
               <button
                 v-if="mail.actionsVisible"
                 type="button"
-                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60 md:hidden"
                 role="menuitem"
                 @click.prevent="fromMore(() => mail.archiveItems(currentRef))"
               >
@@ -909,35 +924,8 @@ function fromMore(action: () => void) {
             </div>
           </details>
 
-          <!-- Stage 2: export + source + print (desktop inline set) -->
-          <span v-if="canExport" class="mx-1 hidden h-5 w-px flex-none bg-base-300 md:block" aria-hidden="true" />
-          <button
-            v-if="canExport"
-            class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
-            title="Export as .eml — the raw message with every header and attachment"
-            aria-label="Export as .eml"
-            :disabled="exporting"
-            @click="exportEml"
-          >
-            <IconGlyph name="download" :size="14" />
-          </button>
-          <button
-            v-if="canExport"
-            class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
-            title="Read the exact RFC 2822 source in-app"
-            aria-label="View message source"
-            @click="openSource"
-          >
-            <IconGlyph name="code" :size="14" />
-          </button>
-          <button
-            class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] md:inline-flex"
-            title="Print this record"
-            aria-label="Print this record"
-            @click="printSheet"
-          >
-            <IconGlyph name="print" :size="14" />
-          </button>
+          <!-- Stage 2: export + source + print live in the kebab (the
+               desktop inline trio retired with the regroup) -->
         </div>
 
         <!-- subject + counter (review #3: the counter reads as part of the
@@ -953,42 +941,32 @@ function fromMore(action: () => void) {
           Draft — open it again from the register (or press O) to keep writing in the composer.
         </p>
 
-        <div class="mt-4 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1">
-          <span class="w-10 text-right agate">From</span>
-          <span class="flex min-w-0 items-center gap-2">
-            <AccountIcon v-if="readerAccount" :account="readerAccount" :size="14" class="flex-none" />
-            <span
-              class="flex h-6 w-6 flex-none items-center justify-center rounded-full text-[10.5px] font-bold"
-              :style="{ background: `color-mix(in oklab, var(--acct-${accountColor}) 18%, var(--color-base-100))`, color: `var(--acct-${accountColor})` }"
-              aria-hidden="true"
-            >
-              {{ initials(sender.name) }}
-            </span>
-            <span class="truncate text-[13px] font-semibold">{{ sender.name }}</span>
-            <span v-if="sender.email !== sender.name" class="truncate text-[12px] text-base-content/65">{{ sender.email }}</span>
+        <!-- second edition: the meta line — avatar + sender + recipients +
+             time. The account hue rides the avatar (tooltip names it);
+             details live in the seals/headers disclosures below. -->
+        <div class="mt-4 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <span
+            class="flex flex-none items-center"
+            :title="readerAccount ? `Account: ${settings.accountLabel(readerAccount)}` : undefined"
+          >
+            <InitialAvatar :name="sender.name" :hue="accountColor" size="md" />
           </span>
-
-          <span class="w-10 text-right agate">To</span>
-          <span class="flex min-w-0 items-center gap-2">
-            <span class="truncate text-[12.5px] text-base-content/70" :title="mail.selectedDetail.recipients">{{ recipients }}</span>
-            <!-- WP 2.9 as amended (review #21): only "Cc me" badges -->
-            <span
-              v-if="selfCc"
-              class="badge badge-ghost badge-sm agate flex-none !font-normal"
-              title="Your address is on the Cc line"
-            >
-              Cc me
-            </span>
+          <span class="truncate text-[14px] font-semibold">{{ sender.name }}</span>
+          <span v-if="sender.email !== sender.name" class="truncate text-[12.5px] text-base-content/65">{{ sender.email }}</span>
+          <span class="min-w-0 truncate text-[12.5px] text-base-content/70" :title="mail.selectedDetail.recipients">to {{ recipients }}</span>
+          <span
+            v-if="selfCc"
+            class="badge badge-ghost badge-sm agate flex-none !font-normal"
+            title="Your address is on the Cc line"
+          >
+            Cc me
           </span>
-
-          <template v-if="mail.selectedDetail.ccList">
-            <span class="w-10 text-right agate">Cc</span>
-            <span class="truncate text-[12.5px] text-base-content/70" :title="mail.selectedDetail.ccList">{{ mail.selectedDetail.ccList }}</span>
-          </template>
-
-          <span class="w-10 text-right agate">Filed</span>
-          <span class="text-[12.5px] tabular text-base-content/70">{{ fullDate(mail.selectedDetail.date) }}</span>
+          <time class="agate ml-auto flex-none tabular whitespace-nowrap" :datetime="mail.selectedDetail.date">{{ fullDate(mail.selectedDetail.date) }}</time>
         </div>
+
+        <p v-if="mail.selectedDetail.ccList" class="agate mt-1 truncate text-base-content/70">
+          Cc {{ mail.selectedDetail.ccList }}
+        </p>
 
         <!-- WP 2.2: the List-Unsubscribe routes (agate line under the meta
              grid; the mailto route prefills a DRAFT — never a send) -->
@@ -1077,10 +1055,10 @@ function fromMore(action: () => void) {
              load — the copy says so). -->
         <div
           v-if="blockedImageCount > 0"
-          class="mb-3 flex flex-wrap items-center gap-2 rounded-field border border-base-300 bg-base-200 px-3 py-2 print:hidden"
+          class="mb-3 flex flex-wrap items-center gap-2 rounded-field border border-warning/40 bg-warning/10 px-3 py-2 print:hidden"
         >
-          <IconGlyph name="image-off" :size="15" class="text-base-content/55" />
-          <span class="min-w-0 flex-1 text-[12.5px] text-base-content/70">
+          <IconGlyph name="image-off" :size="15" class="flex-none text-warning" />
+          <span class="min-w-0 flex-1 text-[12.5px] text-base-content/80">
             {{ blockedImageCount }} remote {{ blockedImageCount === 1 ? "image" : "images" }} blocked — senders can track opens.
           </span>
           <button class="btn btn-outline btn-xs flex-none" @click="allowImages">
@@ -1137,15 +1115,16 @@ function fromMore(action: () => void) {
               {{ saveAllBusy ? "Saving…" : "Save all" }}
             </button>
           </div>
-          <ul class="mt-2 space-y-1">
+          <ul class="mt-2 flex flex-wrap items-start gap-1.5">
             <li
               v-for="attachment in mail.selectedDetail.attachments"
               :key="attachment.part ?? attachment.name"
+              class="w-fit max-w-full"
             >
               <!-- WP 2.7: the read-only .ics invite card -->
               <div
                 v-if="(attachment.contentType ?? '').toLowerCase() === 'text/calendar' && icsSummaries.get(attachment.name)"
-                class="rounded-field border border-base-300 bg-base-200 px-3 py-2"
+                class="w-max min-w-[300px] max-w-full rounded-field border border-base-300 bg-base-200 px-3 py-2"
               >
                 <div class="flex items-center gap-2">
                   <IconGlyph name="calendar" :size="15" class="flex-none text-base-content/70" />
@@ -1180,12 +1159,12 @@ function fromMore(action: () => void) {
                 <p class="agate mt-0.5 text-base-content/65">Import into Thunderbird to respond.</p>
               </div>
 
-              <!-- generic attachment row -->
-              <div v-else class="group flex items-center gap-2 text-[12.5px]">
-                <IconGlyph name="paperclip" :size="13" class="text-base-content/55" />
-                <span class="truncate font-medium">{{ attachment.name }}</span>
+              <!-- generic attachment chip: glyph + name + size, actions on
+                   hover/focus (the chip voice, not a table row) -->
+              <div v-else class="group flex w-fit max-w-full items-center gap-2 rounded-field border border-base-300 bg-base-200 px-2.5 py-1.5 text-[12.5px] transition-colors hover:bg-base-300/50">
+                <IconGlyph name="paperclip" :size="13" class="flex-none text-base-content/55" />
+                <span class="min-w-0 truncate font-medium">{{ attachment.name }}</span>
                 <span class="agate flex-none">{{ byteSize(attachment.size) }}</span>
-                <span v-if="attachment.contentType" class="agate flex-none hidden md:inline">{{ attachment.contentType }}</span>
                 <span class="ml-auto flex flex-none items-center gap-0.5 print:hidden">
                   <button
                     v-if="canDownload && isPreviewable(attachment)"

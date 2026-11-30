@@ -289,6 +289,23 @@ function toggleFlag() {
   if (!props.summary) return;
   mail.setFlagged([{ id: props.summary.id, folderPath: props.summary.folderPath }], !props.summary.flagged);
 }
+
+/* ---- Second edition: prefetch on intent. A desktop hover/focus dwell of
+ *  250 ms fires the detail fetch into the mail store's cache, so opening
+ *  the row is instant (the reader shows the skeleton only when the answer
+ *  genuinely outran the pointer). Never on touch — no hover there. ---- */
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+
+function queuePrefetch(event: PointerEvent | FocusEvent) {
+  if (!props.summary || ui.isPhone) return;
+  if ("pointerType" in event && event.pointerType === "touch") return;
+  if (prefetchTimer) clearTimeout(prefetchTimer);
+  const row = { id: props.summary.id, folderPath: props.summary.folderPath };
+  prefetchTimer = setTimeout(() => {
+    prefetchTimer = null;
+    void mail.prefetch(row);
+  }, 250);
+}
 </script>
 
 <template>
@@ -359,6 +376,8 @@ function toggleFlag() {
       @contextmenu.prevent="onContextmenu"
       @keydown="onRowKeydown"
       @dragstart="onDragstart"
+      @pointerenter="queuePrefetch"
+      @focus="queuePrefetch"
       @touchstart.passive="onTouchStart"
       @touchend.passive="onTouchEnd()"
       @touchmove.passive="onTouchMove"

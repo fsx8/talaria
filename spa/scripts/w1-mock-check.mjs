@@ -164,10 +164,12 @@ const batchButtonsInsidePane = (p) =>
   const { ctx, p } = await newPage(1366, 768);
   await clickMailRow(p);
   result.steps.toolbar1366 = await p.evaluate(() => {
-    // review #3: the counter left the toolbar for the subject block
+    // review #3: the counter left the toolbar for the subject block;
+    // second edition: Print lives in the More-actions kebab (a summary's
+    // next element sibling chain), so the viewport check reads the kebab
     const counter = [...document.querySelectorAll("article.record-sheet span")].find((s) => /of \d+ shown/.test(s.textContent ?? ""));
     const toolbar = document.querySelector("article .flex.flex-wrap.items-center.gap-1");
-    const printBtn = toolbar?.querySelector('button[aria-label="Print this record"]');
+    const printBtn = toolbar?.querySelector('summary[aria-label="More actions"]');
     const cr = counter?.getBoundingClientRect();
     const pr = printBtn?.getBoundingClientRect();
     return {
