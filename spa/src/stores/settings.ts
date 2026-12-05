@@ -88,6 +88,16 @@ export interface SettingsSnapshot {
    *  connections). Default OFF — bodies persist in the browser profile's
    *  disk storage (README + Settings privacy notice). */
   offlineBodyCache: boolean;
+  /** Rail sections currently collapsed (device-local UI state; the ids:
+   *  folders, virtual, searches, agenda). Default is expanded — the
+   *  persisted array fills in as the user collapses sections. */
+  railCollapsedSections: string[];
+  /** Rail feature toggles (owner decision, default OFF): the Thunderbird
+   *  virtual-folder section and the docked agenda widget render in the
+   *  rail only while their switch is on. The Searches section and the
+   *  account list are core and always render. */
+  showRailVirtual: boolean;
+  showRailAgenda: boolean;
   /** Per-account overrides, keyed by the backend's account id. Unknown
    *  ids are harmless (they override nothing); the load validator drops
    *  unusable entries and clamps hues. */
@@ -113,6 +123,9 @@ const DEFAULTS: SettingsSnapshot = {
   readerTextScale: "m",
   richPush: false,
   offlineBodyCache: false,
+  railCollapsedSections: [],
+  showRailVirtual: false,
+  showRailAgenda: false,
   accounts: {},
 };
 
@@ -217,6 +230,11 @@ function load(): SettingsSnapshot {
           parsed.offlineBodyCache === undefined
             ? DEFAULTS.offlineBodyCache
             : parsed.offlineBodyCache === true,
+        railCollapsedSections: Array.isArray(parsed.railCollapsedSections)
+          ? parsed.railCollapsedSections.filter((s): s is string => typeof s === "string")
+          : DEFAULTS.railCollapsedSections,
+        showRailVirtual: parsed.showRailVirtual === undefined ? DEFAULTS.showRailVirtual : parsed.showRailVirtual === true,
+        showRailAgenda: parsed.showRailAgenda === undefined ? DEFAULTS.showRailAgenda : parsed.showRailAgenda === true,
         accounts: normalizeAccountOverrides(parsed.accounts),
       };
     }
@@ -327,6 +345,9 @@ export const useSettingsStore = defineStore("settings", {
         readerTextScale: this.readerTextScale,
         richPush: this.richPush,
         offlineBodyCache: this.offlineBodyCache,
+        railCollapsedSections: [...this.railCollapsedSections],
+        showRailVirtual: this.showRailVirtual,
+        showRailAgenda: this.showRailAgenda,
         // Deep-copy each entry — callers mutating a snapshot must never
         // alias live state.
         accounts: Object.fromEntries(
@@ -406,6 +427,32 @@ export const useSettingsStore = defineStore("settings", {
       this.offlineBodyCache = on;
       persist(this.snapshot());
       if (!on) void purgeMessageCache();
+    },
+
+    /** Rail section collapse (device-local): toggling one section never
+     *  touches the others; the array holds the collapsed ids only. */
+    setRailSectionCollapsed(section: string, collapsed: boolean) {
+      const next = new Set(this.railCollapsedSections);
+      if (collapsed) next.add(section);
+      else next.delete(section);
+      if (next.size === this.railCollapsedSections.length && [...next].every((s) => this.railCollapsedSections.includes(s))) return;
+      this.railCollapsedSections = [...next];
+      persist(this.snapshot());
+    },
+
+    isRailSectionCollapsed(section: string): boolean {
+      return this.railCollapsedSections.includes(section);
+    },
+
+    /** Rail feature toggles (default OFF — the sections render only when on). */
+    setShowRailVirtual(on: boolean) {
+      this.showRailVirtual = on;
+      persist(this.snapshot());
+    },
+
+    setShowRailAgenda(on: boolean) {
+      this.showRailAgenda = on;
+      persist(this.snapshot());
     },
 
     /** WP 4.3: the opt-in push enrichment. When a subscription exists, the

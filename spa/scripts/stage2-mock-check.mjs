@@ -425,8 +425,21 @@ result.steps.icsSummary = await page.$$eval("article.record-sheet h3 + .rounded-
 );
 await page.keyboard.press("Escape");
 
-/* ---- Tier 1 WP 3.2: the Thunderbird virtual folders ---- */
+/* ---- Tier 1 WP 3.2: the Thunderbird virtual folders ----
+ * Item A (rail feature toggles, default OFF): the section is ABSENT until
+ * the Settings → Appearance → Rail switch turns it on — assert the honest
+ * off state, flip the toggle through the UI, then run the section checks. */
 await page.goto(BASE, { waitUntil: "domcontentloaded" });
+await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
+await page.waitForTimeout(900);
+result.steps.virtualSectionDefaultOff = !(await page.isVisible("aside >> text=Virtual folders"));
+await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
+await page.waitForTimeout(800);
+await page.click('[data-testid="appearance-group"] summary');
+await page.waitForSelector('[data-testid="rail-virtual-toggle"]', { timeout: 5_000 });
+await page.click('[data-testid="rail-virtual-toggle"]');
+await page.waitForTimeout(300);
+await page.locator("aside [role=tab]:has-text('Register')").click();
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(900);
 result.steps.virtualSection = await page.isVisible("aside >> text=Virtual folders");
@@ -618,6 +631,7 @@ finish("stage2-mock-check", result, {
     "2.15.headBeforeRun",
     "2.15.headAfterRun",
     "4.4.unscopedRows",
+    "virtualSectionDefaultOff",
   ],
 });
 await browser.close();

@@ -283,14 +283,22 @@ export const useAccountsStore = defineStore("accounts", {
 
     /** Components close the rail drawer (ui store) alongside these. */
     async selectAccount(id: string) {
-      if (this.selectedAccountId === id) return;
+      // Scope-switch fix (owner report, mock-verified 2026-12-05): the boot
+      // walk auto-assigns `selectedAccountId` (account 1) for the folder
+      // tree while the register stays on All mail — the old
+      // `selectedAccountId === id` early-return made a click on that row
+      // dead-end on "All mail" with the row already marked current. Guard
+      // on the SCOPE instead: skip only when this account's INBOX is
+      // already the register's scope.
+      const inbox = this.inboxOfAccount(id);
+      const inboxPath = inbox?.path ?? null;
+      if (this.selectedAccountId === id && this.scopeFolder === inboxPath) return;
       this.selectedAccountId = id;
       // Item 1: an account's DEFAULT view is its inbox — the register
       // scopes there (All mail stays reachable as its own row). The URL
       // follows: the scope rides the /f/<token> folder route, so a
       // reload restores account + inbox exactly.
-      const inbox = this.inboxOfAccount(id);
-      this.scopeFolder = inbox ? inbox.path : null;
+      this.scopeFolder = inboxPath;
       useUiStore().syncRoute("push", { messageId: undefined, viaMessage: undefined });
       await useMailStore().refresh();
     },

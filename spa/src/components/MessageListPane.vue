@@ -135,9 +135,19 @@ const virtualizer = useVirtualizer(
 const virtualItems = computed(() => virtualizer.value.getVirtualItems());
 const totalHeight = computed(() => virtualizer.value.getTotalSize());
 
+/* ---- Mailflare parity (uplift item E): the active row stays in view. ----
+ * Every selection change (keyboard j/k, a click, a scope arrival) scrolls
+ * only when the row is genuinely out of view — scrolling on a plain click
+ * would fight the user's own scroll. Keyboard walks additionally move DOM
+ * focus onto the row, so Shift-tabbing and screen-cursor reading follow
+ * the selection instead of drifting behind it. */
+
+/** How far a row may sit from the viewport edge before walking scrolls. */
+const EDGE_PAD = 1;
+
 watch(
   () => mail.selectedIndex,
-  (index) => {
+  async (index, previous) => {
     if (index < 0) return;
     const rowIndex = rowIndexOfMessage(index);
     if (rowIndex < 0) return;
@@ -145,9 +155,16 @@ watch(
     if (items.length === 0) return;
     const first = items[0]!.index;
     const last = items[items.length - 1]!.index;
-    if (rowIndex < first + 1 || rowIndex > last - 1) {
+    if (rowIndex < first + EDGE_PAD || rowIndex > last - EDGE_PAD) {
       virtualizer.value.scrollToIndex(rowIndex, { align: "auto" });
     }
+    // Keyboard-driven walks carry focus with the selection (the w1 pin:
+    // focus follows selection). Pointer clicks keep their own focus.
+    const walkedByKeyboard = previous !== undefined && previous >= 0 && mail.selectedIndex === index;
+    if (!walkedByKeyboard) return;
+    await nextTick();
+    const row = scrollRef.value?.querySelector(`[data-row-id="${mail.selectedId}"]`);
+    (row as HTMLElement | null)?.focus({ preventScroll: true });
   },
 );
 

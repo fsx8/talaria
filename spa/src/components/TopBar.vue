@@ -12,12 +12,14 @@ import SearchOperatorHelp from "./SearchOperatorHelp.vue";
 import ThemeMenu from "./ThemeMenu.vue";
 import { clockTime, groupCount, listDate, senderName } from "../composables/format";
 import { getBackend } from "../api";
+import { connectionStatusLine, useConnectionHealth } from "../composables/connectionHealth";
 import { useDelayedFlag } from "../composables/pending";
 import { useAccountsStore } from "../stores/accounts";
 import { useComposeStore } from "../stores/compose";
 import { loadRecentDigest, trackLastVisit } from "../stores/boot";
 import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
+import { useConnectionStore } from "../stores/connection";
 import { useUiStore } from "../stores/ui";
 import type { MessageSummary } from "../api/types";
 
@@ -26,6 +28,17 @@ const mail = useMailStore();
 const accounts = useAccountsStore();
 const compose = useComposeStore();
 const searches = useSearchesStore();
+const connection = useConnectionStore();
+
+/* The shared health probe (composables/connectionHealth.ts): the status
+ * chip here and anything else read the same module-level answer. The
+ * probe's first fire lives in SidebarPane's mount (the rail is the boot
+ * surface); a click on the chip re-runs it. */
+const { health, checking: healthChecking, checkHealth } = useConnectionHealth();
+
+/** The compact status line — exact copy parity with the old rail footer
+ *  (session-expired and stale-read states included). */
+const statusLine = computed(() => connectionStatusLine(connection, health.value));
 
 /* ---- WP 2.14: the search suggestions (combobox behavior on both the
  *  desktop and the phone input; the two rows never render together, so one
@@ -235,7 +248,6 @@ function openDigestRow(row: MessageSummary) {
 }
 
 const searchInput = ref<HTMLInputElement | null>(null);
-const today = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" }).format(new Date());
 
 /** Live unread: the locally reconciled rail tally. Read/flag toggles and
  *  folder refreshes land here immediately (applyPatch → refreshUnread), so
@@ -405,17 +417,20 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
       </div>
 
       <!-- Full text: the body-search mode toggle (kept beside the search —
-           it changes what the query means, stage2 pins the interaction) -->
+           it changes what the query means, stage2 pins the interaction).
+           Item C: icon-only; the title text keeps the pinned "Full text"
+           stem, aria-label names it, .touch-target keeps the hit floor. -->
       <button
         type="button"
-        class="btn btn-ghost btn-sm hidden h-9 flex-none rounded-full px-3 text-[12.5px] md:inline-flex"
-        :class="mail.bodySearch ? 'bg-primary/10 !text-current font-semibold' : 'text-base-content/70'"
+        class="btn btn-ghost btn-sm hidden h-9 w-9 flex-none rounded-full p-0 md:inline-flex touch-target"
+        :class="mail.bodySearch ? 'bg-primary/10 !text-current' : 'text-base-content/70'"
         :aria-pressed="mail.bodySearch"
+        :aria-label="'Full text'"
         :disabled="!mail.searchText"
         title="Full text — searches bodies via the index; slower. Needs a search term."
         @click="mail.toggleBodySearch()"
       >
-        Full text
+        <IconGlyph name="file-text" :size="16" />
       </button>
       <SaveSearchControl />
       <SearchOperatorHelp />
@@ -424,14 +439,40 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
            stays above md — on phones the arrival toast carries the news
            and the bar must never clip the theme control. -->
       <div class="ml-auto flex min-w-0 flex-none items-center gap-1.5 md:gap-2">
-        <span class="agate hidden xl:inline">{{ today }}</span>
-        <!-- WP 6.1: the posture legend (the one chip; hint carries the truth) -->
+        <!-- item C: the connection status chip (moved up from the rail
+             footer) — dot + line + the re-check control, exact copy parity.
+             Before the folio so the tally pill stays at the visual end of
+             the cluster. On phones the line truncates to the dot. -->
         <span
-          class="badge badge-ghost badge-sm agate hidden gap-1 !font-normal md:inline-flex"
+          class="flex min-w-0 flex-none items-center gap-1.5 rounded-full border border-base-300 bg-base-100 px-2 py-1"
+          :title="statusLine.label"
+        >
+          <span
+            class="status flex-none"
+            :class="healthChecking ? 'status-neutral' : statusLine.ok ? 'status-success' : 'status-error'"
+            aria-hidden="true"
+          />
+          <span class="agate hidden max-w-[16ch] truncate lg:inline">{{ statusLine.label }}</span>
+          <span class="sr-only">{{ statusLine.label }}</span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs btn-circle flex-none touch-target [--hit-inset:-6px]"
+            :aria-label="healthChecking ? 'Checking backend' : 'Check backend status'"
+            :title="healthChecking ? 'Checking…' : 'Check status'"
+            @click="checkHealth"
+          >
+            <IconGlyph name="refresh" :size="12" :class="healthChecking ? 'animate-spin' : ''" />
+          </button>
+        </span>
+        <!-- WP 6.1: the posture legend — icon-only since the compaction
+             (item C); phase4 reads "drafts enabled" from the header's
+             textContent, which the sr-only span keeps in the DOM. -->
+        <span
+          class="badge badge-ghost badge-sm hidden gap-1 !font-normal md:inline-flex touch-target [--hit-inset:-6px]"
           :title="posture.hint"
         >
-          <IconGlyph :name="posture.icon" :size="12" />
-          {{ posture.label }}
+          <IconGlyph :name="posture.icon" :size="14" class="text-base-content/70" />
+          <span class="sr-only">{{ posture.label }}</span>
         </span>
         <!-- WP 1.9: the "new since last visit" slip -->
         <details v-if="digest.rows.length > 0" ref="digestMenu" v-dismiss class="dropdown dropdown-end">

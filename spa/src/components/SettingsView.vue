@@ -8,9 +8,10 @@ import AccountIcon from "./AccountIcon.vue";
 import IconGlyph from "./IconGlyph.vue";
 import ThemePicker from "./ThemePicker.vue";
 import { getBackend } from "../api";
-import type { CacheSnapshotInfo, FilterRule, HealthInfo } from "../api";
+import type { CacheSnapshotInfo, FilterRule } from "../api";
 import type { Account } from "../api/types";
 import { PICKABLE_PROVIDERS, PROVIDER_GLYPH, PROVIDER_NAMES, type ProviderId } from "../composables/providerIcon";
+import { useConnectionHealth } from "../composables/connectionHealth";
 import { useAccountsStore } from "../stores/accounts";
 import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
@@ -57,23 +58,6 @@ const activeSection = ref<string>("settings-appearance");
 function jumpToSection(id: string) {
   activeSection.value = id;
   document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-const health = ref<HealthInfo | null>(null);
-const healthChecking = ref(false);
-
-async function checkHealth() {
-  healthChecking.value = true;
-  try {
-    health.value = await getBackend().getHealth();
-  } catch (cause) {
-    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
-    health.value = { ok: false };
-  } finally {
-    healthChecking.value = false;
-    healthCheckedAt.value = Date.now();
-    tickHealthAge();
-  }
 }
 
 /* ---- WP 4.7: the answer-cache widget (feature-detected) ---- */
@@ -204,6 +188,18 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
 const healthCheckedAt = ref<number | null>(null);
 const healthAge = ref("");
 let healthAgeTimer: ReturnType<typeof setInterval> | null = null;
+
+/* The shared health probe (composables/connectionHealth.ts) — the header
+ * chip and the rail already read it; Diagnostics joins instead of polling
+ * a second time. `healthCheckedAt` stays local (the "checked N s ago" line). */
+const { health, checking: healthChecking, checkHealth: probeHealth } = useConnectionHealth();
+
+/** Diagnostics' own stamp: run the shared probe, then mark when it answered. */
+async function checkHealth() {
+  await probeHealth();
+  healthCheckedAt.value = Date.now();
+  tickHealthAge();
+}
 
 function tickHealthAge() {
   if (healthCheckedAt.value === null) {
@@ -474,6 +470,48 @@ const appearanceSummary = computed(
                   </span>
                 </label>
               </div>
+            </fieldset>
+
+            <hr class="border-base-300" />
+
+            <!-- Item A: the rail feature toggles (both DEFAULT OFF). When
+                 off, the virtual-folder section / the docked agenda widget
+                 do not render in the rail at all — the Searches section and
+                 the account list are core and stay. -->
+            <fieldset class="space-y-2" data-testid="rail-group">
+              <legend class="text-[12.5px] font-medium">Rail</legend>
+              <label
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
+              >
+                <span class="min-w-0">
+                  <span class="block text-[12.5px] font-medium">Virtual folders in the rail</span>
+                  <span class="agate block">Show the Thunderbird virtual folders (and the small create form) as a rail section below the folder tree. Off keeps them out of the rail entirely.</span>
+                </span>
+                <input
+                  class="toggle toggle-primary toggle-sm flex-none"
+                  type="checkbox"
+                  :checked="settings.showRailVirtual"
+                  :aria-label="settings.showRailVirtual ? 'Virtual folders are shown in the rail' : 'Virtual folders are hidden from the rail'"
+                  data-testid="rail-virtual-toggle"
+                  @change="settings.setShowRailVirtual(($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+              <label
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
+              >
+                <span class="min-w-0">
+                  <span class="block text-[12.5px] font-medium">Upcoming agenda in the rail</span>
+                  <span class="agate block">Dock the next seven days at the bottom of the rail. The Agenda page is always available from the view switcher regardless of this switch.</span>
+                </span>
+                <input
+                  class="toggle toggle-primary toggle-sm flex-none"
+                  type="checkbox"
+                  :checked="settings.showRailAgenda"
+                  :aria-label="settings.showRailAgenda ? 'The agenda is docked in the rail' : 'The agenda is not docked in the rail'"
+                  data-testid="rail-agenda-toggle"
+                  @change="settings.setShowRailAgenda(($event.target as HTMLInputElement).checked)"
+                />
+              </label>
             </fieldset>
 
             <hr class="border-base-300" />

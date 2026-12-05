@@ -5,13 +5,13 @@
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { getBackend } from "../api";
-import type { HealthInfo } from "../api";
 import type { Folder } from "../api/types";
 import AgendaWidget from "./AgendaWidget.vue";
 import InitialAvatar from "./ui/InitialAvatar.vue";
 import SectionHeading from "./ui/SectionHeading.vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import { groupCount } from "../composables/format";
+import { useConnectionHealth } from "../composables/connectionHealth";
 import { MOVABLE_KINDS } from "../composables/moveTargets";
 import { useDelayedFlag } from "../composables/pending";
 import { DISCARDED_KINDS, useAccountsStore } from "../stores/accounts";
@@ -20,7 +20,6 @@ import { useMailStore } from "../stores/mail";
 import { useSearchesStore } from "../stores/searches";
 import { useToastStore } from "../stores/toast";
 import { useSettingsStore } from "../stores/settings";
-import { isSessionExpiredError, useConnectionStore } from "../stores/connection";
 import { useUiStore, type ActiveView } from "../stores/ui";
 import type { MessageRef } from "../api";
 
@@ -39,29 +38,36 @@ const switcher: Array<{ view: ActiveView; icon: "book" | "people" | "calendar" |
   { view: "settings", icon: "gear", label: "Settings" },
 ];
 
-const health = ref<HealthInfo | null>(null);
-const healthChecking = ref(false);
+/* The shared health probe (composables/connectionHealth.ts): the status
+ * chip lives in the top bar now; this pane only triggers the first probe
+ * on mount and re-reads the shared module-level answer. */
+const { checkHealth } = useConnectionHealth();
+
+/* ---- Item A: collapsible rail sections. One id per section; the
+ * collapsed ids persist device-locally in the settings snapshot. Default:
+ * everything EXPANDED. The account list and the "All mail" scope row are
+ * the rail's core and never collapse. ---- */
+
+type RailSection = "folders" | "virtual" | "searches" | "agenda";
+
+function sectionCollapsed(id: RailSection): boolean {
+  return settings.isRailSectionCollapsed(id);
+}
+
+function toggleSection(id: RailSection) {
+  settings.setRailSectionCollapsed(id, !settings.isRailSectionCollapsed(id));
+}
+
+/** Rail feature toggles (Settings → Appearance → Rail, default OFF): the
+ *  virtual-folder section and the docked agenda render only when on. */
+const railVirtualVisible = computed(() => settings.showRailVirtual);
+const railAgendaVisible = computed(() => settings.showRailAgenda);
 
 /* The rail's boot pending state (delayed per the vocabulary): while the
  * accounts + folders walks run, the tree renders skeleton rows that mirror
  * its real rhythm — mark + line for accounts, indent + icon + line for
  * folders. A fast sidecar never flickers it. */
 const railPending = useDelayedFlag(() => accounts.loading && accounts.accounts.length === 0);
-
-async function checkHealth() {
-  healthChecking.value = true;
-  try {
-    health.value = await getBackend().getHealth();
-  } catch (cause) {
-    // An expired access session answers the health probe with the login
-    // page (outage 2026-11-28, layer 4) — name it instead of a generic
-    // "not connected".
-    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
-    health.value = { ok: false };
-  } finally {
-    healthChecking.value = false;
-  }
-}
 
 onMounted(() => {
   void accounts.load();
@@ -79,7 +85,6 @@ onBeforeUnmount(() => {
   document.removeEventListener("pointerdown", onDocumentPointerdown, true);
 });
 
-const connection = useConnectionStore();
 const folders = computed(() => accounts.visibleFolders);
 
 /** Review #10: the account's total entries — the same agate ink number a
@@ -372,19 +377,23 @@ function pressCancel() {
       </button>
 
       <!-- switcher: the four views — a segmented control, the active view
-           a raised surface pill -->
+           a raised surface pill. Second-edition compaction (item D): the
+           tabs are icon-only; the accessible name and the `:has-text` /
+           role-tab pins survive via aria-label + the sr-only label span. -->
       <div role="tablist" aria-label="Views" class="mb-2 grid w-full grid-cols-4 gap-0.5 rounded-full bg-base-300/40 p-1">
         <button
           v-for="entry in switcher"
           :key="entry.view"
           role="tab"
-          class="flex flex-col items-center gap-0.5 rounded-full px-1 py-1 text-[10.5px] leading-tight transition-colors"
+          class="flex items-center justify-center rounded-full py-1.5 transition-colors"
           :class="ui.activeView === entry.view ? 'bg-base-100 font-semibold text-base-content shadow-[0_1px_3px_var(--sheet-shadow)]' : 'text-base-content/65 hover:text-base-content'"
+          :aria-label="entry.label"
+          :title="entry.label"
           :aria-current="ui.activeView === entry.view ? 'page' : undefined"
           @click="ui.openView(entry.view)"
         >
-          <IconGlyph :name="entry.icon" :size="14" />
-          {{ entry.label }}
+          <IconGlyph :name="entry.icon" :size="16" />
+          <span class="sr-only">{{ entry.label }}</span>
         </button>
       </div>
 
@@ -447,12 +456,37 @@ function pressCancel() {
       </div>
     </div>
 
-    <!-- folders of the selected account (WP 3.3: collapsible tree, kind
-         icons, per-row create; WP 3.1: quiet per-row Sync-now). Item 3:
-         this area scrolls ON ITS OWN — very long lists never push the
-         searches/agenda/footer out of the rail. Item 2: classic order;
-         item 4: junk/trash are ordinary muted rows at the bottom. -->
-    <div v-if="folders.length" data-testid="folder-scroll" class="mb-2 mt-4 min-h-0 flex-1 overflow-y-auto overscroll-contain">
+    <!-- item A: the FOLDERS section — a collapsible rail section. The whole
+         header row is the hit area (a real button stretched over it, the
+         heading stays a heading outside the button); the tree inside
+         toggles visibility WITHOUT height animation (the virtualizer-
+         adjacent tree never animates height). -->
+    <div v-if="folders.length" class="mb-2 mt-4 flex min-h-0 flex-1 flex-col">
+      <div class="relative flex-none">
+        <SectionHeading tag="h2" class="pointer-events-none flex-1 py-1 pl-2 pr-8">Folders</SectionHeading>
+        <button
+          type="button"
+          class="absolute inset-0 flex items-center gap-1 rounded-field px-2 text-left transition-colors hover:bg-base-300/40"
+          :aria-expanded="!sectionCollapsed('folders')"
+          aria-controls="rail-folders-body"
+          :aria-label="sectionCollapsed('folders') ? 'Show folders section' : 'Hide folders section'"
+          :title="sectionCollapsed('folders') ? 'Show folders' : 'Hide folders'"
+          @click="toggleSection('folders')"
+        >
+          <IconGlyph
+            name="chevron-down"
+            :size="11"
+            class="flex-none text-base-content/55 transition-transform"
+            :class="sectionCollapsed('folders') ? '-rotate-90' : ''"
+          />
+        </button>
+      </div>
+      <div
+        v-show="!sectionCollapsed('folders')"
+        id="rail-folders-body"
+        data-testid="folder-scroll"
+        class="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      >
       <div
         v-for="folder in folders"
         :key="folder.path"
@@ -547,6 +581,7 @@ function pressCancel() {
           <IconGlyph name="close" :size="12" />
         </button>
       </div>
+      </div>
     </div>
 
     <!-- boot skeleton for the tree itself: indent + icon + line, the
@@ -573,27 +608,48 @@ function pressCancel() {
     <!-- item 3: the pinned below-sections — virtual folders, searches,
          agenda. Bounded to their own share of the rail with an internal
          scroll, so a long folder list above never pushes them (and the
-         footer) into the page scroll. -->
+         footer) into the page scroll. Item A: the virtual-folder section
+         renders only when its Settings toggle is on (default OFF) and is
+         collapsible like the others; Searches stays (core) but collapses
+         the same way. -->
     <div class="flex min-h-0 flex-none max-h-[45%] flex-col overflow-y-auto overscroll-contain" data-testid="rail-pinned">
       <!-- WP 3.2: the account's Thunderbird virtual folders (feature-detected;
-           click scopes the register, creation is the honest minimal template) -->
-      <div v-if="accounts.savedSearches.length || canCreateSavedSearch" class="mb-2 mt-1 flex-none px-2 pt-3">
-      <div class="flex items-center gap-1 px-2 pb-1">
-        <SectionHeading class="flex-1">Virtual folders</SectionHeading>
+           click scopes the register, creation is the honest minimal template).
+           Item A: opt-in via Settings → Appearance → Rail (default OFF). -->
+      <div v-if="railVirtualVisible && (accounts.savedSearches.length || canCreateSavedSearch)" class="mb-2 mt-1 flex-none px-2 pt-3">
+      <div class="relative">
+        <SectionHeading class="pointer-events-none flex-1 py-1 pl-2 pr-9">Virtual folders</SectionHeading>
+        <button
+          type="button"
+          class="absolute inset-0 z-10 flex items-center gap-1 rounded-field px-2 text-left transition-colors hover:bg-base-300/40"
+          :aria-expanded="!sectionCollapsed('virtual')"
+          aria-controls="rail-virtual-body"
+          :aria-label="sectionCollapsed('virtual') ? 'Show virtual folders section' : 'Hide virtual folders section'"
+          :title="sectionCollapsed('virtual') ? 'Show virtual folders' : 'Hide virtual folders'"
+          @click="toggleSection('virtual')"
+        >
+          <IconGlyph
+            name="chevron-down"
+            :size="11"
+            class="flex-none text-base-content/55 transition-transform"
+            :class="sectionCollapsed('virtual') ? '-rotate-90' : ''"
+          />
+        </button>
         <button
           v-if="canCreateSavedSearch"
           type="button"
-          class="btn btn-ghost btn-xs btn-circle"
+          class="btn btn-ghost btn-xs btn-circle absolute right-0 top-0.5 z-20"
           :aria-label="savedSearchForm ? 'Cancel new virtual folder' : 'New virtual folder over the scoped register'"
           :title="accounts.scopeFolder
             ? `New virtual folder — subject contains X over ${accounts.folderByPath(accounts.scopeFolder)?.name ?? 'the scoped folder'}`
             : 'Scope the register to a folder first, then create a virtual folder'"
           :disabled="savedSearchForm"
-          @click="savedSearchForm ? (savedSearchForm = false) : openSavedSearchForm()"
+          @click.stop="savedSearchForm ? (savedSearchForm = false) : openSavedSearchForm()"
         >
           <IconGlyph name="folder-plus" :size="12" />
         </button>
       </div>
+      <div v-show="!sectionCollapsed('virtual')" id="rail-virtual-body">
       <p class="agate mb-1 px-2 text-base-content/65">Created in Thunderbird</p>
       <div class="max-h-40 overflow-y-auto overscroll-contain">
         <button
@@ -651,15 +707,36 @@ function pressCancel() {
           </button>
         </div>
       </div>
+      </div>
     </div>
 
     <!-- saved searches (Stage 2): click re-runs; the ✕ is a real button
          (own tab stop, revealed on focus) — right-click / long-press still
          removes; hover-only controls have no keyboard, no touch. Item 3:
-         pinned below the scroll area; bounded on its own when long. -->
+         pinned below the scroll area; bounded on its own when long.
+         Item A: the header row is a collapse toggle; Searches is core and
+         stays visible by default. -->
     <div v-if="searches.sorted.length" class="mt-1 flex-none px-2 pt-3">
-      <div class="max-h-40 overflow-y-auto overscroll-contain" data-testid="searches-scroll">
-        <SectionHeading class="mb-1 px-2">Searches</SectionHeading>
+      <div class="relative">
+        <SectionHeading class="pointer-events-none flex-1 py-1 pl-2 pr-8">Searches</SectionHeading>
+        <button
+          type="button"
+          class="absolute inset-0 flex items-center gap-1 rounded-field px-2 text-left transition-colors hover:bg-base-300/40"
+          :aria-expanded="!sectionCollapsed('searches')"
+          aria-controls="rail-searches-body"
+          :aria-label="sectionCollapsed('searches') ? 'Show searches section' : 'Hide searches section'"
+          :title="sectionCollapsed('searches') ? 'Show searches' : 'Hide searches'"
+          @click="toggleSection('searches')"
+        >
+          <IconGlyph
+            name="chevron-down"
+            :size="11"
+            class="flex-none text-base-content/55 transition-transform"
+            :class="sectionCollapsed('searches') ? '-rotate-90' : ''"
+          />
+        </button>
+      </div>
+      <div v-show="!sectionCollapsed('searches')" id="rail-searches-body" class="max-h-40 overflow-y-auto overscroll-contain" data-testid="searches-scroll">
         <div
           v-for="entry in searches.sorted"
           :key="entry.id"
@@ -696,48 +773,29 @@ function pressCancel() {
     </div>
 
     <!-- docked agenda: the week at a glance (full page behind the
-         switcher). Item 3: pinned — it never scrolls away. -->
-      <AgendaWidget class="flex-none" />
+         switcher). Item 3: pinned — it never scrolls away. Item A:
+         opt-in via Settings → Appearance → Rail (default OFF); the full
+         AgendaView page is unaffected by the toggle. -->
+      <AgendaWidget v-if="railAgendaVisible" class="flex-none" />
     </div>
   </div>
 
-  <!-- footer: backend status / demo label. Review #19: plain language —
-       the bridge's product/version strings live in Settings → Diagnostics. -->
-  <div class="border-t border-base-300 px-3 py-2">
-    <div v-if="health" class="flex items-center gap-2">
-      <span
-        class="status"
-        :class="health.commonpost?.reachable ? 'status-success' : 'status-error'"
-        aria-hidden="true"
-      />
-      <span class="agate flex-1 truncate">
-        <template v-if="connection.sessionExpired">Session expired — sign in from a new tab</template>
-        <template v-else-if="connection.staleReadAsOf">Reading from the last good register (as of {{ new Date(connection.staleReadAsOf).toLocaleTimeString() }})</template>
-        <template v-else-if="health.commonpost?.reachable">Connected</template>
-        <template v-else>Not connected</template>
-      </span>
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs btn-circle"
-        :aria-label="healthChecking ? 'Checking backend' : 'Check backend status'"
-        :title="healthChecking ? 'Checking…' : 'Check status'"
-        @click="checkHealth"
-      >
-        <IconGlyph name="refresh" :size="13" :class="healthChecking ? 'animate-spin' : ''" />
-      </button>
-    </div>
+  <!-- footer: poll cadence + demo label (item C moved the connection row
+       up into the top bar's status chip). When neither line applies the
+       footer renders nothing — that empty space is the point. -->
+  <div v-if="mail.feedLine || ui.backendKind === 'mock'" class="border-t border-base-300 px-3 py-2">
     <!-- the quiet agate feed line — cadence in plain words when healthy,
          the poll error (in red, its one honest use) when degraded -->
     <div
       v-if="mail.feedLine"
-      class="agate mt-0.5 truncate"
+      class="agate truncate"
       :class="mail.feedPollError ? 'text-error' : 'text-base-content/65'"
       data-testid="feed-line"
       :title="mail.feedLine"
     >
       {{ mail.feedPollError ? mail.feedLine : mail.feedPollMs !== null ? `New-mail checks run every ${Math.round(mail.feedPollMs / 1000)} s` : mail.feedLine }}
     </div>
-    <div v-if="ui.backendKind === 'mock'" class="agate mt-1 text-warning">
+    <div v-if="ui.backendKind === 'mock'" class="agate text-warning" :class="mail.feedLine ? 'mt-1' : ''">
       Demo data — mock backend
     </div>
   </div>
