@@ -190,8 +190,14 @@ function showArrivals() {
 }
 
 // When a refresh swaps the page under a user scrolled well past the top,
-// the viewport stays where it was (the arrivals wait behind the banner).
-// At the top, arrivals render immediately — no banner, no waiting.
+// the arrivals wait behind the floating banner (which lives INSIDE the
+// scroller and never shifts layout). Owner finding, 2026-12-05: the
+// prepended arrival inflates the virtualizer's measured prefix by one
+// row — the user's content visibly slides down even though scrollTop is
+// nominally "preserved". Compensation by arithmetic keeps missing the
+// virtualizer's async re-measure, so: let the swap SETTLE (double rAF +
+// a beat), measure the anchor row's real drift, correct once. One-shot,
+// no oscillation with the virtualizer's own adjustments.
 watch(
   () => mail.messages,
   async () => {
@@ -202,11 +208,21 @@ watch(
       if (mail.pendingNewIds.length > 0) mail.clearPendingArrivals();
       return;
     }
-    if (!mail.selectedId) return;
+    // the topmost rendered row before the swap
+    const anchor = el.querySelector<HTMLElement>("[data-row-id]");
+    const anchorId = anchor?.getAttribute("data-row-id");
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    if (!anchorId || anchorTop === undefined) return;
+    // settle: nextTick (DOM swap) → two frames (virtualizer measure/adjust)
     await nextTick();
-    if (scrollRef.value && scrollRef.value.scrollHeight >= saved) {
-      scrollRef.value.scrollTop = saved;
-    }
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 60));
+    const scroller = scrollRef.value;
+    if (!scroller) return;
+    const moved = scroller.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(anchorId)}"]`);
+    if (!moved) return;
+    const delta = moved.getBoundingClientRect().top - anchorTop;
+    if (Math.abs(delta) > 1) scroller.scrollTop += delta;
   },
 );
 
@@ -938,35 +954,43 @@ function batchFlag() {
       </div>
     </div>
 
-    <!-- WP 2.11: the in-list arrival banner — the register announces new
-         entries and lets the reader pull them in; never auto-inserted -->
-    <div
-      v-if="mail.pendingNewIds.length > 0"
-      class="flex flex-none items-center gap-2 border-b border-base-300 bg-primary/10 px-3 py-1"
-      role="status"
-      data-testid="arrival-banner"
-    >
-      <span class="agate flex-1 truncate">
-        {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "message" : "messages" }} — waiting at the top of the page
-      </span>
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
-        aria-label="Show the new entries"
-        data-testid="arrival-show"
-        @click="showArrivals"
-      >
-        Show
-      </button>
-    </div>
+    <!-- WP 2.11's in-flow arrival banner retired: it sat ABOVE the scroller,
+         stole viewport height, and the virtualizer's re-measure turned that
+         into a reading-position drift (owner finding, 2026-12-05). The
+         banner now floats inside the scroller (see below the head). -->
 
-    <!-- the register page -->
+    <!-- the register page. The arrival banner FLOATS over the top edge of
+         this scroller (absolute, inside the scrollable) instead of sitting
+         in flow above it — new mail must never shift the reading position
+         (owner finding, 2026-12-05: the in-flow banner stole viewport
+         height and the virtualizer's re-measure turned that into a drift
+         no scroll patch could match). It shows only while the user is
+         scrolled away from the top — where it auto-clears anyway. -->
     <div
       ref="scrollRef"
-      class="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      class="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
       data-testid="register-scroll"
       @scroll.passive="onScroll"
     >
+      <div
+        v-if="mail.pendingNewIds.length > 0"
+        class="absolute inset-x-0 top-0 z-10 flex flex-none items-center gap-2 border-b border-base-300 bg-primary/10 px-4 py-2 shadow-[0_2px_8px_var(--sheet-shadow)]"
+        role="status"
+        data-testid="arrival-banner"
+      >
+        <span class="agate flex-1 truncate">
+          {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "message" : "messages" }} — waiting at the top of the page
+        </span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
+          aria-label="Show the new entries"
+          data-testid="arrival-show"
+          @click="showArrivals"
+        >
+          Show
+        </button>
+      </div>
       <!-- loading skeleton (delayed: earned only past the 300 ms window),
            cut to the row's own rhythm: avatar disc + three lines -->
       <div v-if="listPending && rows.length === 0" class="space-y-5 px-4 py-5" aria-hidden="true" data-testid="register-skeleton">

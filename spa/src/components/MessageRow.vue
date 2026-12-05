@@ -385,7 +385,11 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
     >
       <!-- the avatar column: hue-tinted identity disc; the unread mark
            rides its corner (dot + heavier ink — never color alone) -->
-      <span class="relative flex justify-center pt-[2px]" :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined">
+      <span
+        class="relative flex justify-center pt-[2px]"
+        :data-account-chip="accountChip ? accountChip.id : null"
+        :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined"
+      >
         <InitialAvatar :name="avatarName" :hue="avatarHue" size="md" />
         <span v-if="!summary.read" class="unread-dot absolute right-0 top-0 ring-2 ring-[var(--color-base-100)]" aria-hidden="true" />
       </span>

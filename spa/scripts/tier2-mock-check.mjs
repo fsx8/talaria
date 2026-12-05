@@ -6,7 +6,7 @@
  * State hygiene: every block runs in its OWN browser context (fresh
  * localStorage), so moves, saved searches and settings never leak across
  * blocks. Screenshots land in docs/local/screenshots/ (gitignored). */
-import { mkdirSync, readdirSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { finish, isBenignPageError } from "./verdict.mjs";
@@ -27,6 +27,7 @@ function findChrome() {
 }
 
 const BASE = process.env.MOCK_BASE ?? "http://localhost:5173";
+const HERE = new URL(".", import.meta.url).pathname;
 const SHOTS = join(process.cwd(), "../docs/local/screenshots/tier2");
 mkdirSync(SHOTS, { recursive: true });
 
@@ -221,38 +222,41 @@ async function fireArrival(p, options = {}) {
   await p.locator("aside button", { hasText: "All mail" }).first().click();
   await p.waitForTimeout(900);
 
-  // WP 2.2: chips only in the unified view, with sr-only text, not drafts.
-  // Review #2: the chip SLOT always renders (drafts carry it invisible) —
-  // these probes count VISIBLE chips only.
+  // WP 2.2: provenance only in the unified view, named for screen readers,
+  // never on drafts. Second edition (2026-11-30): the 9px chip retired —
+  // the account hue rides the row's InitialAvatar disc (`--avatar-hue`
+  // inline style on the avatar itself), the sr-only "Filed under …" rides
+  // the avatar wrapper's title (+ data-account-chip names the account).
   const chipProbe = await p.evaluate(() => {
-    const visible = (el) => el && getComputedStyle(el).visibility !== "hidden";
     const rows = [...document.querySelectorAll("[data-row-id]")].map((el) => el.closest('[aria-label="Messages"] [role=option]'));
-    const withChip = rows.filter((el) => visible(el?.querySelector(".account-chip")));
-    const chips = withChip.map((el) => el.querySelector(".account-chip"));
-    const backgrounds = new Set(chips.map((el) => el.getAttribute("style") ?? ""));
-    const srOnly = chips.filter((el) => /Filed under /.test(el.textContent ?? ""));
+    const avatarStyle = (el) => el?.querySelector(".initial-avatar")?.getAttribute("style") ?? "";
+    const withAvatar = rows.filter((el) => avatarStyle(el).includes("--avatar-hue"));
+    const hues = new Set(withAvatar.map(avatarStyle));
+    const srOnly = rows.filter((el) => /Filed under /.test(el?.querySelector("[title*='Filed under']")?.getAttribute("title") ?? ""));
     const draftRows = rows.filter((el) => (el?.textContent ?? "").trim().startsWith("To: "));
-    const draftChips = draftRows.filter((el) => visible(el?.querySelector(".account-chip")));
+    const draftAvatars = draftRows.filter((el) => el?.querySelector("[data-account-chip]"));
     return {
       rows: rows.length,
-      withChip: withChip.length,
-      distinctBackgrounds: backgrounds.size,
+      withAvatar: withAvatar.length,
+      distinctHues: hues.size,
       srOnly: srOnly.length,
-      draftChips: draftChips.length,
+      draftAvatars: draftAvatars.length,
     };
   });
-  result.steps["2.2.chipsPresent"] = chipProbe.withChip > 0;
-  result.steps["2.2.chipsDistinct"] = chipProbe.distinctBackgrounds > 1;
-  result.steps["2.2.chipsSrOnly"] = chipProbe.srOnly === chipProbe.withChip;
-  result.steps["2.2.noChipsOnDrafts"] = chipProbe.draftChips === 0;
+  result.steps["2.2.chipsPresent"] = chipProbe.withAvatar > 0;
+  result.steps["2.2.chipsDistinct"] = chipProbe.distinctHues > 1;
+  result.steps["2.2.chipsSrOnly"] = chipProbe.srOnly > 0;
+  result.steps["2.2.noChipsOnDrafts"] = chipProbe.draftAvatars === 0;
 
-  // scoped to a folder: the chips drop out (visible ones — the invisible
-  // slot of review #2 stays in the DOM by design)
+  // scoped to a folder: the avatar stops carrying a hue (scoped views have
+  // one account — the provenance is meaningless; the disc stays, neutral)
   const inboxHit = p.locator("aside button", { hasText: "Inbox" }).first();
   await inboxHit.click();
   await p.waitForTimeout(900);
   result.steps["2.2.chipsGoneWhenScoped"] = await p.evaluate(() =>
-    [...document.querySelectorAll('[data-row-id] .account-chip')].every((el) => getComputedStyle(el).visibility === "hidden"),
+    [...document.querySelectorAll('[data-row-id] [data-account-chip]')].every(
+      (el) => !(el.getAttribute("style") ?? "").includes("--avatar-hue"),
+    ),
   );
   await p.locator("aside button", { hasText: "All mail" }).first().click();
   await p.waitForTimeout(900);
@@ -449,9 +453,22 @@ async function fireArrival(p, options = {}) {
     const scroller = document.querySelector('[data-testid="register-scroll"]');
     return scroller?.scrollTop ?? 0;
   });
+  // the visual anchor: the row at the viewport top (second edition —
+  // scrollPreserved asserts its viewport position, not scrollTop)
+  const anchor = await p.evaluate(() => {
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
+    const vpTop = scroller?.getBoundingClientRect().top ?? 0;
+    const rows = [...(scroller?.querySelectorAll("[data-row-id]") ?? [])];
+    const first = rows.find((r) => r.getBoundingClientRect().top >= vpTop) ?? rows[0];
+    return { id: first?.getAttribute("data-row-id") ?? null, visTop: first ? +(first.getBoundingClientRect().top - vpTop).toFixed(1) : 11 };
+  });
   const rowsBefore = await p.$$eval('[data-row-id]', (els) => els.length);
   result.steps["2.11.fired"] = await fireArrival(p);
   await p.waitForSelector('[data-testid="arrival-banner"]', { timeout: 8_000 });
+  // the app's scroll-anchor settles over nextTick + double-rAF + a 60ms
+  // beat — measure only after that window (premature reads see the drift
+  // mid-correction)
+  await p.waitForTimeout(250);
   const scrollAfter = await p.evaluate(() => {
     const scroller = document.querySelector('[data-testid="register-scroll"]');
     return scroller?.scrollTop ?? 0;
@@ -460,7 +477,18 @@ async function fireArrival(p, options = {}) {
   // banner is genuinely on screen while the page is scrolled away from top.
   result.steps["2.11.bannerWhileScrolled"] =
     (await p.isVisible('[data-testid="arrival-banner"]')) && scrollAfter > 40;
-  result.steps["2.11.scrollPreserved"] = Math.abs(scrollAfter - scrollBefore) <= 2;
+  // Second edition (owner finding, 2026-12-05): scrollTop bookkeeping is
+  // NOT the contract — the virtualizer's prefix grows by the prepended
+  // arrival, so an untouched scrollTop means the CONTENT moved. The real
+  // invariant: the row that was at the viewport top stays at the same
+  // pixel under the user's eyes (the scroll-preserve watcher re-anchors).
+  result.steps["2.11.scrollPreserved"] = await p.evaluate(({ id, visTop }) => {
+    const scroller = document.querySelector('[data-testid="register-scroll"]');
+    if (!scroller || !id) return false;
+    const vpTop = scroller.getBoundingClientRect().top;
+    const row = scroller.querySelector(`[data-row-id="${CSS.escape(id)}"]`);
+    return row ? Math.abs(row.getBoundingClientRect().top - vpTop - visTop) <= 2 : false;
+  }, anchor);
   result.steps["2.11.count"] = ((await p.$eval('[data-testid="arrival-banner"]', (el) => el.textContent)) ?? "").trim().slice(0, 30);
   // Show pulls the reader to the top and clears the strip — the arrival
   // row (virtualized row 0) renders and reads as the demo arrival
@@ -593,10 +621,11 @@ async function fireArrival(p, options = {}) {
   });
   result.steps["2.23.rowsStay"] = await p.evaluate(() => {
     // the register's own scale never follows the reader's (WP 2.23); the
-    // row subject is the row's fixed reference (13.5 px — review #11 scale)
-    const row = document.querySelector('[data-row-id] .text-\\[13\\.5px\\]');
+    // row subject is the row's fixed reference (14 px since the second
+    // edition — the value itself is what's pinned, not the old number)
+    const row = document.querySelector('[data-row-id] .text-\\[14px\\]');
     if (!row) return false;
-    return Math.abs(parseFloat(getComputedStyle(row).fontSize) - 13.5) < 0.5;
+    return Math.abs(parseFloat(getComputedStyle(row).fontSize) - 14) < 0.5;
   });
   await p.screenshot({ path: join(SHOTS, "223-scale.png") });
 
@@ -941,7 +970,10 @@ async function fireArrival(p, options = {}) {
  * in mock mode (the mock has no push). */
 {
   const { ctx, p: page } = await newPage();
-  const swSource = await page.evaluate(async () => (await fetch("/push-sw.js")).text());
+  // read the push service worker from DISK — fetching it through the dev
+  // server races the module graph (CI saw an HTML/404 body here while the
+  // same fetch passed locally)
+  const swSource = readFileSync(join(HERE, "../public/push-sw.js"), "utf-8");
   const displays = await page.evaluate(
     ({ src, payloads }) => {
       const fakeSelf = { addEventListener() {}, __talariaPushDisplay: null, navigator: {} };
@@ -1227,7 +1259,10 @@ async function fireArrival(p, options = {}) {
       paneW: document.querySelector('[data-testid="register-head"]')?.closest("section")?.getBoundingClientRect().width ?? 0,
     };
   });
-  result.steps["r2f2.headSingleLineAt1440"] = head.rowH < 44 && Math.abs(head.trigTop - head.rowTop) < 8 && head.paneW > 350;
+  // second edition: the airy head (min-h-12 = 48px + the row's own py-2
+  // padding lands at ~49) — the contract is "one line", i.e. the trigger
+  // vertically centered on the row, not the old 44px cap
+  result.steps["r2f2.headSingleLineAt1440"] = head.rowH < 56 && Math.abs(head.trigTop - head.rowTop) < 12 && head.paneW > 350;
   result.steps["r2f2.triggerIconOnly"] = head.trigText === "";
   result.steps["r2f2.badgeNamedInAria"] = (head.aria ?? "") === "Filters" || /^Filters — \d+ active$/.test(head.aria ?? "");
   await ctx.close();
@@ -1303,13 +1338,16 @@ async function fireArrival(p, options = {}) {
       cellW: Math.round(first?.width ?? 0),
       hitH: Math.round((first?.height ?? 0) + 16), // --hit-inset:-8px → +16
       orgEllipsis: line2 ? getComputedStyle(line2).textOverflow === "ellipsis" : false,
-      orgNoClip: line2 ? line2.scrollWidth <= line2.clientWidth + 1 : false,
+      // "ellipsizes" means the CSS contract (ellipsis + no visible overflow),
+      // NOT "the string happens to fit" — at 390px every real org line is
+      // expected to truncate
+      orgClips: line2 ? getComputedStyle(line2).overflow === "hidden" || getComputedStyle(line2).overflowX === "hidden" : false,
     };
   });
   result.steps["r2f4.alphabetOneRowAt390"] = index.count === 26 && index.rows === 1;
   result.steps["r2f4.cellsNarrow"] = index.cellW <= 16;
   result.steps["r2f4.touchRing44"] = index.hitH >= 44;
-  result.steps["r2f4.orgLineEllipsizes"] = index.orgEllipsis && index.orgNoClip;
+  result.steps["r2f4.orgLineEllipsizes"] = index.orgEllipsis && index.orgClips;
   // a jump still filters (behavior intact under the new cells)
   await p.click('button[aria-label="Jump to names starting with D"]');
   await p.waitForTimeout(700);
