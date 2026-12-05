@@ -86,12 +86,42 @@ page.on("pageerror", (err) => {
 });
 
 // First load registers the SW; wait until it CONTROLS the page (a
-// client-side fetch only rides the runtime cache once claimed).
+// client-side fetch only rides the runtime cache once claimed). CI saw
+// this window outrun a plain 30s wait, so: poll patiently, try one
+// reload (the classic register→reload→claim dance), and on final failure
+// dump WHY (registration states + sw.js answer) instead of a bare timeout.
 await page.goto(BASE, { waitUntil: "networkidle" });
-await page.waitForFunction(
-  () => navigator.serviceWorker.controller !== null,
-  { timeout: 30_000 },
-);
+let controlled = false;
+for (let attempt = 0; attempt < 3 && !controlled; attempt++) {
+  try {
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+      { timeout: attempt === 0 ? 30_000 : 15_000 },
+    );
+    controlled = true;
+  } catch {
+    if (attempt < 2) await page.reload({ waitUntil: "networkidle" });
+  }
+}
+if (!controlled) {
+  const diagnosis = await page.evaluate(async () => {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    const sw = await fetch("/sw.js")
+      .then(async (r) => ({ code: r.status, type: r.headers.get("content-type"), bytes: (await r.text()).length }))
+      .catch((e) => ({ err: String(e) }));
+    return {
+      registrations: regs.map((r) => ({
+        scope: r.scope,
+        installing: r.installing?.state ?? null,
+        waiting: r.waiting?.state ?? null,
+        active: r.active?.state ?? null,
+      })),
+      sw,
+    };
+  });
+  console.error("SW NEVER CONTROLLED THE PAGE:", JSON.stringify(diagnosis));
+  process.exit(1);
+}
 result.steps.swControlsPage = true;
 
 // Enable the offline opt-in before anything opens (persisted like the
