@@ -222,11 +222,14 @@ await page.keyboard.press("Escape"); // close without touching it
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
 
 /* ---- Tier 1 composer group (WP 5.1/5.2/5.3) ---- */
-import { writeFileSync } from "node:fs";
-import { join as joinPath } from "node:path";
+import { writeFileSync, mkdirSync } from "node:fs";
+import { join as joinPath, dirname } from "node:path";
+import { tmpdir } from "node:os";
 
 // 5.1: attach a file → save → reopen shows it in the composer list.
-const attachPath = "/tmp/opencode/stage3-attachment.txt";
+// The scratch dir must exist in every environment (CI has no /tmp/opencode).
+const attachPath = joinPath(tmpdir(), "stage3-attachment.txt");
+mkdirSync(dirname(attachPath), { recursive: true });
 writeFileSync(attachPath, "Tier 1 demo attachment for the stage3 harness.");
 await page.keyboard.press("g");
 await page.keyboard.press("i");
@@ -301,7 +304,8 @@ await page.evaluate(() => (document.activeElement instanceof HTMLElement ? docum
 await page.waitForTimeout(800);
 
 // 5.2: insert a data:image and an https link → save → reopen, both survive.
-const imagePath = "/tmp/opencode/stage3-inline.png";
+const imagePath = joinPath(tmpdir(), "stage3-inline.png");
+mkdirSync(dirname(imagePath), { recursive: true });
 writeFileSync(imagePath, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
 await page.keyboard.press("g");
 await page.keyboard.press("i");
