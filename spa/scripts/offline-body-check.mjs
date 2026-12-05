@@ -44,12 +44,32 @@ function findChrome() {
 
 const result = { steps: {}, errors: [] };
 
+/* ---- the hang guard (CI incident 2026-12-05): a page.evaluate(async…)
+ * has NO default timeout in Playwright — one stalled caches.open on a
+ * cold runner hung this harness for 1.5h+ (the job's own 6h kill was the
+ * only backstop). Every phase below runs under this watchdog; the phase
+ * log line names the culprit if one ever stalls again. ---- */
+const HANG_MS = 120_000;
+async function phase(name, fn) {
+  console.log(`[offline-check] phase: ${name}`);
+  let timer;
+  const watchdog = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`phase "${name}" hung > ${HANG_MS / 1000}s`)), HANG_MS);
+  });
+  try {
+    return await Promise.race([fn(), watchdog]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* ---- build (mock backend into the production bundle) ---- */
 console.log("building spa (mock + fixture)…");
 const build = spawnSync("pnpm", ["exec", "vite", "build", "--logLevel", "warn"], {
   cwd: spaDir,
   env: { ...process.env, VITE_BACKEND: "mock", TALARIA_MESSAGE_FIXTURE: "1" },
   stdio: "inherit",
+  timeout: 300_000,
 });
 if (build.status !== 0) {
   console.error("BUILD FAILED");
@@ -166,9 +186,11 @@ await page.waitForFunction(
   },
   { timeout: 15_000 },
 );
-const cacheUrls = await page.evaluate(async () => {
-  const cache = await caches.open("talaria-message-bodies");
-  return (await cache.keys()).map((r) => r.url);
+const cacheUrls = await phase("cache-inspect", async () => {
+  return page.evaluate(async () => {
+    const cache = await caches.open("talaria-message-bodies");
+    return (await cache.keys()).map((r) => r.url);
+  });
 });
 result.steps.cacheEntryStored = cacheUrls.length >= 1;
 result.steps.cacheUrlShape = cacheUrls.every((u) => u.includes("/api/message?folder=") && u.includes("id="));
@@ -179,28 +201,34 @@ result.steps.cacheUrlShape = cacheUrls.every((u) => u.includes("/api/message?fol
  * the SW, then prove the cache grew by ZERO entries and the app surfaced
  * the error instead of caching it. */
 const cacheCountBefore = cacheUrls.length;
-await page.evaluate(async () => {
-  await fetch("/api/message?folder=imap://fixture%2Ffail/INBOX&id=fail-1", { cache: "no-store" }).catch(() => {});
-});
-const failureProbe = await page.evaluate(async (before) => {
-  const cache = await caches.open("talaria-message-bodies");
-  const urls = (await cache.keys()).map((r) => r.url);
-  return {
-    count: urls.length,
-    poisoned: urls.some((u) => u.includes("id=fail-1")),
-    beforeCount: before,
-  };
-}, cacheCountBefore);
+await phase("failure-fetch", () =>
+  page.evaluate(async () => {
+    await fetch("/api/message?folder=imap://fixture%2Ffail/INBOX&id=fail-1", { cache: "no-store" }).catch(() => {});
+  }),
+);
+const failureProbe = await phase("failure-probe", async () =>
+  page.evaluate(async (before) => {
+    const cache = await caches.open("talaria-message-bodies");
+    const urls = (await cache.keys()).map((r) => r.url);
+    return {
+      count: urls.length,
+      poisoned: urls.some((u) => u.includes("id=fail-1")),
+      beforeCount: before,
+    };
+  }, cacheCountBefore),
+);
 result.steps.failureNotCached = failureProbe.count === cacheCountBefore && !failureProbe.poisoned;
 
 /* ---- offline replay ---- */
 await context.setOffline(true);
 await page.goto(deepLink, { waitUntil: "domcontentloaded" }).catch(() => {});
 await page.waitForSelector("article.record-sheet", { timeout: 30_000 }).catch(() => {});
-result.steps.offlineReaderRestores = await page.evaluate(() => {
-  const sheet = document.querySelector("article.record-sheet");
-  return sheet !== null && (sheet.textContent ?? "").includes("Offline replay record");
-});
+result.steps.offlineReaderRestores = await phase("offline-replay-probe", () =>
+  page.evaluate(() => {
+    const sheet = document.querySelector("article.record-sheet");
+    return sheet !== null && (sheet.textContent ?? "").includes("Offline replay record");
+  }),
+);
 await page.screenshot({ path: join(SHOTS, "45-offline-replay.png") });
 
 // Back online for the record.
