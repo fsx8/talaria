@@ -212,12 +212,28 @@ await page.waitForFunction(
   { timeout: 15_000 },
 );
 const cacheUrls = await phase("cache-inspect", async () => {
-  const urls = await page.evaluate(async () => {
-    const cache = await caches.open("talaria-message-bodies");
-    return (await cache.keys()).map((r) => r.url);
-  });
-  // diagnose-on-fail: if the runtime cache emptied between the
-  // waitForFunction pass and this inspect, say what the page sees now
+  // poll with a timeline: CI once saw the entry appear (waitForFunction
+  // passed) and vanish by the first inspect — if that repeats, the
+  // samples below name the exact window
+  const samples = [];
+  let urls = [];
+  const start = Date.now();
+  while (Date.now() - start < 30_000) {
+    const state = await page.evaluate(async () => {
+      const cache = await caches.open("talaria-message-bodies");
+      const keys = await cache.keys();
+      return { keys: keys.length, url: keys[0]?.url ?? null };
+    });
+    samples.push({ t: Date.now() - start, ...state });
+    if (state.keys >= 1) {
+      urls = await page.evaluate(async () => {
+        const cache = await caches.open("talaria-message-bodies");
+        return (await cache.keys()).map((r) => r.url);
+      });
+      break;
+    }
+    await page.waitForTimeout(500);
+  }
   if (urls.length === 0) {
     const diagnosis = await page.evaluate(async () => {
       const names = await caches.keys();
@@ -225,6 +241,7 @@ const cacheUrls = await phase("cache-inspect", async () => {
       const bodyCache = await caches.open("talaria-message-bodies");
       return { names, controller, bodyCacheKeys: (await bodyCache.keys()).length };
     });
+    console.error("CACHE INSPECT EMPTY — poll timeline:", JSON.stringify(samples));
     console.error("CACHE INSPECT EMPTY — page state:", JSON.stringify(diagnosis));
   }
   return urls;

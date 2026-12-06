@@ -635,6 +635,11 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     const { compose, backend } = await openDraftSheet();
     await backend.saveDraft!({ subject: "Conflict probe — TB edit" }, compose.draftId!, false);
     compose.setBody("<p>mine, too</p>");
+    // PIN the freshness premise: on a slow runner the openDraft awaits
+    // alone can exceed the 5s window, and the probe would legitimately
+    // run (raising the conflict) instead of being skipped. The test is
+    // about the SKIPP state, so freshness is set explicitly.
+    compose.draftOpenedAt = Date.now();
     const wrote = await compose.save({ manual: false });
     expect(wrote).toBe(true);
     expect(compose.confirm).toBeNull();
