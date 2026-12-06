@@ -6,6 +6,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import { vDismiss } from "../composables/dismiss";
+import LogoMark from "./ui/LogoMark.vue";
 import PushControl from "./PushControl.vue";
 import SaveSearchControl from "./SaveSearchControl.vue";
 import SearchOperatorHelp from "./SearchOperatorHelp.vue";
@@ -329,9 +330,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
       <!-- the wordmark: name + mark (the masthead-rule stub retired with
            the second edition) -->
       <div class="flex flex-none items-center gap-2" aria-hidden="true">
-        <span class="grid h-7 w-7 place-items-center rounded-lg bg-primary/10 text-primary">
-          <IconGlyph name="mail" :size="15" />
-        </span>
+        <LogoMark :size="24" />
         <span class="hidden text-[15px] font-bold tracking-tight sm:inline">Talaria</span>
       </div>
 
