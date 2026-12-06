@@ -17,9 +17,12 @@ PRs and issues are welcome.
 - **Read `AGENTS.md` first** — it documents the security posture, the known
   addon gotchas, and the verification discipline.
 - **Never weaken the security posture.** `sendMail` and the deletion tools
-  stay disabled server-side; the composer stays draft-only; the sidecar
-  stays behind an authenticating proxy. PRs that change any of this will be
-  rejected.
+  are double-gated: the addon's server gate comes first, Talaria's
+  live `tools/list` probe is the second, and both were flipped open
+  deliberately (owner decision, 2026-11-25, after a rollback rehearsal).
+  PRs that weaken or bypass either gate — or that render send/delete
+  affordances where the probe doesn't list the tool — will be rejected.
+  Permanence (empty Trash/Junk) stays behind an explicit confirm dialog.
 - **No real data, ever.** Screenshots of real mailboxes, real account
   addresses, tokens, or hostnames must not enter the repo (`real-*`
   screenshots and harness output are gitignored — keep them that way).
@@ -74,16 +77,23 @@ node scripts/stage2-mock-check.mjs   # needs a second server on :5174
 node scripts/w1-mock-check.mjs
 node scripts/stage3-mock-check.mjs
 MODE=mock node scripts/phase4-check.mjs
+node scripts/tier2-mock-check.mjs
 ```
+
+CI runs the same list plus `scripts/offline-body-check.mjs` (production
+service worker + a :5176 preview; currently `continue-on-error` — see
+AGENTS.md).
 
 The real-mode harnesses need a live sidecar; `stage3-check.mjs` writes test
 drafts to a real mailbox — read its header before running it.
 
 ## UI changes
 
-`DESIGN.md` is the design contract ("The Registrar"). Keep new UI inside
-its rules — semantic daisyUI tokens, agate meta, marginalia confirmations,
-honest states. If you add or change a token, update `DESIGN.md` and
+`DESIGN.md` is the design contract ("The Registrar, second edition").
+Keep new UI inside its rules — semantic daisyUI tokens (no raw hex in
+components; the logo's brand hues are the exception, via theme
+variables), elevated panels on the canvas ground, honest states, natural
+eased motion. If you add or change a token, update `DESIGN.md` and
 `spa/src/style.css` together.
 
 ## Commits

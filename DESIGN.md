@@ -22,7 +22,9 @@ together.
   toasts (undo slips) — never dialogs unless irreversible-ish (discard
   draft, close unsaved composer). A batch of *reversible* moves (the filter
   run, mark-all) is also a slip: one explicit click on a control that names
-  scope and count.
+  scope and count. Reads are optimistic (the opened row paints read
+  instantly, rolls back if the open is abandoned) and can be turned off
+  globally or per account (Settings → mark-as-read-on-open).
 - **Honesty over polish.** Loading, empty, error and truncation states say
   what is true ("Draft saved" = the addon accepted it, not IMAP-durable;
   the composer says so). A state that can't be verified is labeled as not
@@ -40,7 +42,10 @@ together.
   the stale page stays visible (the pending line carries the news); a
   waiting inline part (`data-cid-loading`) reads as arriving, never as the
   final "could not be recovered" look. `prefers-reduced-motion` collapses
-  every pulse to a static block.
+  every pulse to a static block. Connection state surfaces in the header
+  chip (one shared probe, `composables/connectionHealth.ts`); an expired
+  access-gate session is named honestly — the "Session expired" banner
+  offers the open-a-new-tab remedy (`stores/connection.ts`).
 - **Send & delete are probe-gated affordances (Tier 1, owner decision
   2026-11-24; gates flipped live 2026-11-25, Tier 3 WP 3.6/3.7).** The seam
   carries the methods, but every affordance renders only where the
@@ -131,10 +136,10 @@ together.
 | --- | --- |
 | `.talaria-panel` | The elevated working surface (canvas world; see Elevation) — `TalariaPanel.vue` is its component voice |
 | `.record-sheet` | The reader/composer surface inside its panel (base-100 + sheet shadow) |
-| `.register-row` | One register row; rhythm via `--row-pad-y` (0.625rem comfortable / 0.25rem compact) |
+| `.register-row` | One register row; rhythm via `--row-pad-y` (0.75rem comfortable / 0.25rem compact) |
 | `.agate` | Small tabular meta line — **12px floor** (11.5px retired), tabular-nums, 66% ink |
 | `.initial-avatar` | The hue-tinted identity disc (`InitialAvatar.vue`) — rows, thread cards, reader meta, contacts; consumes `--acct-*` |
-| `.masthead-rule` | RETIRING with the shell phase — replaced by the wordmark lockup in the top bar |
+| `LogoMark.vue` | The identity mark (owner artwork, 2026-12-06): the geometric wing over the blue ground-shadow, inline SVG with theme-variable fills (`--mark-navy/sky/…` — dark overrides in the identity themes). Also favicon.svg + the rendered PWA/apple-touch set |
 | `.unread-dot` | The accent-colored mark — always paired with heavier ink, never color alone |
 | `.account-chip` | Per-account hue chip (6 stable hues mapped to semantic tokens) |
 | `.account-letter` | The account's letter avatar — initial on the hue tint. Provider marks (`provider-*` in IconGlyph) are drawn SVG in the same 24×24/1.6-stroke discipline: bundled, monochrome `currentColor`, never fetched favicons (zero external requests) |
@@ -206,6 +211,10 @@ One vocabulary of natural eases — `--ease-product`
 - **260ms** (`--dur-page`): page/pane content entries (fade + 4px rise).
 - The **route loading bar** (`.route-loading-bar`) covers navigations that
   outrun the answer-already-there window.
+- The **arrival banner** floats sticky inside the register scroller — it
+  takes no flow height (mount/unmount never shifts the reading position;
+  the tier2 `2.11.scrollPreserved` anchor gate pins this) and clears
+  itself when the user scrolls back to the top.
 - The **skeleton pulse** (1.4s loop) stays the one deliberate ambient
   motion — part of the pending vocabulary, earned only past the 300ms
   window.

@@ -40,11 +40,16 @@ work) → regression harnesses in `spa/scripts/`:
 
 - **Mock (offline, authored demo data, `VITE_BACKEND=mock`, dev server on
   :5173 / :5174):** `stage2-mock-check.mjs`, `w1-mock-check.mjs`,
-  `stage3-mock-check.mjs`, `phase4-check.mjs MODE=mock`. These run **in
-  CI** on every push inside the official Playwright image (no install
-  step — the bare `npx playwright install --with-deps` stalled twice on
-  the runner), and locally while iterating. `settings-check.mjs` needs a
-  production build + a reachable sidecar.
+  `stage3-mock-check.mjs`, `phase4-check.mjs MODE=mock`,
+  `tier2-mock-check.mjs`. These run **in CI** on every push inside the
+  official Playwright image (no install step — the bare
+  `npx playwright install --with-deps` stalled twice on the runner), and
+  locally while iterating. `settings-check.mjs` needs a production build +
+  a reachable sidecar. `offline-body-check.mjs` (production SW + preview
+  on :5176) also runs in CI **with `continue-on-error`**: its workbox
+  runtime-cache fixture never populates on the runner (timeline dumped on
+  failure — environment issue, under investigation; the same flow is
+  green locally and the step carries watchdogs + a 8min step cap).
 - **Real (against the live sidecar):** `real-check.mjs` (read-only smoke),
   `settings-check.mjs`, `w1-check.mjs`, `stage2-check.mjs`,
   `stage3-check.mjs` (writes drafts — slow on rate-limiting providers),
@@ -120,8 +125,8 @@ v1.65.1-noble).
 
 "The Registrar" — the mailbox as a bound register you consult, never amend
 (that's why read-only was the natural first posture). Light = day register
-(cool paper, iron ink, blue rulings only between data rows, red reserved for
-masthead rule + unread); dark = night register. Agate tabular meta columns,
+(cool paper, iron ink, blue rulings only between data rows, red reserved
+for the unread accent); dark = night register. Agate tabular meta columns,
 record-sheet reader/composer sheets, per-account hue chips. Contract:
 `DESIGN.md`; tokens and rules live in `spa/src/style.css`. Use the
 `impeccable` skill for any UI work.
@@ -190,20 +195,21 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
   `extensions.update.enabled=false` (staged on the deployment host
   2026-11-28; see docs/local/outage-2026-11-28.md for the recipe).
 - **Behind a cookie-gating proxy (Cloudflare Access), an expired proxy
-  session looks exactly like an outage** (verified live 2026-11-28): the
-  SPA fetches to `/api/*` get `302 → < Access login page >`; fetch follows
-  it, the JSON parse fails on the login HTML, and every live surface
-  reports "unreachable" while LAN probes of the same sidecar are green.
-  Worse, the PWA precache + NavigationRoute serves a reload from cache, so
-  the login page never appears — the shell masks the expiry. The sidecar
-  CANNOT see this layer (Access blocks at the edge); the only witness is
-  the tab. The client-side detection (JSON endpoints answering `text/html`
-  → a distinct session-expiry error + honest banner copy with the
-  open-a-new-tab remedy) is specced in
-  `docs/local/spa-spec-session-expiry.md` (local-only); until it ships,
-  the diagnostic is: LAN sidecar green + in-tab `/api/*` response is HTML
-  → expired proxy session, remedy = re-auth in a new tab (the old tab
-  self-heals via SSE reconnect + next successful call). Interplay note:
+  session looks exactly like an outage** (verified live 2026-11-28; the
+  SPA fetches to `/api/*` get `302 → < Access login page >`, the JSON
+  parse fails on the login HTML, and every live surface reports
+  "unreachable" while LAN probes of the same sidecar are green; the
+  sidecar CANNOT see this layer — Access blocks at the edge, the only
+  witness is the tab). SHIPPED (2026-11-29): client-side detection
+  names the expiry — JSON endpoints answering `text/html` raise a
+  "Session expired" banner with the open-a-new-tab remedy
+  (`stores/connection.ts` + `ConnectionBanner.vue`, pinned by
+  `spa/tests/session-expiry.spec.ts`); the register state survives and
+  self-heals after re-auth (SSE reconnect + next successful call).
+  The original spec is `docs/local/spa-spec-session-expiry.md`
+  (local-only). Triage unchanged: LAN sidecar green + in-tab `/api/*`
+  response is HTML → expired proxy session, remedy = re-auth in a new
+  tab. Interplay note:
   the `crossorigin="use-credentials"` manifest fix and this detection
   touch the same gate from opposite directions — credentials must ride
   the manifest request for install to work, and the app must NAME it when
@@ -266,11 +272,15 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
 - **Vite dev servers stamp `?t=` on the module graph after an HMR
   invalidation** (e.g. editing spa/src while a harness's dev server is
   running): a bare `import("/src/api/index.ts")` in a page then creates a
-  SECOND module instance whose module state the app never sees — the
-  tier2/stage2 harnesses resolve module URLs through the app's own graph
-  (fetch the transformed importer source, reuse its `?t=` stamp) before
-  dynamic imports. Symptom seen live: the WP 2.11 arrival trigger fired
-  into an orphan instance and the register never moved. Restart dev
+  SECOND module instance whose module state the app never sees — saves
+  land in one corpus, searches read another. tier2/stage2 resolve module
+  URLs through the app's own graph (fetch the transformed importer
+  source, reuse its `?t=` stamp); stage3 installs a `window.__appImport`
+  helper via addInitScript that does the same for every evaluate — use
+  it for ALL stage3 module imports, never a bare `import("/src/…")`.
+  Symptom seen live: the WP 2.11 arrival trigger fired into an orphan
+  instance and the register never moved; the same split once made
+  stage3's 2.17 save→search run against an empty corpus. Restart dev
   servers after SPA edits instead of trusting them.
 - **`vite preview` binds ::1 only** on this host: node's `fetch` (v4
   resolver) fails silently against `localhost`. offline-body-check spawns
@@ -279,6 +289,49 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
 - `sidebarPane`'s account entries show email addresses per the
   `accountLabel` setting ("identity" is opt-in) — with many accounts on one
   identity name, email mode is the disambiguator.
+
+## Second-edition UI invariants (2026-11-30 uplift — do not regress)
+
+- **Optimistic mark-read ownership** (`mail.ts`): `armReadFlip(id)` paints
+  the opened row read instantly; `scheduleMarkRead(id)` owns the delayed
+  write and refuses to arm for a record that is no longer selected;
+  `cancelMarkRead()` un-flips on abandoned opens; an explicit read write
+  bumps `readPatchSeq` and cancels the timer ONLY when the patch touches
+  the selected message. Every exit path rolls the visual flip back —
+  accepted ≠ durable, the next folder refresh reconciles.
+- **The arrival banner floats** inside the register scroller (`sticky
+  top-0` over the absolutely-positioned row stack): it takes NO flow
+  height, so mounting/unmounting it never shifts the reading position —
+  the tier2 `2.11.scrollPreserved` assertion pins the anchor row's
+  viewport position across an arrival. Never move it back into flow.
+- **The row stack is absolutely positioned** inside the register
+  scroller (virtualizer translate): the only in-flow children allowed in
+  the scroller are sticky overlays (the banner). Any in-flow sibling
+  shifts every row.
+- **detailLoading is owned by the latest open** (`openSeq` in `mail.ts`):
+  a cached open clears it; a stale fetch's finally only clears when its
+  open is still the latest. Opening a cached message while an uncached
+  fetch is in flight must never show the skeleton over the cached reader.
+- **Prefetch timers are cancelled** on pointerleave, blur and unmount —
+  a pointer sweep across rows must not fetch every body it passed.
+- **Rail sections collapse** (persisted `railCollapsedSections`) and the
+  Virtual-folders/Agenda sections are **off by default**
+  (Settings → Appearance → Rail). Rail-side create/open flows must
+  expand their collapsed section first.
+- **Connection status lives in the header** (shared `connectionHealth.ts`
+  — one probe, one `checkedAt`, 10s bound, consumed by the header chip
+  and Settings diagnostics); the rail footer keeps only the feed line and
+  the mock note.
+- **The logo is the owner's artwork** (`spa/public/logo_talaria.svg` is
+  the tracked master; `LogoMark.vue` + favicon/PWA set adapt it —
+  `pnpm icons` rasterizes from the master and asserts favicon.svg
+  matches its wing geometry): brand hues ride theme variables
+  (`--mark-navy/sky/…`, dark overrides in the identity themes) — never
+  hard-code the artwork hexes outside `style.css`/the component's vars.
+- **CI harness notes**: `tier2-mock-check.mjs` is a fifth canonical mock
+  harness (CI runs it after phase4); the offline-body harness runs
+  `continue-on-error` (see the harness list above); stage3 imports app
+  modules only via `window.__appImport`.
 
 ## Repo conventions
 
