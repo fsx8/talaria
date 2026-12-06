@@ -133,7 +133,7 @@ function composeTo() {
 </script>
 
 <template>
-  <section class="flex min-h-0 min-w-0 flex-1 flex-col bg-base-200" aria-label="Contacts">
+  <section class="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Contacts">
     <!-- page head -->
     <div class="flex h-10 flex-none items-center gap-2 border-b border-base-300 px-3">
       <h2 class="flex-none text-[15px] font-semibold tracking-[-0.01em]">Contacts</h2>

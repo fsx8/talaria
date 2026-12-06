@@ -3,15 +3,30 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+import { watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
+import { useComposeStore } from "../stores/compose";
 import { useToastStore } from "../stores/toast";
+import { useUiStore } from "../stores/ui";
 
 /**
- * Marginalia outlet (Round 3, W1 organize): the confirmation slips for
- * write actions — bottom-end, agate voice, status dot instead of emoji.
- * WP 4.4 (Tier 1): action slips carry an Undo button.
+ * The toast stack (second edition): bottom-end slips with a status dot,
+ * inline Undo, and the pause rule — while an overlay owns the interaction
+ * (composer, palette, shortcuts, rail drawer), the stack's deadlines shift
+ * forward, so an Undo slip never expires behind the user's back.
  */
 const toast = useToastStore();
+const compose = useComposeStore();
+const ui = useUiStore();
+
+watch(
+  () => compose.open || ui.paletteOpen || ui.shortcutsOpen || ui.railDrawerOpen,
+  (overlayOwns) => {
+    if (overlayOwns) toast.pause();
+    else toast.resume();
+  },
+  { immediate: true },
+);
 </script>
 
 <template>

@@ -24,19 +24,51 @@ export interface Toast {
   text: string;
   /** Reversal affordance (Undo) — present only on slips that can act. */
   action?: ToastAction;
+  /** The pause-aware expiry moment (epoch ms). While an overlay owns the
+   *  interaction, the whole stack's deadlines shift forward — an Undo slip
+   *  never expires behind the user's back (second edition). */
+  expiresAt?: number;
 }
 
 const VISIBLE_MAX = 3;
 const LIFETIME_MS = 4_200;
 /** Action slips linger longer — reading "Undo" takes a beat more. */
 const ACTION_LIFETIME_MS = 7_000;
+/** One lazy ticker serves every slip; it does nothing while paused. */
+let ticker: ReturnType<typeof setInterval> | null = null;
 
 export const useToastStore = defineStore("toast", {
   state: () => ({
     items: [] as Toast[],
     nextId: 1,
+    /** Epoch ms when the stack was paused (composer/palette/shortcuts own
+     *  the interaction) — null while running. */
+    pausedAt: null as number | null,
   }),
   actions: {
+    pause() {
+      if (this.pausedAt === null) this.pausedAt = Date.now();
+    },
+    resume() {
+      if (this.pausedAt === null) return;
+      const delta = Date.now() - this.pausedAt;
+      this.pausedAt = null;
+      for (const item of this.items) {
+        if (item.expiresAt !== undefined) item.expiresAt += delta;
+      }
+    },
+    tick() {
+      if (this.pausedAt !== null) return;
+      const now = Date.now();
+      for (const item of [...this.items]) {
+        if (item.expiresAt !== undefined && item.expiresAt <= now) this.dismiss(item.id);
+      }
+    },
+    ensureTicker() {
+      if (ticker) return;
+      const store = this;
+      ticker = setInterval(() => store.tick(), 400);
+    },
     /** Confirm a settled action (optimistic update that survived the round-trip). */
     ok(text: string) {
       this.push({ kind: "ok", text });
@@ -51,6 +83,8 @@ export const useToastStore = defineStore("toast", {
     },
     push(partial: { kind: Toast["kind"]; text: string; action?: ToastAction }) {
       const toast: Toast = { id: this.nextId++, ...partial };
+      toast.expiresAt = Date.now() + (toast.action ? ACTION_LIFETIME_MS : LIFETIME_MS);
+      this.ensureTicker();
       // Newest first among action slips: a fresh undo slip must not be
       // pushed out by unrelated noise.
       this.items.push(toast);

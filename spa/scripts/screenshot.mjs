@@ -98,7 +98,7 @@ try {
   await mPage.screenshot({ path: join(outMain, "mobile-reader.png") });
   console.log("wrote", join(outMain, "mobile-reader.png"));
   // list view too
-  await mPage.getByRole("button", { name: "Back" }).click();
+  await mPage.getByRole("button", { name: "Back", exact: true }).click();
   await mPage.waitForTimeout(400);
   await mPage.screenshot({ path: join(outMain, "mobile-list.png") });
   console.log("wrote", join(outMain, "mobile-list.png"));

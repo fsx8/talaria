@@ -33,6 +33,7 @@ export type IconName =
   | "refresh"
   | "menu"
   | "close"
+  | "dots"
   | "book"
   | "people"
   | "calendar"
@@ -308,6 +309,12 @@ defineProps<{ name: IconName; size?: number }>();
       <path d="M8 6.5V5a1.5 1.5 0 0 1 1.5-1.5h5A1.5 1.5 0 0 1 16 5v1.5" />
       <path d="M6.5 6.5 7.3 19a1.5 1.5 0 0 0 1.5 1.4h6.4a1.5 1.5 0 0 0 1.5-1.4l.8-12.5" />
       <path d="M10 10.5v6M14 10.5v6" />
+    </template>
+    <template v-else-if="name === 'dots'">
+      <!-- the kebab: overflow actions live behind it -->
+      <circle cx="12" cy="5" r="1.1" />
+      <circle cx="12" cy="12" r="1.1" />
+      <circle cx="12" cy="19" r="1.1" />
     </template>
     <!-- provider glyphs: an envelope (or a plain mark) carrying the one
          distinguishing stroke — favicon-like at 16 px, single-color

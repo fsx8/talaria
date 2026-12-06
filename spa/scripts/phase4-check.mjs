@@ -277,8 +277,9 @@ if (MODE === "mock") {
   await m.page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("Expand all"))?.click());
   await m.page.waitForTimeout(400);
   await shot(m.page, "mock-threaded-reader-mobile");
-  // on phones the switcher lives in the rail drawer
-  await m.page.getByRole("button", { name: "Back" }).click();
+  // on phones the switcher lives in the rail drawer. (exact: the header's
+  // "Check backend status" chip substring-matches "Back" otherwise.)
+  await m.page.getByRole("button", { name: "Back", exact: true }).click();
   await m.page.getByRole("button", { name: "Open folders" }).click();
   await m.page.getByRole("tab", { name: "Contacts" }).first().click();
   await m.page.waitForFunction(() => document.querySelectorAll('[aria-label="Contacts"] [role=option]').length > 3, { timeout: 10_000 });

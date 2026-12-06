@@ -18,6 +18,7 @@ import SidebarPane from "./components/SidebarPane.vue";
 import ToastOutlet from "./components/ToastOutlet.vue";
 import TopBar from "./components/TopBar.vue";
 import { useAppBadge } from "./composables/useAppBadge";
+import { useDelayedFlag } from "./composables/pending";
 import { loadBootSnapshot, persistBootSnapshot } from "./stores/boot";
 import { useAccountsStore } from "./stores/accounts";
 import { useComposeStore } from "./stores/compose";
@@ -36,6 +37,11 @@ const compose = useComposeStore();
 
 // WP 2.22: the PWA unread badge (feature-detected, opt-out, cosmetic).
 useAppBadge();
+
+// Second edition: the route loading bar — an indeterminate accent sweep
+// that appears only when a register refresh genuinely outruns the
+// fast-answer window (the same 300 ms discipline as the skeletons).
+const routePending = useDelayedFlag(() => mail.listLoading);
 
 let unsubscribe: (() => void) | null = null;
 /** WP 2.12: the connection-stream subscription (unsubscribed on unmount). */
@@ -88,7 +94,7 @@ function openMoveMenu() {
   const selector =
     mail.selectMode && mail.checkedCount > 0
       ? 'section[aria-label="Message list"] details.dropdown > summary'
-      : "article.record-sheet details.dropdown > summary";
+      : 'section[aria-label="Message reader"] details.dropdown > summary';
   const summary = document.querySelector<HTMLElement>(selector);
   summary?.click();
 }
@@ -400,19 +406,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
+  <!-- the route loading bar (second edition): earned past 300 ms, hidden
+       under reduced motion (style.css) -->
+  <div v-if="routePending" class="route-loading-bar" role="progressbar" aria-label="Loading the register" />
+
   <TopBar />
 
   <!-- WP 2.12: the honest connection strip (only when the stream is down
        or calls keep failing) -->
   <ConnectionBanner />
 
-  <div class="app-shell">
-    <!-- Register rail: persistent pane on desktop, drawer below 1024px -->
+  <div class="app-shell gap-3 p-3 max-md:gap-0 max-md:p-0 md:gap-4 md:p-4">
+    <!-- Register rail: persistent pane on desktop, drawer below 1024px.
+         Second edition: every pane is an elevated panel on the canvas. -->
     <aside
-      class="flex min-h-0 flex-col bg-base-200"
+      class="talaria-panel flex min-h-0 flex-col overflow-hidden"
       :class="
         ui.railDrawerOpen
-          ? 'max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-72 max-lg:border-r max-lg:border-base-300 max-lg:shadow-[0_0_28px_var(--sheet-shadow)]'
+          ? 'max-lg:fixed max-lg:inset-y-0 max-lg:left-0 max-lg:z-40 max-lg:w-72 max-lg:shadow-[0_0_28px_var(--sheet-shadow)] max-lg:rounded-r-2xl'
           : 'max-lg:hidden lg:flex'
       "
       aria-label="Accounts and folders"
@@ -427,24 +438,24 @@ onBeforeUnmount(() => {
       @click="ui.closeRailDrawer()"
     />
 
-    <!-- mail register: list + reader -->
+    <!-- mail register: list + reader, each its own panel -->
     <template v-if="ui.activeView === 'mail'">
-      <MessageListPane :class="ui.phoneView === 'reader' ? 'max-md:hidden' : 'flex'" class="flex min-h-0 flex-col" />
+      <MessageListPane :class="ui.phoneView === 'reader' ? 'max-md:hidden' : 'flex'" class="talaria-panel flex min-h-0 flex-col overflow-hidden" />
 
       <ReaderPane
-        class="min-h-0 flex-col"
+        class="talaria-panel min-h-0 flex-col overflow-hidden"
         :class="ui.phoneView === 'reader' ? 'flex' : 'hidden md:flex'"
       />
     </template>
 
     <!-- contacts register: search + cards (spans list + reader columns) -->
-    <ContactsView v-else-if="ui.activeView === 'contacts'" class="min-h-0 flex-col lg:col-span-2" />
+    <ContactsView v-else-if="ui.activeView === 'contacts'" class="talaria-panel min-h-0 flex-col overflow-hidden lg:col-span-2" />
 
     <!-- the week on one page -->
-    <AgendaView v-else-if="ui.activeView === 'agenda'" class="min-h-0 flex-col lg:col-span-2" />
+    <AgendaView v-else-if="ui.activeView === 'agenda'" class="talaria-panel min-h-0 flex-col overflow-hidden lg:col-span-2" />
 
     <!-- preferences (routed: /settings) -->
-    <SettingsView v-else class="min-h-0 flex-col lg:col-span-2" />
+    <SettingsView v-else class="talaria-panel min-h-0 flex-col overflow-hidden lg:col-span-2" />
   </div>
 
   <!-- review #27/#28: the phone nav is on every view (views only — the

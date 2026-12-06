@@ -354,7 +354,7 @@ await page.waitForTimeout(1200);
 await page.keyboard.press("c");
 await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
 result.steps.plainToggleOffered = await page.isVisible('[aria-label="Plain-text mode"]');
-await page.check('[aria-label="Plain-text mode"]');
+await page.click('[aria-label="Plain-text mode"]');
 await page.waitForTimeout(300);
 result.steps.plainTextareaShown = await page.isVisible('[aria-label="Message body (plain text)"]');
 await page.fill("#compose-subject", "Plain harness draft");
@@ -379,7 +379,7 @@ if (!(await plainRow.isVisible().catch(() => false))) {
   await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 15_000 });
   await page.waitForTimeout(800);
   result.steps.plainReopenedAsTextarea = await page.isVisible('[aria-label="Message body (plain text)"]');
-  result.steps.plainReopenLocked = await page.$$eval('input[aria-label="Plain-text mode"]', (els) =>
+  result.steps.plainReopenLocked = await page.$$eval('button[aria-label="Plain-text mode"], button[aria-label="Rich text mode"]', (els) =>
     els.every((el) => el.disabled),
   );
   result.steps.plainBodyVerbatim = await page.$eval(
@@ -488,9 +488,10 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
  * through the seam (getBackend().saveDraft with the draftId), then the
  * autosave probe must raise the conflict and block the write. ---- */
 {
-  // 2.16: click the Compose button (the trigger), Tab cycles INSIDE the
+  // 2.16: click the Compose button (the trigger; the rail pill since the
+  // second edition moved the entry there), Tab cycles INSIDE the
   // sheet, Escape closes and hands focus back to the trigger.
-  await page.click('button:has-text("Compose")');
+  await page.click('aside button:has-text("Compose")');
   await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
   // 2.17 setup: a real saved draft with an aged open timestamp
   await page.evaluate(async () => {

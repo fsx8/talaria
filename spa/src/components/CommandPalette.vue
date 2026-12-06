@@ -180,7 +180,7 @@ function onInputKeydown(event: KeyboardEvent) {
       @keydown="onInputKeydown"
     >
       <div
-        class="w-full max-w-[520px] overflow-hidden rounded-field border border-base-300 bg-base-100 shadow-[0_16px_48px_var(--sheet-shadow)]"
+        class="w-full max-w-[520px] overflow-hidden rounded-box border border-base-300 bg-base-100 shadow-[0_16px_48px_var(--sheet-shadow)]"
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
@@ -218,7 +218,7 @@ function onInputKeydown(event: KeyboardEvent) {
               role="option"
               :aria-selected="item.flatIndex === activeIndex"
               class="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
-              :class="item.flatIndex === activeIndex ? 'bg-base-300/60' : ''"
+              :class="item.flatIndex === activeIndex ? 'bg-primary/10' : ''"
               @mousemove="activeIndex = item.flatIndex"
               @click="execute(item)"
             >
@@ -231,7 +231,7 @@ function onInputKeydown(event: KeyboardEvent) {
                out — the top actions plus a register search for the term -->
           <template v-if="results.length === 0 && fallbackItems.length > 0">
             <p class="agate px-3 pb-1 pt-2" role="status">
-              Nothing jumps by that name — the places you can go:
+              No matches — the places you can go:
             </p>
             <button
               v-for="item in fallbackItems"
@@ -251,8 +251,14 @@ function onInputKeydown(event: KeyboardEvent) {
             Nothing matches — the palette jumps to places, not messages.
           </p>
         </div>
-        <p class="agate border-t border-base-300 px-3 py-1.5 text-base-content/65">
-          ↑ ↓ move · Enter jumps · Esc closes
+        <p class="agate flex items-center gap-2 border-t border-base-300 px-3 py-1.5 text-base-content/65">
+          <span class="kbd kbd-sm font-sans text-[10px]">↑</span>
+          <span class="kbd kbd-sm font-sans text-[10px]">↓</span>
+          move ·
+          <span class="kbd kbd-sm font-sans text-[10px]">↵</span>
+          jump ·
+          <span class="kbd kbd-sm font-sans text-[10px]">Esc</span>
+          close
         </p>
       </div>
     </div>

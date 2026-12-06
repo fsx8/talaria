@@ -164,10 +164,12 @@ const batchButtonsInsidePane = (p) =>
   const { ctx, p } = await newPage(1366, 768);
   await clickMailRow(p);
   result.steps.toolbar1366 = await p.evaluate(() => {
-    // review #3: the counter left the toolbar for the subject block
+    // review #3: the counter left the toolbar for the subject block;
+    // second edition: Print lives in the More-actions kebab (a summary's
+    // next element sibling chain), so the viewport check reads the kebab
     const counter = [...document.querySelectorAll("article.record-sheet span")].find((s) => /of \d+ shown/.test(s.textContent ?? ""));
     const toolbar = document.querySelector("article .flex.flex-wrap.items-center.gap-1");
-    const printBtn = toolbar?.querySelector('button[aria-label="Print this record"]');
+    const printBtn = toolbar?.querySelector('summary[aria-label="More actions"]');
     const cr = counter?.getBoundingClientRect();
     const pr = printBtn?.getBoundingClientRect();
     return {
@@ -466,14 +468,18 @@ const batchButtonsInsidePane = (p) =>
   );
 
   // WP 4.2: Run filters appears only when scoped; running files the seeded
-  // row away and the toast names the skipped rule.
+  // row away and the toast names the skipped rule. The control lives in the
+  // head kebab since the second edition — open it to reach it.
   result.steps.runFiltersUnscoped = !(await p.isVisible('button[aria-label="Sync now"], button[aria-label="Run filters"]')) || !(await p.isVisible('button[aria-label="Run filters"]'));
   await p.locator("aside button", { hasText: "Inbox" }).first().click();
   await p.waitForTimeout(1_200);
+  await p.click('[data-testid="list-head-kebab"] summary');
   const runBtn = p.locator('button[aria-label="Run filters"]');
   result.steps.runFiltersScoped = await runBtn.isVisible();
   await runBtn.click();
   await p.waitForTimeout(1_500);
+  await p.keyboard.press("Escape"); // the kebab re-closes over the rows otherwise
+  await p.waitForTimeout(300);
   result.steps.runFiltersSkipToast = await p.$$eval(".toast", (els) =>
     els.some((t) => (t.textContent ?? "").includes("Weekly digest (not Manually Run)")),
   );
@@ -591,8 +597,12 @@ const batchButtonsInsidePane = (p) =>
   await p2.waitForTimeout(900);
   await trashBtn2.click();
   await p2.waitForTimeout(1_200);
+  // the Empty control lives in the head kebab since the second edition
+  await p2.click('[data-testid="list-head-kebab"] summary');
   result.steps.emptyButtonProbeOn = await p2.isVisible('[aria-label="Empty Trash — permanent"]');
   await p2.click('[aria-label="Empty Trash — permanent"]');
+  await p2.keyboard.press("Escape"); // the kebab re-closes over the rows otherwise
+  await p2.waitForTimeout(300);
   await p2.waitForSelector("[role=alertdialog]", { timeout: 6_000 });
   // the count comes from a fresh countOnly call — wait for it to land
   result.steps.emptyDialogCount = await p2
@@ -620,6 +630,40 @@ const batchButtonsInsidePane = (p) =>
   await p2.waitForTimeout(1_200);
   result.steps.emptyRefusedUnscoped = (await p2.$$eval('[aria-label="Empty Trash — permanent"]', (els) => els.length)) === 0;
   await ctx2.close();
+}
+
+/* ---- Item B: scope-switch sanity (owner report 2026-12). The boot walk
+ * auto-selects account 1 for the folder tree while the register sits on
+ * All mail — clicking THAT account row used to dead-end on the
+ * selectedAccountId early-return (head stayed "All mail"). After the fix
+ * the click lands the INBOX scope; account 2 → Sent → All mail → account 1
+ * walks every branch of the same seam. ---- */
+{
+  const { ctx, p } = await newPage(1440, 900);
+  const headText = () => p.$eval('[data-testid="register-head"] h2', (el) => el.textContent?.trim());
+  // fresh boot: register on All mail, account 1 pre-marked current
+  result.steps["scope.startAllMail"] = (await headText()) === "All mail";
+  await p.locator('[data-testid="account-row"]').first().click();
+  await p.waitForTimeout(1_200);
+  result.steps["scope.firstAccountLandsInbox"] = /Inbox/i.test((await headText()) ?? "");
+  result.steps["scope.inboxRowMarkedCurrent"] = await p.evaluate(() => {
+    const rows = [...document.querySelectorAll('[data-testid="folder-scroll"] button[aria-current="true"]')];
+    return rows.length === 1 && /Inbox/i.test(rows[0]?.textContent ?? "");
+  });
+  await p.locator('[data-testid="account-row"]').nth(1).click();
+  await p.waitForTimeout(1_200);
+  result.steps["scope.secondAccountLandsInbox"] = /Inbox/i.test((await headText()) ?? "");
+  await p.locator("aside button", { hasText: "Sent" }).first().click();
+  await p.waitForTimeout(1_200);
+  result.steps["scope.sentScope"] = (await headText()) === "Sent";
+  await p.locator("aside button", { hasText: "All mail" }).first().click();
+  await p.waitForTimeout(1_200);
+  result.steps["scope.backToAllMail"] = (await headText()) === "All mail";
+  // and the fixed path again, now from a real account switch
+  await p.locator('[data-testid="account-row"]').first().click();
+  await p.waitForTimeout(1_200);
+  result.steps["scope.firstAccountAgainInbox"] = /Inbox/i.test((await headText()) ?? "");
+  await ctx.close();
 }
 
 result.steps.errorsCount = result.errors.length;

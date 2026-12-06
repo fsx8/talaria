@@ -8,9 +8,10 @@ import AccountIcon from "./AccountIcon.vue";
 import IconGlyph from "./IconGlyph.vue";
 import ThemePicker from "./ThemePicker.vue";
 import { getBackend } from "../api";
-import type { CacheSnapshotInfo, FilterRule, HealthInfo } from "../api";
+import type { CacheSnapshotInfo, FilterRule } from "../api";
 import type { Account } from "../api/types";
 import { PICKABLE_PROVIDERS, PROVIDER_GLYPH, PROVIDER_NAMES, type ProviderId } from "../composables/providerIcon";
+import { useConnectionHealth } from "../composables/connectionHealth";
 import { useAccountsStore } from "../stores/accounts";
 import { useCapabilitiesStore } from "../stores/capabilities";
 import { useComposeStore } from "../stores/compose";
@@ -40,21 +41,23 @@ const compose = useComposeStore();
 
 const appVersion = __APP_VERSION__;
 
-const health = ref<HealthInfo | null>(null);
-const healthChecking = ref(false);
+/* the sticky section nav (second edition): ids match the panel cards
+ * below; jumpToSection scrolls the settings scroll container to them */
+const settingsSections = [
+  { id: "settings-appearance", label: "Appearance" },
+  { id: "settings-reading", label: "Reading & mail" },
+  { id: "settings-search", label: "Search" },
+  { id: "settings-privacy", label: "Privacy" },
+  { id: "settings-rules", label: "Incoming rules" },
+  { id: "settings-accounts", label: "Accounts" },
+  { id: "settings-diagnostics", label: "Diagnostics" },
+] as const;
 
-async function checkHealth() {
-  healthChecking.value = true;
-  try {
-    health.value = await getBackend().getHealth();
-  } catch (cause) {
-    if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
-    health.value = { ok: false };
-  } finally {
-    healthChecking.value = false;
-    healthCheckedAt.value = Date.now();
-    tickHealthAge();
-  }
+const activeSection = ref<string>("settings-appearance");
+
+function jumpToSection(id: string) {
+  activeSection.value = id;
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 /* ---- WP 4.7: the answer-cache widget (feature-detected) ---- */
@@ -185,6 +188,18 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
 const healthCheckedAt = ref<number | null>(null);
 const healthAge = ref("");
 let healthAgeTimer: ReturnType<typeof setInterval> | null = null;
+
+/* The shared health probe (composables/connectionHealth.ts) — the header
+ * chip and the rail already read it; Diagnostics joins instead of polling
+ * a second time. `healthCheckedAt` stays local (the "checked N s ago" line). */
+const { health, checking: healthChecking, checkHealth: probeHealth } = useConnectionHealth();
+
+/** Diagnostics' own stamp: run the shared probe, then mark when it answered. */
+async function checkHealth() {
+  await probeHealth();
+  healthCheckedAt.value = Date.now();
+  tickHealthAge();
+}
 
 function tickHealthAge() {
   if (healthCheckedAt.value === null) {
@@ -336,7 +351,7 @@ const appearanceSummary = computed(
 </script>
 
 <template>
-  <section class="flex min-h-0 min-w-0 flex-1 flex-col bg-base-200" aria-label="Settings">
+  <section class="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="Settings">
     <!-- page head -->
     <div class="flex h-10 flex-none items-center gap-2 border-b border-base-300 px-3">
       <button
@@ -353,12 +368,27 @@ const appearanceSummary = computed(
       </span>
     </div>
 
-    <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain">
-      <div class="mx-auto w-full max-w-[680px] px-4 pb-10 pt-4">
+    <div class="min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-smooth">
+      <div class="mx-auto flex w-full max-w-[920px] gap-8 px-4 pb-10 pt-4">
+        <!-- the sticky section nav (second edition): sections are titled
+             panels, the nav answers "where can I what?" at a glance -->
+        <nav class="sticky top-4 hidden h-fit w-40 flex-none flex-col gap-0.5 lg:flex" aria-label="Settings sections">
+          <button
+            v-for="section in settingsSections"
+            :key="section.id"
+            type="button"
+            class="rounded-full px-3 py-1.5 text-left text-[13px] transition-colors"
+            :class="activeSection === section.id ? 'bg-primary/10 font-semibold text-base-content' : 'text-base-content/70 hover:bg-base-300/50'"
+            @click="jumpToSection(section.id)"
+          >
+            {{ section.label }}
+          </button>
+        </nav>
+        <div class="flex w-full min-w-0 flex-col">
         <!-- Appearance — COLLAPSED by default (item 6): the summary names
              the current theme and density so the closed card still says
              what it holds. -->
-        <details class="card border border-base-300 bg-base-100" :open="appearanceOpen || undefined" data-testid="appearance-group">
+        <details id="settings-appearance" class="card scroll-mt-4 border border-base-300 bg-base-100" :open="appearanceOpen || undefined" data-testid="appearance-group">
           <summary
             class="card-body cursor-pointer list-none gap-1 p-4 md:p-5 [&::-webkit-details-marker]:hidden"
             aria-label="Appearance — expand or collapse"
@@ -444,6 +474,48 @@ const appearanceSummary = computed(
 
             <hr class="border-base-300" />
 
+            <!-- Item A: the rail feature toggles (both DEFAULT OFF). When
+                 off, the virtual-folder section / the docked agenda widget
+                 do not render in the rail at all — the Searches section and
+                 the account list are core and stay. -->
+            <fieldset class="space-y-2" data-testid="rail-group">
+              <legend class="text-[12.5px] font-medium">Rail</legend>
+              <label
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
+              >
+                <span class="min-w-0">
+                  <span class="block text-[12.5px] font-medium">Virtual folders in the rail</span>
+                  <span class="agate block">Show the Thunderbird virtual folders (and the small create form) as a rail section below the folder tree. Off keeps them out of the rail entirely.</span>
+                </span>
+                <input
+                  class="toggle toggle-primary toggle-sm flex-none"
+                  type="checkbox"
+                  :checked="settings.showRailVirtual"
+                  :aria-label="settings.showRailVirtual ? 'Virtual folders are shown in the rail' : 'Virtual folders are hidden from the rail'"
+                  data-testid="rail-virtual-toggle"
+                  @change="settings.setShowRailVirtual(($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+              <label
+                class="flex cursor-pointer items-center justify-between gap-3 rounded-field border border-base-300 px-3 py-2 transition-colors hover:bg-base-300/50"
+              >
+                <span class="min-w-0">
+                  <span class="block text-[12.5px] font-medium">Upcoming agenda in the rail</span>
+                  <span class="agate block">Dock the next seven days at the bottom of the rail. The Agenda page is always available from the view switcher regardless of this switch.</span>
+                </span>
+                <input
+                  class="toggle toggle-primary toggle-sm flex-none"
+                  type="checkbox"
+                  :checked="settings.showRailAgenda"
+                  :aria-label="settings.showRailAgenda ? 'The agenda is docked in the rail' : 'The agenda is not docked in the rail'"
+                  data-testid="rail-agenda-toggle"
+                  @change="settings.setShowRailAgenda(($event.target as HTMLInputElement).checked)"
+                />
+              </label>
+            </fieldset>
+
+            <hr class="border-base-300" />
+
             <!-- WP 2.22: the PWA app-icon badge (feature-detected; the
                  control stays, the API quietly does nothing where absent) -->
             <label
@@ -467,7 +539,7 @@ const appearanceSummary = computed(
 
         <!-- Reading & mail (item 6): the reader and the actions the
              register offers, one group. -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
+        <div id="settings-reading" class="card mt-4 scroll-mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
             <h3 class="card-title text-[13px] font-semibold">Reading &amp; mail</h3>
 
@@ -593,7 +665,7 @@ const appearanceSummary = computed(
 
 
         <!-- Search (Stage 2): the implicit scope of typed queries -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
+        <div id="settings-search" class="card mt-4 scroll-mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
             <h3 class="card-title text-[13px] font-semibold">Search</h3>
 
@@ -636,7 +708,7 @@ const appearanceSummary = computed(
         </div>
 
         <!-- Privacy (Stage 2): the remote-image consent gate -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
+        <div id="settings-privacy" class="card mt-4 scroll-mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
             <h3 class="card-title text-[13px] font-semibold">Privacy</h3>
 
@@ -769,7 +841,7 @@ const appearanceSummary = computed(
 
         <!-- WP 4.3: Incoming rules (read-only) — sits between Privacy and
              Accounts; hidden when the seam lacks the read or it errored -->
-        <div v-if="filterRules !== null" class="card mt-4 border border-base-300 bg-base-100">
+        <div v-if="filterRules !== null" id="settings-rules" class="card mt-4 scroll-mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
             <h3 class="card-title text-[13px] font-semibold">Incoming rules</h3>
             <p class="agate">
@@ -824,7 +896,7 @@ const appearanceSummary = computed(
              preference editors (display name, hue, provider glyph,
              mark-as-read). Everything here is client-side preference —
              the intro says so honestly. -->
-        <div class="card mt-4 border border-base-300 bg-base-100">
+        <div id="settings-accounts" class="card mt-4 scroll-mt-4 border border-base-300 bg-base-100">
           <div class="card-body gap-4 p-4 md:p-5">
             <h3 class="card-title text-[13px] font-semibold">Accounts</h3>
             <p class="agate">
@@ -1007,7 +1079,7 @@ const appearanceSummary = computed(
         <!-- Review #19: ONE collapsed Diagnostics section holds the
              engineer-facing facts — connection, capability matrix, the
              posture notes — with plain language on the summary line. -->
-        <details class="card mt-4 border border-base-300 bg-base-100">
+        <details id="settings-diagnostics" class="card mt-4 scroll-mt-4 border border-base-300 bg-base-100">
           <summary
             class="card-body cursor-pointer list-none gap-1 p-4 md:p-5 [&::-webkit-details-marker]:hidden"
             aria-label="Diagnostics — expand or collapse"
@@ -1216,6 +1288,7 @@ const appearanceSummary = computed(
             </div>
           </div>
         </details>
+        </div>
       </div>
     </div>
   </section>

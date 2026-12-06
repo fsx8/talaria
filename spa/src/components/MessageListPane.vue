@@ -4,12 +4,13 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { useVirtualizer } from "@tanstack/vue-virtual";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import IconGlyph from "./IconGlyph.vue";
 import MessageRow from "./MessageRow.vue";
 import MoveMenu from "./MoveMenu.vue";
 import RowContextMenu from "./RowContextMenu.vue";
 import TagPicker from "./TagPicker.vue";
+import ToolbarOverflow from "./ui/ToolbarOverflow.vue";
 import { groupCount } from "../composables/format";
 import { vDismiss } from "../composables/dismiss";
 import { filterPage, quickFilterActive, type QuickFilterState } from "../composables/quickFilter";
@@ -28,6 +29,16 @@ import { useUiStore } from "../stores/ui";
 const mail = useMailStore();
 const ui = useUiStore();
 const settings = useSettingsStore();
+
+/* Second edition: the boot arrival stagger — rows rise in one by one for
+ * the first paint only (the class drops before any later scope switch,
+ * so navigating folders never re-animates the list). */
+const bootStagger = ref(true);
+onMounted(() => {
+  setTimeout(() => {
+    bootStagger.value = false;
+  }, 1_400);
+});
 const accounts = useAccountsStore();
 const compose = useComposeStore();
 
@@ -124,9 +135,19 @@ const virtualizer = useVirtualizer(
 const virtualItems = computed(() => virtualizer.value.getVirtualItems());
 const totalHeight = computed(() => virtualizer.value.getTotalSize());
 
+/* ---- Mailflare parity (uplift item E): the active row stays in view. ----
+ * Every selection change (keyboard j/k, a click, a scope arrival) scrolls
+ * only when the row is genuinely out of view — scrolling on a plain click
+ * would fight the user's own scroll. Keyboard walks additionally move DOM
+ * focus onto the row, so Shift-tabbing and screen-cursor reading follow
+ * the selection instead of drifting behind it. */
+
+/** How far a row may sit from the viewport edge before walking scrolls. */
+const EDGE_PAD = 1;
+
 watch(
   () => mail.selectedIndex,
-  (index) => {
+  async (index, previous) => {
     if (index < 0) return;
     const rowIndex = rowIndexOfMessage(index);
     if (rowIndex < 0) return;
@@ -134,9 +155,16 @@ watch(
     if (items.length === 0) return;
     const first = items[0]!.index;
     const last = items[items.length - 1]!.index;
-    if (rowIndex < first + 1 || rowIndex > last - 1) {
+    if (rowIndex < first + EDGE_PAD || rowIndex > last - EDGE_PAD) {
       virtualizer.value.scrollToIndex(rowIndex, { align: "auto" });
     }
+    // Keyboard-driven walks carry focus with the selection (the w1 pin:
+    // focus follows selection). Pointer clicks keep their own focus.
+    const walkedByKeyboard = previous !== undefined && previous >= 0 && mail.selectedIndex === index;
+    if (!walkedByKeyboard) return;
+    await nextTick();
+    const row = scrollRef.value?.querySelector(`[data-row-id="${mail.selectedId}"]`);
+    (row as HTMLElement | null)?.focus({ preventScroll: true });
   },
 );
 
@@ -162,8 +190,14 @@ function showArrivals() {
 }
 
 // When a refresh swaps the page under a user scrolled well past the top,
-// the viewport stays where it was (the arrivals wait behind the banner).
-// At the top, arrivals render immediately — no banner, no waiting.
+// the arrivals wait behind the floating banner (which lives INSIDE the
+// scroller and never shifts layout). Owner finding, 2026-12-05: the
+// prepended arrival inflates the virtualizer's measured prefix by one
+// row — the user's content visibly slides down even though scrollTop is
+// nominally "preserved". Compensation by arithmetic keeps missing the
+// virtualizer's async re-measure, so: let the swap SETTLE (double rAF +
+// a beat), measure the anchor row's real drift, correct once. One-shot,
+// no oscillation with the virtualizer's own adjustments.
 watch(
   () => mail.messages,
   async () => {
@@ -174,11 +208,21 @@ watch(
       if (mail.pendingNewIds.length > 0) mail.clearPendingArrivals();
       return;
     }
-    if (!mail.selectedId) return;
+    // the topmost rendered row before the swap
+    const anchor = el.querySelector<HTMLElement>("[data-row-id]");
+    const anchorId = anchor?.getAttribute("data-row-id");
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    if (!anchorId || anchorTop === undefined) return;
+    // settle: nextTick (DOM swap) → two frames (virtualizer measure/adjust)
     await nextTick();
-    if (scrollRef.value && scrollRef.value.scrollHeight >= saved) {
-      scrollRef.value.scrollTop = saved;
-    }
+    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise((r) => setTimeout(r, 60));
+    const scroller = scrollRef.value;
+    if (!scroller) return;
+    const moved = scroller.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(anchorId)}"]`);
+    if (!moved) return;
+    const delta = moved.getBoundingClientRect().top - anchorTop;
+    if (Math.abs(delta) > 1) scroller.scrollTop += delta;
   },
 );
 
@@ -442,12 +486,12 @@ function batchFlag() {
 </script>
 
 <template>
-  <section class="flex min-h-0 flex-1 flex-col bg-base-200" aria-label="Message list">
+  <section class="flex min-h-0 flex-1 flex-col" aria-label="Message list">
     <!-- page head: scope, tally, filters — or the batch bar in select mode.
          Wraps when the pane runs narrow so no control (Done!) ever leaves
          the pane — leaving selection mode must work on a phone. -->
-    <div data-testid="register-head" class="flex min-h-10 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-3 py-1">
-      <h2 class="min-w-0 truncate text-[15px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
+    <div data-testid="register-head" class="flex min-h-12 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-4 py-2 transition-colors" :class="mail.selectMode && selectAllowed ? 'bg-primary/10' : ''">
+      <h2 class="min-w-0 truncate text-[16px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
       <!-- WP 2.4: while the quick filter narrows, the tally says what it
            counts — the loaded page only, never the server's total. -->
       <!-- the pending line rides the tally's slot while a refresh walks
@@ -459,7 +503,7 @@ function batchFlag() {
         role="status"
         data-testid="register-pending"
       >
-        Consulting the register…
+        Loading…
       </span>
       <span
         v-if="!mail.listLoading && quickFilterOn"
@@ -562,16 +606,19 @@ function batchFlag() {
           >
             <IconGlyph name="mail-open" :size="13" />
           </button>
-          <!-- date range with its label (desktop; rows in the Filter panel on phones) -->
+          <!-- date range (desktop; rows in the Filter panel on phones).
+               Icon-only while the default range is on; the active label
+               becomes visible text the moment a range is chosen (the
+               a11y floor: active values carry visible text). -->
           <details ref="rangeMenu" v-dismiss class="dropdown dropdown-end hidden md:block">
             <summary
-              class="btn btn-sm h-7 gap-1 px-2 text-[12px]"
+              class="btn btn-sm h-7 gap-1 px-1.5"
               :class="mail.dateRange !== 'default' ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
               :aria-label="`Date range: ${activeRangeLabel}`"
               title="Date range of the register page"
             >
               <IconGlyph name="calendar" :size="12" />
-              {{ activeRangeLabel }}
+              <span v-if="mail.dateRange !== 'default'" class="text-[12px]">{{ activeRangeLabel }}</span>
             </summary>
             <div class="dropdown-content z-30 mt-1 w-60 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Date range">
               <button
@@ -653,46 +700,60 @@ function batchFlag() {
           >
             <IconGlyph name="check-square" :size="13" />
           </button>
-          <!-- WP 3.1: the scoped register's Sync-now (item 5: icon-only) -->
-          <button
-            v-if="canSync && accounts.scopeFolder"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-base-content/70"
-            :disabled="accounts.isSyncing(accounts.scopeFolder)"
-            :title="accounts.isSyncing(accounts.scopeFolder) ? 'Checking the folder…' : `Sync now — check ${mail.scopeLabel} for new mail`"
-            aria-label="Sync now: check the scoped folder for new mail"
-            @click="accounts.syncFolder(accounts.scopeFolder)"
+
+          <!-- the head kebab (second edition): the rare, write-leaning
+               controls — sync, empty, run-filters — behind one dots glyph.
+               Select and list-mode stay visible (triage-primary); phones
+               keep their copies inside the Filter panel. -->
+          <ToolbarOverflow
+            class="hidden flex-none md:block"
+            label="List actions"
+            data-testid="list-head-kebab"
           >
-            <IconGlyph name="refresh" :size="12" :class="accounts.isSyncing(accounts.scopeFolder) ? 'animate-spin' : ''" />
-          </button>
-          <!-- WP 7.3: Empty Trash/Junk — the app's one confirm dialog,
-               probe-gated per kind, offered only when scoped to the folder
-               itself; the count comes from a fresh countOnly call
-               (item 5: icon-only, error-tinted, title carries permanence) -->
-          <button
-            v-if="canEmptySeam && accounts.scopeIsDiscarded && emptyTarget"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-error/80 hover:text-error"
-            :disabled="emptyBusy"
-            :title="`Empty ${mail.scopeLabel} — permanent`"
-            :aria-label="`Empty ${mail.scopeLabel} — permanent`"
-            @click="openEmptyDialog"
-          >
-            <IconGlyph name="trash" :size="12" />
-          </button>
-          <!-- WP 4.2: run the account's manually-run filters on the scope
-               (item 5: funnel glyph, icon-only) -->
-          <button
-            v-if="canRunFilters && accounts.scopeFolder && mail.actionsVisible"
-            type="button"
-            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-base-content/70"
-            :disabled="mail.writeBusy"
-            title="Run this account's manually-run filters on the scoped folder — a batch of reversible moves"
-            aria-label="Run filters"
-            @click="mail.runFilters()"
-          >
-            <IconGlyph name="filter" :size="12" />
-          </button>
+            <template #default>
+              <!-- WP 3.1: the scoped register's Sync-now -->
+              <button
+                v-if="canSync && accounts.scopeFolder"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                :disabled="accounts.isSyncing(accounts.scopeFolder)"
+                :title="accounts.isSyncing(accounts.scopeFolder) ? 'Checking the folder…' : `Sync now — check ${mail.scopeLabel} for new mail`"
+                aria-label="Sync now: check the scoped folder for new mail"
+                @click.prevent="accounts.syncFolder(accounts.scopeFolder)"
+              >
+                <IconGlyph name="refresh" :size="13" :class="accounts.isSyncing(accounts.scopeFolder) ? 'animate-spin' : ''" />
+                Sync this folder now
+              </button>
+              <!-- WP 7.3: Empty Trash/Junk — the app's one confirm dialog,
+                   probe-gated per kind, offered only when scoped to the
+                   folder itself; the count comes from a fresh countOnly call -->
+              <button
+                v-if="canEmptySeam && accounts.scopeIsDiscarded && emptyTarget"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] text-error/80 hover:bg-base-300/60 hover:text-error"
+                :disabled="emptyBusy"
+                :title="`Empty ${mail.scopeLabel} — permanent`"
+                :aria-label="`Empty ${mail.scopeLabel} — permanent`"
+                @click.prevent="openEmptyDialog"
+              >
+                <IconGlyph name="trash" :size="13" />
+                Empty {{ mail.scopeLabel }} — permanent
+              </button>
+              <!-- WP 4.2: run the account's manually-run filters on the scope -->
+              <button
+                v-if="canRunFilters && accounts.scopeFolder && mail.actionsVisible"
+                type="button"
+                class="flex w-full items-center gap-2 rounded-field px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                :disabled="mail.writeBusy"
+                title="Run this account's manually-run filters on the scoped folder — a batch of reversible moves"
+                aria-label="Run filters"
+                @click.prevent="mail.runFilters()"
+              >
+                <IconGlyph name="filter" :size="13" />
+                Run filters
+              </button>
+            </template>
+          </ToolbarOverflow>
 
           <!-- THE Filter disclosure (review #9): everything that narrows or
                re-cuts the page, one menu, badged with the active count.
@@ -893,40 +954,53 @@ function batchFlag() {
       </div>
     </div>
 
-    <!-- WP 2.11: the in-list arrival banner — the register announces new
-         entries and lets the reader pull them in; never auto-inserted -->
-    <div
-      v-if="mail.pendingNewIds.length > 0"
-      class="flex flex-none items-center gap-2 border-b border-base-300 bg-base-200 px-3 py-1"
-      role="status"
-      data-testid="arrival-banner"
-    >
-      <span class="agate flex-1 truncate">
-        {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "entry" : "entries" }} — waiting at the top of the page
-      </span>
-      <button
-        type="button"
-        class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
-        aria-label="Show the new entries"
-        data-testid="arrival-show"
-        @click="showArrivals"
-      >
-        Show
-      </button>
-    </div>
+    <!-- WP 2.11's in-flow arrival banner retired: it sat ABOVE the scroller,
+         stole viewport height, and the virtualizer's re-measure turned that
+         into a reading-position drift (owner finding, 2026-12-05). The
+         banner now floats inside the scroller (see below the head). -->
 
-    <!-- the register page -->
+    <!-- the register page. The arrival banner FLOATS over the top edge of
+         this scroller (absolute, inside the scrollable) instead of sitting
+         in flow above it — new mail must never shift the reading position
+         (owner finding, 2026-12-05: the in-flow banner stole viewport
+         height and the virtualizer's re-measure turned that into a drift
+         no scroll patch could match). It shows only while the user is
+         scrolled away from the top — where it auto-clears anyway. -->
     <div
       ref="scrollRef"
-      class="min-h-0 flex-1 overflow-y-auto overscroll-contain"
+      class="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
       data-testid="register-scroll"
       @scroll.passive="onScroll"
     >
-      <!-- loading skeleton (delayed: earned only past the 300 ms window) -->
-      <div v-if="listPending && rows.length === 0" class="space-y-3 px-3 py-3" aria-hidden="true" data-testid="register-skeleton">
-        <div v-for="i in 9" :key="i" class="space-y-1.5 py-1">
-          <div class="skeleton h-3 w-1/3" />
-          <div class="skeleton h-3" :style="{ width: `${55 + ((i * 13) % 30)}%` }" />
+      <div
+        v-if="mail.pendingNewIds.length > 0"
+        class="absolute inset-x-0 top-0 z-10 flex flex-none items-center gap-2 border-b border-base-300 bg-primary/10 px-4 py-2 shadow-[0_2px_8px_var(--sheet-shadow)]"
+        role="status"
+        data-testid="arrival-banner"
+      >
+        <span class="agate flex-1 truncate">
+          {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "message" : "messages" }} — waiting at the top of the page
+        </span>
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
+          aria-label="Show the new entries"
+          data-testid="arrival-show"
+          @click="showArrivals"
+        >
+          Show
+        </button>
+      </div>
+      <!-- loading skeleton (delayed: earned only past the 300 ms window),
+           cut to the row's own rhythm: avatar disc + three lines -->
+      <div v-if="listPending && rows.length === 0" class="space-y-5 px-4 py-5" aria-hidden="true" data-testid="register-skeleton">
+        <div v-for="i in 7" :key="i" class="grid grid-cols-[38px_1fr] gap-x-3">
+          <span class="skeleton h-[34px] w-[34px] !rounded-full" />
+          <span class="space-y-1.5 pt-0.5">
+            <span class="skeleton h-3" :style="{ width: `${30 + ((i * 17) % 30)}%` }" />
+            <span class="skeleton h-3" :style="{ width: `${55 + ((i * 13) % 30)}%` }" />
+            <span class="skeleton h-2.5 w-2/3" />
+          </span>
         </div>
         <span class="sr-only">Loading messages…</span>
       </div>
@@ -944,7 +1018,7 @@ function batchFlag() {
       <div v-else-if="!mail.listLoading && rows.length === 0" class="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
         <IconGlyph name="inbox" :size="26" class="text-base-content/55" />
         <p class="text-[13px] font-semibold">
-          {{ quickFilterOn ? "Nothing on this page matches the filter" : mail.searchText ? "Nothing filed matches your search" : `Nothing filed under ${mail.scopeLabel}` }}
+          {{ quickFilterOn ? "Nothing on this page matches the filter" : mail.searchText ? "No results" : `Nothing in ${mail.scopeLabel} yet` }}
         </p>
         <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
           {{
@@ -973,10 +1047,14 @@ function batchFlag() {
         </button>
       </div>
 
-      <!-- rows (virtualized; entries or group rows per list mode) -->
+      <!-- rows (virtualized; entries or group rows per list mode). On the
+           first paint after boot the rows arrive with a 20ms-per-row
+           stagger (capped at 12 rows); the class drops after the moment
+           passes so later scope switches never re-animate. -->
       <div
         v-else
         class="relative w-full"
+        :class="bootStagger ? 'boot-stagger' : ''"
         :style="{ height: `${totalHeight}px` }"
         :data-density="settings.density"
         role="listbox"
@@ -988,7 +1066,7 @@ function batchFlag() {
           :data-index="item.index"
           :ref="(el) => virtualizer.measureElement(el as Element | null)"
           class="absolute left-0 top-0 w-full"
-          :style="{ transform: `translateY(${item.start}px)` }"
+          :style="{ transform: `translateY(${item.start}px)`, '--row-i': item.index }"
         >
           <MessageRow
             v-if="entryOf(item.index)"

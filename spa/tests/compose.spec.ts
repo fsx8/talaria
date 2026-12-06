@@ -567,8 +567,9 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     // Earlier tests schedule real-timer mark-as-read callbacks; under
     // full-suite load one can fire into this test's fresh pinia between
     // openDraft's awaits — wait for the sheet state to settle instead of
-    // racing it.
-    await vi.waitFor(() => expect(compose.open).toBe(true));
+    // racing it. The settle can outrun vi.waitFor's 1s default on a cold
+    // runner (seen in CI twice), so give it the explicit 8s window.
+    await vi.waitFor(() => expect(compose.open).toBe(true), { timeout: 8_000 });
     expect(compose.draftId).toBe(id);
     return { compose, backend, id, draftsPath };
   }
