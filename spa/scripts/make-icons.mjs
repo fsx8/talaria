@@ -3,14 +3,16 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /**
- * Generates the PWA icon set from the authored favicon mark by rasterizing
- * it with the local Playwright chromium (no system image tools needed).
+ * Generates the PWA icon set from the owner's mark by rasterizing it with
+ * the local Playwright chromium (no system image tools needed).
  * Output: public/pwa-192.png, public/pwa-512.png,
  * public/pwa-192-maskable.png, public/pwa-512-maskable.png,
- * public/apple-touch-icon.png — provenance: generated from favicon.svg art.
+ * public/apple-touch-icon.png — provenance: rasterized from
+ * public/logo_talaria.svg (the favicon.svg adaptation matches it exactly;
+ * re-run after any artwork change).
  */
 
-import { readdirSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
@@ -36,17 +38,22 @@ function findChrome() {
   throw new Error("No cached Playwright chromium found — install one or set CHROME_PATH.");
 }
 
-const MARK = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
-  <rect x="0" y="0" width="24" height="24" rx="5" fill="#F3F2EE"/>
-  <g stroke="#2D5DA8" stroke-width="1.1" opacity="0.55">
-    <line x1="4.5" y1="17" x2="19.5" y2="17"/>
-    <line x1="4.5" y1="20" x2="19.5" y2="20"/>
-  </g>
-  <path d="M4 12.6 C 6.4 6.6, 12.2 3.2, 20.2 3.4 C 16.6 5.2, 14.6 7.4, 13.2 10.4 C 10.4 10.2, 7 11.2, 4 12.6 Z" fill="#1C2430"/>
-  <circle cx="17.6" cy="14.6" r="1.5" fill="#A83A32"/>
-</svg>`;
-
-const MARK_SQUARE = MARK.replace('rx="5"', 'rx="0"');
+// The master art and the favicon adaptation must carry the same wing
+// geometry (the adaptation only strips the tool namespace, the white
+// card rect and the clip id — the paths themselves are identical).
+const geometry = (svg) =>
+  [...svg.matchAll(/<path\b([^>]*)>/g)]
+    .map((m) => `${m[1].match(/\bd="([^"]*)"/)?.[1] ?? ""}|${m[1].match(/\bfill="([^"]*)"/)?.[1] ?? ""}`)
+    .join(";");
+const MARK = readFileSync(join(publicDir, "logo_talaria.svg"), "utf8");
+const FAVICON = readFileSync(join(publicDir, "favicon.svg"), "utf8");
+if (geometry(MARK) !== geometry(FAVICON)) {
+  console.error(
+    "public/favicon.svg and public/logo_talaria.svg carry different wing geometry — regenerate the favicon adaptation from the master before building icons."
+  );
+  process.exit(1);
+}
+const MARK_SQUARE = MARK;
 
 function htmlFor(w, h, scale) {
   return `<!doctype html><html><head><style>

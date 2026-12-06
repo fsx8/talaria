@@ -104,8 +104,8 @@ export default defineConfig({
         scope: "/",
         display: "standalone",
         orientation: "any",
-        background_color: "#f2f6fa",
-        theme_color: "#f2f6fa",
+        background_color: "#ecf3f8",
+        theme_color: "#ecf3f8",
         icons: [
           { src: "pwa-192.png", sizes: "192x192", type: "image/png" },
           {
