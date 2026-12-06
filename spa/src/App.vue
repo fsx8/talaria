@@ -282,14 +282,14 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === "ArrowDown" || event.key.toLowerCase() === "j") {
     event.preventDefault();
     if (mail.selectedId) {
-      mail.selectNext();
+      mail.selectNext({ keyboard: true }); // the register pane carries DOM focus with the walk
     } else if (mail.selectFirstUnread() && ui.isPhone) {
       ui.openReader();
     }
   } else if (event.key === "ArrowUp" || event.key.toLowerCase() === "k") {
     event.preventDefault();
     if (mail.selectedId) {
-      mail.selectPrev();
+      mail.selectPrev({ keyboard: true });
     } else if (mail.selectFirstUnread() && ui.isPhone) {
       ui.openReader();
     }

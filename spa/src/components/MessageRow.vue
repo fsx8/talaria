@@ -3,7 +3,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import IconGlyph, { type IconName } from "./IconGlyph.vue";
 import InitialAvatar from "./ui/InitialAvatar.vue";
 import { listDate, parseAddress, selfRecipientKind, senderName } from "../composables/format";
@@ -182,8 +182,12 @@ const avatarName = computed(() => {
   }
   return senderName(props.summary.author);
 });
-const avatarHue = computed(() => {
+const avatarHue = computed<number | null>(() => {
   if (!props.summary) return 1;
+  // Scoped views file under one account — the hue would carry no
+  // provenance (second edition intent, review fix: it was never actually
+  // enforced; the disc stays, hue-less). The tier2 avatar probe pins it.
+  if (accounts.scopeFolder !== null) return null;
   const accountId = accounts.accountOfFolder(props.summary.folderPath);
   const account = accounts.accounts.find((a) => a.id === accountId);
   return account ? settings.accountHue(account) : 1;
@@ -296,6 +300,17 @@ function toggleFlag() {
  *  genuinely outran the pointer). Never on touch — no hover there. ---- */
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** Leaving the row before the dwell cancels the pending fetch (review
+ *  fix, Greptile P2 + CodeRabbit): a fast pointer sweep across many rows
+ *  used to fire every body it crossed, 250 ms after each entry. */
+function cancelPrefetch() {
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer);
+    prefetchTimer = null;
+  }
+}
+onBeforeUnmount(cancelPrefetch);
+
 function queuePrefetch(event: PointerEvent | FocusEvent) {
   if (!props.summary || ui.isPhone) return;
   if ("pointerType" in event && event.pointerType === "touch") return;
@@ -377,7 +392,9 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
       @keydown="onRowKeydown"
       @dragstart="onDragstart"
       @pointerenter="queuePrefetch"
+      @pointerleave="cancelPrefetch"
       @focus="queuePrefetch"
+      @blur="cancelPrefetch"
       @touchstart.passive="onTouchStart"
       @touchend.passive="onTouchEnd()"
       @touchmove.passive="onTouchMove"

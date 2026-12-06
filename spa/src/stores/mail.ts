@@ -190,6 +190,17 @@ export const useMailStore = defineStore("mail", {
     /** The rows the optimistic read-flip flipped (rolled back on every
      *  non-accepting exit — see armReadFlip/scheduleMarkRead). */
     markReadFlipped: [] as MessageSummary[],
+    /** Bumped by every EXPLICIT read-state write (applyPatch with a read
+     *  patch). The automatic mark-read binds the seq it was armed under and
+     *  refuses to complete over a newer explicit write — the user's hand
+     *  owns the flag from that moment (review fix). */
+    readPatchSeq: 0,
+    /** Bumped ONLY by the keyboard walk (App.vue's j/k/arrows →
+     *  selectPrev/selectNext({ keyboard })). The register pane reads it to
+     *  move DOM focus with the selection — clicks, the reader's prev/next
+     *  buttons and background refreshes must never steal focus (review
+     *  fix: focus was inferred from the selected index before). */
+    keyboardWalk: 0,
     /** Rows moved out of a folder, suppressed until an IMAP echo settles:
      *  id → { until, to } — the row stays hidden while the register still
      *  shows it under its OLD folder. */
@@ -561,10 +572,11 @@ export const useMailStore = defineStore("mail", {
       }, delay);
     },
 
-    async select(id: string, via?: MessageSummary, opts: { route?: "push" | "replace" | "none" } = {}) {      if (this.selectedId === id) return;
+    async select(id: string, via?: MessageSummary, opts: { route?: "push" | "replace" | "none"; keyboard?: boolean } = {}) {      if (this.selectedId === id) return;
       const previous = this.selectedId;
       this.cancelMarkRead(); // a new selection abandons the previous open's timer
       this.selectedId = id;
+      if (opts.keyboard) this.keyboardWalk++; // the ONLY focus-carrying signal (see MessageListPane)
       this.detailError = null;
       this.bodyError = null;
       this.resetThread();
@@ -601,6 +613,10 @@ export const useMailStore = defineStore("mail", {
           // the vertical-feed challenger: the next record is one flip away).
           void this.preloadNeighbours(summary.id);
         } catch (cause) {
+          // A stale open's FAILURE must not hijack the newer selection
+          // (review fix): no error line, no route revert, no flip rollback —
+          // the newer open owns all of that state now.
+          if (this.selectedId !== id) return;
           this.detailError =
             cause instanceof BackendError || cause instanceof Error
               ? cause.message
@@ -614,8 +630,15 @@ export const useMailStore = defineStore("mail", {
           this.cancelMarkRead(); // the open failed — the flip rolls back
           return;
         } finally {
-          this.detailLoading = false;
+          // A stale open must not clear the newer open's loading flag —
+          // detailLoading belongs to whichever selection is current.
+          if (this.selectedId === id) this.detailLoading = false;
         }
+        // Stale open: the fetch landed for an open the user abandoned —
+        // the cached detail stays (prefetch value), but the read handling
+        // below belongs to the newer selection (review fix: abandoned
+        // records must never get marked read).
+        if (this.selectedId !== id) return;
       } else {
         void this.preloadNeighbours(id);
       }
@@ -691,20 +714,34 @@ export const useMailStore = defineStore("mail", {
      *  the unit-tested seam), it flips here under the same gates. The addon
      *  is stateless — "accepted" is not durability; the next folder refresh
      *  reconciles. A refused write rolls the flip back silently (the entry
-     *  returns to unread; the honest state wins). */
+     *  returns to unread; the honest state wins).
+     *
+     *  OWNERSHIP (review fix — CodeRabbit major + two Greptile P1s): the
+     *  write binds to THIS open operation — the selection snapshot, the
+     *  flip rows it armed, and the record it serves. A selection that moved
+     *  on cancels (and un-flips) via cancelMarkRead; the fired timer
+     *  re-verifies ownership before writing, so an abandoned open can never
+     *  mark a record read, and an explicit read write (readPatchSeq) always
+     *  outranks the automatic one. */
     scheduleMarkRead(id: string) {
       if (!this.actionsVisible || this.markReadFlipped.length === 0) this.armReadFlip(id);
       if (!this.actionsVisible || this.markReadFlipped.length === 0) return;
+      if (this.markReadTimer) clearTimeout(this.markReadTimer); // one live auto-read at a time
+      const owner = this.selectedId;
+      const seq = this.readPatchSeq;
+      const rows = [...this.markReadFlipped];
+      const target = this.messages.find((m) => m.id === id) ?? this.selectedSummary ?? null;
       this.markReadTimer = setTimeout(async () => {
         this.markReadTimer = null;
-        const rows = this.markReadFlipped;
+        // the write now owns the flip — a later cancel must not un-flip it
         this.markReadFlipped = [];
-        const current = this.messages.find((m) => m.id === id) ?? this.selectedSummary;
-        if (!current) {
+        if (this.selectedId !== owner) return; // stale — the newer cancel already un-flipped
+        if (!target) {
           for (const row of rows) row.read = false;
           return;
         }
-        // NOTE: current.read is true by now — that is OUR OWN optimistic
+        if (this.readPatchSeq !== seq) return; // an explicit read write happened meanwhile
+        // NOTE: target.read is true by now — that is OUR OWN optimistic
         // flip, not a reason to skip the write. (cancelMarkRead is the path
         // that undoes a flip whose open was abandoned; reaching a fired
         // timer means the open held.)
@@ -714,14 +751,21 @@ export const useMailStore = defineStore("mail", {
           return;
         }
         try {
-          const result = await backend.updateMessages([{ id: current.id, folderPath: current.folderPath }], { read: true });
+          const result = await backend.updateMessages([{ id: target.id, folderPath: target.folderPath }], { read: true });
           if (result.notFound.length > 0) {
             // gone or moved between open and write — un-flip honestly
-            for (const row of rows) row.read = false;
+            // (unless an explicit read write owns the rows now)
+            if (this.readPatchSeq === seq) for (const row of rows) row.read = false;
+          } else if (this.readPatchSeq === seq) {
+            // Reconcile the CURRENT copies at write time (review fix): a
+            // thread load or register replacement that landed after the
+            // flip carries its own unread row object — the success updates
+            // it through rowsById, and a later refresh cannot undo this.
+            for (const row of this.rowsById(target.id)) row.read = true;
           }
           void useAccountsStore().refreshUnread();
         } catch {
-          for (const row of rows) row.read = false;
+          if (this.readPatchSeq === seq) for (const row of rows) row.read = false;
         }
       }, MARK_READ_DELAY_MS);
     },
@@ -870,15 +914,15 @@ export const useMailStore = defineStore("mail", {
       }
     },
 
-    selectPrev() {
+    selectPrev(opts: { keyboard?: boolean } = {}) {
       const prev = this.prevId;
       // WP 2.1: walking prev/next replaces the entry — history keeps the
       // step before the first open, not every j/k.
-      if (prev) void this.select(prev, undefined, { route: "replace" });
+      if (prev) void this.select(prev, undefined, { route: "replace", keyboard: opts.keyboard });
     },
-    selectNext() {
+    selectNext(opts: { keyboard?: boolean } = {}) {
       const next = this.nextId;
-      if (next) void this.select(next, undefined, { route: "replace" });
+      if (next) void this.select(next, undefined, { route: "replace", keyboard: opts.keyboard });
     },
     clearSelection() {
       this.cancelMarkRead();
@@ -934,6 +978,15 @@ export const useMailStore = defineStore("mail", {
       okLabel: string,
     ) {
       const backend = getBackend();
+      // An explicit read-state write cancels the pending automatic mark-read
+      // (review fix, Greptile P1): from this moment the user's hand owns the
+      // flag — the auto-read must never overwrite an explicit mark-unread
+      // that lands inside the 900 ms dwell. Cancel BEFORE the busy gate so
+      // even a refused patch retires the timer.
+      if (patch.read !== undefined) {
+        this.readPatchSeq++;
+        this.cancelMarkRead();
+      }
       if (!backend.updateMessages || items.length === 0 || this.writeBusy) return;
       const toast = useToastStore();
       // Capture + optimistic flip on every visible copy of each row — the

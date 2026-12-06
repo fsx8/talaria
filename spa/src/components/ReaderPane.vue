@@ -5,6 +5,7 @@
 
 import { marked } from "marked";
 import { computed, nextTick, ref, watch } from "vue";
+import EmptyState from "./ui/EmptyState.vue";
 import InitialAvatar from "./ui/InitialAvatar.vue";
 import IconGlyph from "./IconGlyph.vue";
 import MoveMenu from "./MoveMenu.vue";
@@ -837,13 +838,11 @@ function fromMore(action: () => void) {
           <!-- review #3: the ⋯ kebab — the secondary set, one honest label
                per row. The phone-only rows hide at md (their controls are
                inline on the desktop toolbar); export/source/print serve
-               every width. -->
-          <details
-            v-if="(mail.actionsVisible || canCompose || canExport) && !isDraftRecord"
-            ref="moreMenu"
-            v-dismiss
-            class="dropdown dropdown-end"
-          >
+               every width. Draft records keep the kebab too (review fix,
+               Greptile P2 + CodeRabbit): with the composer hidden, a draft
+               opened in the reader lost all three read-only tools — the
+               !isDraftRecord guard now rides ONLY the reply-all row. -->
+          <details v-if="mail.actionsVisible || canCompose || canExport" ref="moreMenu" v-dismiss class="dropdown dropdown-end">
             <summary
               class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px]"
               aria-label="More actions"
@@ -873,7 +872,7 @@ function fromMore(action: () => void) {
                 {{ isFlagged ? "Remove flag" : "Flag" }}
               </button>
               <button
-                v-if="canCompose"
+                v-if="canCompose && !isDraftRecord"
                 type="button"
                 class="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-[12.5px] hover:bg-base-300/60 md:hidden"
                 role="menuitem"

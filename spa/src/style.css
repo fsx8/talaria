@@ -137,6 +137,15 @@
   --paper-drift-1: color-mix(in oklab, var(--color-primary) 4%, transparent);
   --paper-drift-2: color-mix(in oklab, var(--color-error) 3%, transparent);
 
+  /* the Talaria mark (LogoMark): the owner artwork's brand hues as THEME
+   * variables — the component carries no raw hex (DESIGN.md), and the navy
+   * wing re-tunes per scheme so the mark stays visible on dark panels
+   * (review fix, CodeRabbit; the dark values sit in the dark block below) */
+  --mark-navy: #1a2940;
+  --mark-sky: #cedff0;
+  --mark-blue: #0186fd;
+  --mark-blue-deep: #0066d9;
+
   /* the record sheet's lift */
   --sheet-shadow: rgba(20, 30, 48, 0.12);
 
@@ -193,6 +202,10 @@
   --panel-shadow:
     0 1px 2px rgba(0, 0, 0, 0.4),
     0 10px 28px rgba(0, 0, 0, 0.5);
+  /* the mark on dark ground: the navy wing swaps for a light tone, the
+   * sky ground recedes to a quiet deep-blue shadow (the brand blues stay) */
+  --mark-navy: #dbe6f3;
+  --mark-sky: #243448;
 }
 
 /* ---------- tailwind theme mapping (fonts only; color is daisyUI's job) ---------- */
@@ -773,8 +786,10 @@ input[type="search"]::-webkit-search-cancel-button {
     width: 26px;
     height: 26px;
     border-radius: 9999px;
-    background: color-mix(in oklab, var(--avatar-hue, var(--acct-0)) 16%, var(--color-base-100));
-    color: color-mix(in oklab, var(--avatar-hue, var(--acct-0)) 72%, var(--color-base-content));
+    /* hue-less avatars (scoped single-account views) fall back to the
+     * quiet secondary tint — the same neutral the group rows use */
+    background: color-mix(in oklab, var(--avatar-hue, var(--acct-1)) 16%, var(--color-base-100));
+    color: color-mix(in oklab, var(--avatar-hue, var(--acct-1)) 72%, var(--color-base-content));
     font-weight: 650;
     line-height: 1;
     user-select: none;
@@ -980,6 +995,21 @@ input[type="search"]::-webkit-search-cancel-button {
     background: #fff;
     padding: 0;
     margin: 0;
+  }
+
+  /* the inner article paints its own themed ground (.record-sheet rides
+   * --color-base-100 — near-black under talaria-dark), which turned the
+   * #111 prose unreadable the moment background printing was on (review
+   * fix, Greptile P2 + CodeRabbit). Paper the article itself: white
+   * ground, dark inherited ink (the .agate/#444 rules below still apply). */
+  .record-sheet {
+    background: #fff;
+    color: #111;
+    overflow: visible;
+    max-height: none;
+    min-height: 0;
+    border-radius: 0;
+    box-shadow: none;
   }
 
   /* actionless paper: toggles, pickers, buttons, skeletons out */

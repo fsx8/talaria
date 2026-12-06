@@ -16,8 +16,11 @@ const props = withDefaults(
   defineProps<{
     /** the display name the initial derives from */
     name: string;
-    /** stable hue index 0–5 → the --acct-* account hues */
-    hue?: number;
+    /** stable hue index 0–5 → the --acct-* account hues; `null` renders
+     *  hue-LESS (no inline --avatar-hue at all — the scoped single-account
+     *  views, where a hue would carry no provenance; the CSS fallback
+     *  keeps the disc quiet) */
+    hue?: number | null;
     size?: "xs" | "sm" | "md" | "lg";
   }>(),
   { hue: 0, size: "sm" },
@@ -30,9 +33,11 @@ const initial = computed(() => {
   return "·";
 });
 
-const style = computed(() => ({
-  "--avatar-hue": `var(--acct-${((props.hue % 6) + 6) % 6})`,
-}));
+const style = computed(() =>
+  props.hue === null
+    ? {}
+    : { "--avatar-hue": `var(--acct-${((props.hue % 6) + 6) % 6})` },
+);
 </script>
 
 <template>

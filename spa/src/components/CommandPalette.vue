@@ -252,12 +252,12 @@ function onInputKeydown(event: KeyboardEvent) {
           </p>
         </div>
         <p class="agate flex items-center gap-2 border-t border-base-300 px-3 py-1.5 text-base-content/65">
-          <span class="kbd kbd-sm font-sans text-[10px]">↑</span>
-          <span class="kbd kbd-sm font-sans text-[10px]">↓</span>
+          <span class="kbd kbd-sm font-sans text-xs">↑</span>
+          <span class="kbd kbd-sm font-sans text-xs">↓</span>
           move ·
-          <span class="kbd kbd-sm font-sans text-[10px]">↵</span>
+          <span class="kbd kbd-sm font-sans text-xs">↵</span>
           jump ·
-          <span class="kbd kbd-sm font-sans text-[10px]">Esc</span>
+          <span class="kbd kbd-sm font-sans text-xs">Esc</span>
           close
         </p>
       </div>

@@ -101,7 +101,11 @@ export const useToastStore = defineStore("toast", {
         // still correct, only the shortcut is gone.
         this.dismiss(this.items[0]!.id);
       }
-      setTimeout(() => this.dismiss(toast.id), toast.action ? ACTION_LIFETIME_MS : LIFETIME_MS);
+      // NO setTimeout here (review fix, Greptile P1 + CodeRabbit): a fixed
+      // lifetime timer ignores pause() — while an overlay owns the
+      // interaction it still fired dismiss() at the original instant, so a
+      // paused Undo slip vanished behind the user's back. The expiresAt +
+      // ticker mechanism above owns expiry alone.
     },
     dismiss(id: number) {
       this.items = this.items.filter((t) => t.id !== id);

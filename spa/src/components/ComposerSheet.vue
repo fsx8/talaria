@@ -401,8 +401,13 @@ function onSubjectInput(event: Event) {
         </header>
 
         <!-- fields: one boxed stack, one grammar — From / To / Cc / Bcc /
-             Subject as stacked rows with inline labels -->
-        <div class="compose-fields mx-5 mt-4 flex flex-none flex-col overflow-hidden rounded-field border border-base-300">
+             Subject as stacked rows with inline labels. NO overflow-hidden
+             here (review fix, CodeRabbit): the recipient fields' suggestion
+             dropdowns are absolutely positioned BELOW their rows — the clip
+             amputated them at the group's bottom edge. The rows paint no
+             backgrounds, so the rounded corners stay clean without it (the
+             sheet's own overflow-hidden still guards its corners). -->
+        <div class="compose-fields mx-5 mt-4 flex flex-none flex-col rounded-field border border-base-300">
           <div class="flex items-center gap-2 border-b border-base-300 px-3">
             <label class="w-11 flex-none text-[12px] font-medium text-base-content/65" for="compose-from">From</label>
             <select
@@ -642,6 +647,7 @@ function onSubjectInput(event: Event) {
               :class="!compose.plainText ? 'bg-base-300 font-semibold text-base-content' : 'text-base-content/65'"
               :disabled="Boolean(compose.draftId)"
               aria-label="Rich text mode"
+              :aria-pressed="!compose.plainText"
               @click="compose.plainText = false; compose.markDirty()"
             >
               Rich
@@ -652,6 +658,7 @@ function onSubjectInput(event: Event) {
               :class="compose.plainText ? 'bg-base-300 font-semibold text-base-content' : 'text-base-content/65'"
               :disabled="Boolean(compose.draftId)"
               aria-label="Plain-text mode"
+              :aria-pressed="compose.plainText"
               @click="compose.plainText = true; compose.markDirty()"
             >
               Plain

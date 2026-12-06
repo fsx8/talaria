@@ -289,6 +289,11 @@ function onDocumentPointerdown(event: PointerEvent) {
 }
 
 function openSavedSearchForm() {
+  // A collapsed section hides the form body (v-show) — expand it first,
+  // or the create click would open the form invisibly and leave the
+  // button in its disabled "cancel" state (review fix, Greptile P2 +
+  // CodeRabbit). Expanding an open section is a no-op.
+  if (sectionCollapsed("virtual")) toggleSection("virtual");
   savedSearchForm.value = true;
   savedSearchName.value = "";
   savedSearchTerm.value = "";

@@ -145,9 +145,20 @@ const totalHeight = computed(() => virtualizer.value.getTotalSize());
 /** How far a row may sit from the viewport edge before walking scrolls. */
 const EDGE_PAD = 1;
 
+/** The last keyboardWalk bump this pane consumed. */
+let seenKeyboardWalk = -1;
+
 watch(
-  () => mail.selectedIndex,
-  async (index, previous) => {
+  () => [mail.selectedIndex, mail.keyboardWalk] as const,
+  async ([index, walk]) => {
+    // Focus rides ONLY the keyboard walk (review fix, Greptile P1 +
+    // CodeRabbit): the old `previous >= 0 && selectedIndex === index`
+    // heuristic also matched clicks, the reader's prev/next buttons and
+    // background refreshes that shift the selected row's index — any of
+    // them yanked the caret out of the search/quick-filter field. The
+    // store bumps keyboardWalk on the j/k/arrows path alone.
+    const keyboardStep = walk !== seenKeyboardWalk;
+    seenKeyboardWalk = walk;
     if (index < 0) return;
     const rowIndex = rowIndexOfMessage(index);
     if (rowIndex < 0) return;
@@ -160,8 +171,7 @@ watch(
     }
     // Keyboard-driven walks carry focus with the selection (the w1 pin:
     // focus follows selection). Pointer clicks keep their own focus.
-    const walkedByKeyboard = previous !== undefined && previous >= 0 && mail.selectedIndex === index;
-    if (!walkedByKeyboard) return;
+    if (!keyboardStep) return;
     await nextTick();
     const row = scrollRef.value?.querySelector(`[data-row-id="${mail.selectedId}"]`);
     (row as HTMLElement | null)?.focus({ preventScroll: true });
@@ -213,16 +223,33 @@ watch(
     const anchorId = anchor?.getAttribute("data-row-id");
     const anchorTop = anchor?.getBoundingClientRect().top;
     if (!anchorId || anchorTop === undefined) return;
-    // settle: nextTick (DOM swap) → two frames (virtualizer measure/adjust)
-    await nextTick();
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-    await new Promise((r) => setTimeout(r, 60));
-    const scroller = scrollRef.value;
-    if (!scroller) return;
-    const moved = scroller.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(anchorId)}"]`);
-    if (!moved) return;
-    const delta = moved.getBoundingClientRect().top - anchorTop;
-    if (Math.abs(delta) > 1) scroller.scrollTop += delta;
+    // The compensation serves LAYOUT drift only (review fix, CodeRabbit):
+    // a wheel or touch gesture during the settle wait is the user's own
+    // scroll — correcting it away would fight the user. Programmatic
+    // scrolls (the harnesses, scrollToIndex) never fire these, so the
+    // real-arrival path keeps its anchor correction.
+    let userScrolled = false;
+    const markUserScroll = () => {
+      userScrolled = true;
+    };
+    window.addEventListener("wheel", markUserScroll, { passive: true, capture: true });
+    window.addEventListener("touchmove", markUserScroll, { passive: true, capture: true });
+    try {
+      // settle: nextTick (DOM swap) → two frames (virtualizer measure/adjust)
+      await nextTick();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => setTimeout(r, 60));
+      if (userScrolled) return;
+      const scroller = scrollRef.value;
+      if (!scroller) return;
+      const moved = scroller.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(anchorId)}"]`);
+      if (!moved) return;
+      const delta = moved.getBoundingClientRect().top - anchorTop;
+      if (Math.abs(delta) > 1) scroller.scrollTop += delta;
+    } finally {
+      window.removeEventListener("wheel", markUserScroll, { capture: true });
+      window.removeEventListener("touchmove", markUserScroll, { capture: true });
+    }
   },
 );
 
@@ -704,7 +731,9 @@ function batchFlag() {
           <!-- the head kebab (second edition): the rare, write-leaning
                controls — sync, empty, run-filters — behind one dots glyph.
                Select and list-mode stay visible (triage-primary); phones
-               keep their copies inside the Filter panel. -->
+               keep their copies inside the Filter panel (the rows below
+               the Select entry there — review fix: the promise used to be
+               in this comment alone, with no actual rows). -->
           <ToolbarOverflow
             class="hidden flex-none md:block"
             label="List actions"
@@ -857,6 +886,49 @@ function batchFlag() {
                   <IconGlyph name="check-square" :size="13" />
                   Select entries…
                 </button>
+                <!-- the head kebab is desktop-only, so the phone keeps its
+                     own copies of the write-leaning actions (review fix,
+                     Greptile P1: without these a phone lost Sync-now,
+                     Empty Trash/Junk and Run filters entirely) -->
+                <button
+                  v-if="canSync && accounts.scopeFolder"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                  role="menuitem"
+                  :disabled="accounts.isSyncing(accounts.scopeFolder)"
+                  :title="accounts.isSyncing(accounts.scopeFolder) ? 'Checking the folder…' : `Sync now — check ${mail.scopeLabel} for new mail`"
+                  aria-label="Sync now: check the scoped folder for new mail"
+                  @click.prevent="accounts.syncFolder(accounts.scopeFolder); closeFilterMenu()"
+                >
+                  <IconGlyph name="refresh" :size="13" :class="accounts.isSyncing(accounts.scopeFolder) ? 'animate-spin' : ''" />
+                  Sync this folder now
+                </button>
+                <button
+                  v-if="canEmptySeam && accounts.scopeIsDiscarded && emptyTarget"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-error/80 hover:bg-base-300/60 hover:text-error"
+                  role="menuitem"
+                  :disabled="emptyBusy"
+                  :title="`Empty ${mail.scopeLabel} — permanent`"
+                  :aria-label="`Empty ${mail.scopeLabel} — permanent`"
+                  @click.prevent="closeFilterMenu(); openEmptyDialog()"
+                >
+                  <IconGlyph name="trash" :size="13" />
+                  Empty {{ mail.scopeLabel }} — permanent
+                </button>
+                <button
+                  v-if="canRunFilters && accounts.scopeFolder && mail.actionsVisible"
+                  type="button"
+                  class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] text-base-content/70 hover:bg-base-300/60"
+                  role="menuitem"
+                  :disabled="mail.writeBusy"
+                  title="Run this account's manually-run filters on the scoped folder — a batch of reversible moves"
+                  aria-label="Run filters"
+                  @click.prevent="mail.runFilters(); closeFilterMenu()"
+                >
+                  <IconGlyph name="filter" :size="13" />
+                  Run filters
+                </button>
                 <div class="mb-1 mt-1 border-t border-base-300" />
                 <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">Filters</p>
               </div>
@@ -957,40 +1029,22 @@ function batchFlag() {
     <!-- WP 2.11's in-flow arrival banner retired: it sat ABOVE the scroller,
          stole viewport height, and the virtualizer's re-measure turned that
          into a reading-position drift (owner finding, 2026-12-05). The
-         banner now floats inside the scroller (see below the head). -->
+         banner now rides the scroller's visible top edge (sticky, inside
+         the row stack — see below). -->
 
-    <!-- the register page. The arrival banner FLOATS over the top edge of
-         this scroller (absolute, inside the scrollable) instead of sitting
-         in flow above it — new mail must never shift the reading position
-         (owner finding, 2026-12-05: the in-flow banner stole viewport
-         height and the virtualizer's re-measure turned that into a drift
-         no scroll patch could match). It shows only while the user is
-         scrolled away from the top — where it auto-clears anyway. -->
+    <!-- the register page. The arrival banner FLOATS over the visible top
+         edge of this scroller instead of sitting in flow above it — new
+         mail must never shift the reading position (owner finding,
+         2026-12-05: the in-flow banner stole viewport height and the
+         virtualizer's re-measure turned that into a drift no scroll patch
+         could match). It shows only while the user is scrolled away from
+         the top — where it auto-clears anyway. -->
     <div
       ref="scrollRef"
       class="relative min-h-0 flex-1 overflow-y-auto overscroll-contain"
       data-testid="register-scroll"
       @scroll.passive="onScroll"
     >
-      <div
-        v-if="mail.pendingNewIds.length > 0"
-        class="absolute inset-x-0 top-0 z-10 flex flex-none items-center gap-2 border-b border-base-300 bg-primary/10 px-4 py-2 shadow-[0_2px_8px_var(--sheet-shadow)]"
-        role="status"
-        data-testid="arrival-banner"
-      >
-        <span class="agate flex-1 truncate">
-          {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "message" : "messages" }} — waiting at the top of the page
-        </span>
-        <button
-          type="button"
-          class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
-          aria-label="Show the new entries"
-          data-testid="arrival-show"
-          @click="showArrivals"
-        >
-          Show
-        </button>
-      </div>
       <!-- loading skeleton (delayed: earned only past the 300 ms window),
            cut to the row's own rhythm: avatar disc + three lines -->
       <div v-if="listPending && rows.length === 0" class="space-y-5 px-4 py-5" aria-hidden="true" data-testid="register-skeleton">
@@ -1060,6 +1114,31 @@ function batchFlag() {
         role="listbox"
         aria-label="Messages"
       >
+        <!-- WP 2.11: the arrival banner rides the VISIBLE top edge —
+             sticky at the scroller's top for the whole scroll range. It
+             takes its layout height HERE inside the stack wrapper, but the
+             rows are absolutely positioned, so mounting or unmounting it
+             never shifts the reading position (the tier2 2.11 anchor
+             assertion gates the zero drift). -->
+        <div
+          v-if="mail.pendingNewIds.length > 0"
+          class="sticky top-0 z-10 flex items-center gap-2 border-b border-base-300 bg-primary/10 px-4 py-2 shadow-[0_2px_8px_var(--sheet-shadow)]"
+          role="status"
+          data-testid="arrival-banner"
+        >
+          <span class="agate flex-1 truncate">
+            {{ mail.pendingNewIds.length }} new {{ mail.pendingNewIds.length === 1 ? "message" : "messages" }} — waiting at the top of the page
+          </span>
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
+            aria-label="Show the new entries"
+            data-testid="arrival-show"
+            @click="showArrivals"
+          >
+            Show
+          </button>
+        </div>
         <div
           v-for="item in virtualItems"
           :key="item.index"
