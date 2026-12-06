@@ -1229,12 +1229,18 @@ function dateRangeCutoff(range: DateRange): { start: string | null; end: string 
 
 /* ---------- the backend ---------- */
 
-/** The mock's probe fixture: the tools the LIVE deployment lists today
- *  (the enabled 21, send/deletes never enabled). Deliberately the honest
- *  live mirror — WP 7.x flows override it via `options.tools` (tests) or
- *  the harness-only localStorage "talaria.mockTools" (honored only in an
- *  explicit test context — sessionStorage "talaria.e2e" — so no demo
- *  session can reshape the mirror). */
+/** The mock's probe fixture: the tools the LIVE deployment listed BEFORE
+ *  the Tier 3 gate flip (the enabled 21, send/deletes never enabled).
+ *  Deliberately kept at the pre-flip mirror so the offline suite's
+ *  pre-flip assertions stay deterministic — the deployment itself flipped
+ *  on 2026-11-25 (tools/list is now 25 incl. sendMail/deleteMessages/
+ *  emptyTrash/emptyJunk; verified live 2026-12-06), and the real backend
+ *  probes tools/list directly, so the live UI lights up from the probe,
+ *  not from this fixture. WP 7.x flows simulate the flipped state via
+ *  `options.tools` (tests) or the harness-only localStorage
+ *  "talaria.mockTools" (honored only in an explicit test context —
+ *  sessionStorage "talaria.e2e" — so no demo session can reshape the
+ *  mirror). */
 export const MOCK_LIVE_TOOLS = [
   "listAccounts",
   "listFolders",
