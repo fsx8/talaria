@@ -134,6 +134,10 @@ export const useMailStore = defineStore("mail", {
     detailById: new Map<string, MessageDetail>(),
     detailOrder: [] as string[],
     detailLoading: false,
+    /** Monotonic open counter: each select() claims one; async
+     *  continuations refuse to touch state when a newer open superseded
+     *  them (review fix, Greptile P1 — stuck-loading reader). */
+    openSeq: 0,
     detailError: null as string | null,
     /** Body continuation state for truncated messages. */
     loadingMoreBody: false,
@@ -574,6 +578,12 @@ export const useMailStore = defineStore("mail", {
 
     async select(id: string, via?: MessageSummary, opts: { route?: "push" | "replace" | "none"; keyboard?: boolean } = {}) {      if (this.selectedId === id) return;
       const previous = this.selectedId;
+      // Ownership token for this open: every async continuation (fetch,
+      // catch, finally) below refuses to touch state if a newer open (or a
+      // cached open) superseded it (review fix, Greptile P1 — a stale
+      // fetch's finally skipped clearing detailLoading, wedging the reader
+      // on the skeleton while a cached message showed).
+      const open = ++this.openSeq;
       this.cancelMarkRead(); // a new selection abandons the previous open's timer
       this.selectedId = id;
       if (opts.keyboard) this.keyboardWalk++; // the ONLY focus-carrying signal (see MessageListPane)
@@ -630,9 +640,10 @@ export const useMailStore = defineStore("mail", {
           this.cancelMarkRead(); // the open failed — the flip rolls back
           return;
         } finally {
-          // A stale open must not clear the newer open's loading flag —
-          // detailLoading belongs to whichever selection is current.
-          if (this.selectedId === id) this.detailLoading = false;
+          // detailLoading belongs to the LATEST open (openSeq) — a stale
+          // fetch never clears the newer open's flag, and the latest open
+          // always clears its own (review fix, Greptile P1).
+          if (this.openSeq === open) this.detailLoading = false;
         }
         // Stale open: the fetch landed for an open the user abandoned —
         // the cached detail stays (prefetch value), but the read handling
@@ -640,6 +651,9 @@ export const useMailStore = defineStore("mail", {
         // records must never get marked read).
         if (this.selectedId !== id) return;
       } else {
+        // A cached answer never shows a skeleton: clear a stale in-flight
+        // flag left by a superseded open (review fix, Greptile P1).
+        this.detailLoading = false;
         void this.preloadNeighbours(id);
       }
       // Drafts are the composer's material, not reading material: no
@@ -724,6 +738,10 @@ export const useMailStore = defineStore("mail", {
      *  mark a record read, and an explicit read write (readPatchSeq) always
      *  outranks the automatic one. */
     scheduleMarkRead(id: string) {
+      // A stale open's fetch must not arm (or re-arm) an auto-read for a
+      // record the user has since abandoned (review fix, Greptile P1 —
+      // "Abandoned emails get marked read").
+      if (this.selectedId !== id) return;
       if (!this.actionsVisible || this.markReadFlipped.length === 0) this.armReadFlip(id);
       if (!this.actionsVisible || this.markReadFlipped.length === 0) return;
       if (this.markReadTimer) clearTimeout(this.markReadTimer); // one live auto-read at a time
@@ -983,9 +1001,17 @@ export const useMailStore = defineStore("mail", {
       // flag — the auto-read must never overwrite an explicit mark-unread
       // that lands inside the 900 ms dwell. Cancel BEFORE the busy gate so
       // even a refused patch retires the timer.
-      if (patch.read !== undefined) {
-        this.readPatchSeq++;
-        this.cancelMarkRead();
+      if (patch.read !== undefined && this.markReadTimer !== null) {
+        // An explicit read write cancels the pending automatic mark-read —
+        // but ONLY when the write touches the open message itself (review
+        // fix, Greptile P1 — "Other rows cancel automatic read"): marking a
+        // different row during the dwell must not cancel the record the
+        // user is actually reading.
+        const touchesOpen = items.some((item) => item.id === this.selectedId);
+        if (touchesOpen) {
+          this.readPatchSeq++;
+          this.cancelMarkRead();
+        }
       }
       if (!backend.updateMessages || items.length === 0 || this.writeBusy) return;
       const toast = useToastStore();

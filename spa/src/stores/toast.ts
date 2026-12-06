@@ -83,7 +83,13 @@ export const useToastStore = defineStore("toast", {
     },
     push(partial: { kind: Toast["kind"]; text: string; action?: ToastAction }) {
       const toast: Toast = { id: this.nextId++, ...partial };
-      toast.expiresAt = Date.now() + (toast.action ? ACTION_LIFETIME_MS : LIFETIME_MS);
+      // A toast born DURING a pause freezes its deadline at the pause
+      // moment: resume() shifts it by the pause length, so it still gets
+      // its full lifetime after the overlay closes — never a decayed
+      // leftover of wall-clock time that elapsed before it existed
+      // (review fix, Greptile P2 — "New toasts outlive their pause").
+      const base = this.pausedAt ?? Date.now();
+      toast.expiresAt = base + (toast.action ? ACTION_LIFETIME_MS : LIFETIME_MS);
       this.ensureTicker();
       // Newest first among action slips: a fresh undo slip must not be
       // pushed out by unrelated noise.
