@@ -70,6 +70,9 @@ jobs:
   harnesses:
     name: regression harnesses (mock)
     runs-on: ubuntu-latest
+    # Hard backstop: a hung child process must cost minutes, not hours
+    # (the offline-body-check preview once kept a step alive for 1.5h+).
+    timeout-minutes: 25
     container:
       image: mcr.microsoft.com/playwright:v1.65.1-noble
     steps:
@@ -117,4 +120,7 @@ jobs:
       # record offline. Runs its own preview server on :5176.
       - name: run offline body cache harness
         working-directory: spa
+        # the script's own watchdog fails a hung phase at 120s; this
+        # step-level cap is the belt to that suspenders
+        timeout-minutes: 8
         run: node scripts/offline-body-check.mjs

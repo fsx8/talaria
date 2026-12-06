@@ -76,14 +76,39 @@ if (build.status !== 0) {
   process.exit(1);
 }
 
-/* ---- preview (fixture middleware answers GET /api/message) ---- */
+/* ---- preview (fixture middleware answers GET /api/message) ----
+ * Spawned via node + vite's real JS entry with `detached: true` so the
+ * child gets its own process GROUP — the exit handler kills the whole
+ * group (pnpm exec → vite → esbuild would otherwise orphan vite, whose
+ * open stdio pipes keep the CI step alive forever; that was the 1.5h+
+ * stall: the script finished, the pipes never closed). stdio stays
+ * piped for diagnostics, but the pipes are also explicitly destroyed
+ * on exit — a CI step ends only when its output streams close. */
+const viteBin = join(spaDir, "node_modules", "vite", "bin", "vite.js");
 const preview = spawn(
-  "pnpm",
-  ["exec", "vite", "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"],
-  { cwd: spaDir, env: { ...process.env, TALARIA_MESSAGE_FIXTURE: "1" }, stdio: ["ignore", "pipe", "pipe"] },
+  process.execPath,
+  [viteBin, "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"],
+  {
+    cwd: spaDir,
+    env: { ...process.env, TALARIA_MESSAGE_FIXTURE: "1" },
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  },
 );
 preview.on("exit", (code) => { if (code && code !== 0) console.error("preview exited", code); });
-process.on("exit", () => preview.kill("SIGTERM"));
+function killPreviewGroup() {
+  if (preview.pid === undefined) return;
+  try {
+    if (process.platform === "win32") preview.kill();
+    else process.kill(-preview.pid, "SIGTERM"); // negative pid = the group
+  } catch { /* already gone */ }
+  // destroy the pipes too — an open stream keeps the step alive even
+  // after every process in the group is dead
+  for (const stream of [preview.stdout, preview.stderr]) stream?.destroy();
+}
+process.on("exit", killPreviewGroup);
+process.on("SIGINT", () => { killPreviewGroup(); process.exit(130); });
+process.on("SIGTERM", () => { killPreviewGroup(); process.exit(143); });
 
 let up = false;
 for (let i = 0; i < 40 && !up; i++) {
