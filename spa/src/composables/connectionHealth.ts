@@ -16,7 +16,16 @@ import { isSessionExpiredError, useConnectionStore } from "../stores/connection"
 
 const health = ref<HealthInfo | null>(null);
 const checking = ref(false);
+/** Epoch ms of the last COMPLETED probe (success or failure) — shared so
+ *  every consumer renders the same "checked N s ago" for the result it
+ *  sees, even when another surface (the header chip) ran the probe. */
+const checkedAt = ref<number | null>(null);
 let inflight: Promise<void> | null = null;
+
+/** A dead sidecar must not own the ONE probe's slot forever: the health
+ *  fetch is raced against this window and the timeout resolves unhealthy
+ *  (review fix, CodeRabbit) — inflight releases, a later check retries. */
+const HEALTH_TIMEOUT_MS = 10_000;
 
 /** Probe the backend once; the result lands in the shared refs. An expired
  *  access session answers the probe with the login page (outage
@@ -26,11 +35,17 @@ export function checkHealth(): Promise<void> {
   checking.value = true;
   inflight = (async () => {
     try {
-      health.value = await getBackend().getHealth();
+      health.value = await Promise.race([
+        getBackend().getHealth(),
+        new Promise<HealthInfo>((resolve) =>
+          setTimeout(() => resolve({ ok: false }), HEALTH_TIMEOUT_MS),
+        ),
+      ]);
     } catch (cause) {
       if (isSessionExpiredError(cause)) useConnectionStore().noteSessionExpired();
       health.value = { ok: false };
     } finally {
+      checkedAt.value = Date.now();
       checking.value = false;
       inflight = null;
     }
@@ -40,7 +55,7 @@ export function checkHealth(): Promise<void> {
 
 /** The shared probe state — read-only consumers destructure what they need. */
 export function useConnectionHealth() {
-  return { health, checking, checkHealth };
+  return { health, checking, checkedAt, checkHealth };
 }
 
 /** The compact header chip's status line, derived once from the shared

@@ -349,8 +349,11 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
       </button>
 
       <!-- search: one honest pill. Operators pass through to the sidecar;
-           `/` focuses, ⌘K is the palette's badge. -->
-      <div class="hidden min-w-[140px] max-w-[560px] flex-1 items-center md:flex">
+           `/` focuses, ⌘K is the palette's badge. `relative` anchors the
+           suggestion panel to THIS wrapper (review fix, Greptile P2: the
+           kebab regroup dropped it, so `inset-x-0 top-full` stretched the
+           panel across the whole header). -->
+      <div class="relative hidden min-w-[140px] max-w-[560px] flex-1 items-center md:flex">
         <label
           class="input relative h-11 w-full min-w-0 items-center gap-0 rounded-full border-transparent bg-base-300/45 pl-10 pr-4 shadow-none focus-within:border-primary/40"
         >
@@ -383,7 +386,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
           >
             <IconGlyph name="close" :size="13" />
           </button>
-          <span v-else class="kbd kbd-sm pointer-events-none absolute right-3 hidden font-sans text-[10px] lg:inline-flex">⌘K</span>
+          <span v-else class="kbd kbd-sm pointer-events-none absolute right-3 hidden font-sans text-xs lg:inline-flex">⌘K</span>
         </label>
         <!-- WP 2.14: the suggestion panel (combobox listbox) -->
         <div
@@ -431,8 +434,14 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
       >
         <IconGlyph name="file-text" :size="16" />
       </button>
-      <SaveSearchControl />
-      <SearchOperatorHelp />
+      <!-- Save-search + operator help: desktop-only (review fix, Greptile
+           P2 — they sat outside the md-only search wrapper and duplicated
+           the phone rows). `md:contents` keeps them in the nav's flex flow
+           at md+ with no wrapper box. -->
+      <div class="hidden md:contents">
+        <SaveSearchControl />
+        <SearchOperatorHelp />
+      </div>
 
       <!-- folio: date, live unread tally, late-entries stamp. The stamp
            stays above md — on phones the arrival toast carries the news

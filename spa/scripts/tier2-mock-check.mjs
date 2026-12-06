@@ -7,6 +7,7 @@
  * localStorage), so moves, saved searches and settings never leak across
  * blocks. Screenshots land in docs/local/screenshots/ (gitignored). */
 import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { finish, isBenignPageError } from "./verdict.mjs";
@@ -27,7 +28,10 @@ function findChrome() {
 }
 
 const BASE = process.env.MOCK_BASE ?? "http://localhost:5173";
-const HERE = new URL(".", import.meta.url).pathname;
+// fileURLToPath, NOT .pathname: a checkout path with spaces arrives
+// percent-encoded from URL.pathname and readFileSync then misses (review
+// fix, CodeRabbit — same pattern the other harnesses already use).
+const HERE = fileURLToPath(new URL(".", import.meta.url));
 const SHOTS = join(process.cwd(), "../docs/local/screenshots/tier2");
 mkdirSync(SHOTS, { recursive: true });
 
@@ -249,12 +253,15 @@ async function fireArrival(p, options = {}) {
   result.steps["2.2.noChipsOnDrafts"] = chipProbe.draftAvatars === 0;
 
   // scoped to a folder: the avatar stops carrying a hue (scoped views have
-  // one account — the provenance is meaningless; the disc stays, neutral)
+  // one account — the provenance is meaningless; the disc stays, neutral).
+  // The probe reads the REAL carrier (review fix, CodeRabbit: the old
+  // `[data-account-chip]` wrapper never carries --avatar-hue, so the
+  // `.every` was vacuously true and could not detect a regression).
   const inboxHit = p.locator("aside button", { hasText: "Inbox" }).first();
   await inboxHit.click();
   await p.waitForTimeout(900);
   result.steps["2.2.chipsGoneWhenScoped"] = await p.evaluate(() =>
-    [...document.querySelectorAll('[data-row-id] [data-account-chip]')].every(
+    [...document.querySelectorAll('[data-row-id] .initial-avatar')].every(
       (el) => !(el.getAttribute("style") ?? "").includes("--avatar-hue"),
     ),
   );

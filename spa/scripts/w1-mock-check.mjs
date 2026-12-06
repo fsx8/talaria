@@ -469,12 +469,17 @@ const batchButtonsInsidePane = (p) =>
 
   // WP 4.2: Run filters appears only when scoped; running files the seeded
   // row away and the toast names the skipped rule. The control lives in the
-  // head kebab since the second edition — open it to reach it.
-  result.steps.runFiltersUnscoped = !(await p.isVisible('button[aria-label="Sync now"], button[aria-label="Run filters"]')) || !(await p.isVisible('button[aria-label="Run filters"]'));
+  // head kebab since the second edition — open it to reach it. Selectors
+  // scope to the KEBAB (review fix follow-up: the phone Filter panel now
+  // carries its own copies of these rows, so the bare aria-label matches
+  // two buttons).
+  result.steps.runFiltersUnscoped =
+    !(await p.isVisible('[data-testid="list-head-kebab"] button[aria-label="Sync now"], [data-testid="list-head-kebab"] button[aria-label="Run filters"]')) ||
+    !(await p.isVisible('[data-testid="list-head-kebab"] button[aria-label="Run filters"]'));
   await p.locator("aside button", { hasText: "Inbox" }).first().click();
   await p.waitForTimeout(1_200);
   await p.click('[data-testid="list-head-kebab"] summary');
-  const runBtn = p.locator('button[aria-label="Run filters"]');
+  const runBtn = p.locator('[data-testid="list-head-kebab"] button[aria-label="Run filters"]');
   result.steps.runFiltersScoped = await runBtn.isVisible();
   await runBtn.click();
   await p.waitForTimeout(1_500);
@@ -599,8 +604,10 @@ const batchButtonsInsidePane = (p) =>
   await p2.waitForTimeout(1_200);
   // the Empty control lives in the head kebab since the second edition
   await p2.click('[data-testid="list-head-kebab"] summary');
-  result.steps.emptyButtonProbeOn = await p2.isVisible('[aria-label="Empty Trash — permanent"]');
-  await p2.click('[aria-label="Empty Trash — permanent"]');
+  // …scoped to the kebab (review fix follow-up: the phone Filter panel
+  // carries its own Empty row with the same label now)
+  result.steps.emptyButtonProbeOn = await p2.isVisible('[data-testid="list-head-kebab"] button[aria-label="Empty Trash — permanent"]');
+  await p2.click('[data-testid="list-head-kebab"] button[aria-label="Empty Trash — permanent"]');
   await p2.keyboard.press("Escape"); // the kebab re-closes over the rows otherwise
   await p2.waitForTimeout(300);
   await p2.waitForSelector("[role=alertdialog]", { timeout: 6_000 });

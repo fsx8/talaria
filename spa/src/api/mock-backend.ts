@@ -39,13 +39,17 @@ const DAY = 24 * HOUR;
 
 /** Clamp a "minutes ago" seed so the mail stays INSIDE today (after the
  *  local midnight) no matter when the demo boots — the register's first
- *  divider must read "Today" at 00:16 UTC as much as at noon. Keeps a
- *  believable floor of ≥5 minutes after midnight, ≥35 min otherwise. */
+ *  divider must read "Today" at 00:16 UTC as much as at noon. The cap is
+ *  the elapsed part of the day minus five minutes: a 35-minute floor here
+ *  DEFEATED the clamp in the first hour after midnight and threw the
+ *  newest seeds back to yesterday (review fix, Greptile P2 + CodeRabbit).
+ *  Before 00:05 several clamped seeds share one early-morning timestamp —
+ *  acceptable; the divider stays honest. */
 function clampToToday(ago: number): number {
   const midnight = new Date();
   midnight.setHours(0, 0, 0, 0);
   const sinceMidnight = Date.now() - midnight.getTime();
-  const max = Math.max(sinceMidnight - 5 * MINUTE, 35 * MINUTE);
+  const max = Math.max(sinceMidnight - 5 * MINUTE, 0);
   return Math.min(ago, max);
 }
 

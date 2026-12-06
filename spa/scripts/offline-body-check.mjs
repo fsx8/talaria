@@ -203,14 +203,12 @@ result.steps.recordOpenedOnline = opened;
 const deepLink = new URL(page.url()).pathname;
 result.steps.deepLinkShape = /^\/f\/[0-9a-z]{8}\/[^/]+$/.test(deepLink);
 
-// The runtime cache must now hold the body.
-await page.waitForFunction(
-  async () => {
-    const cache = await caches.open("talaria-message-bodies");
-    return (await cache.keys()).length >= 1;
-  },
-  { timeout: 15_000 },
-);
+// The runtime cache must now hold the body — but NO pre-phase wait here
+// (review fix, CodeRabbit): a hard waitForFunction rejects before the
+// cache-inspect phase can run, making its poll timeline and the
+// CACHE INSPECT EMPTY dumps unreachable exactly when they matter. The
+// guarded poll below checks the same condition and records the timeline
+// + page state itself.
 const cacheUrls = await phase("cache-inspect", async () => {
   // poll with a timeline: CI once saw the entry appear (waitForFunction
   // passed) and vanish by the first inspect — if that repeats, the

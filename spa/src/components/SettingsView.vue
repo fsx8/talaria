@@ -42,16 +42,22 @@ const compose = useComposeStore();
 const appVersion = __APP_VERSION__;
 
 /* the sticky section nav (second edition): ids match the panel cards
- * below; jumpToSection scrolls the settings scroll container to them */
-const settingsSections = [
-  { id: "settings-appearance", label: "Appearance" },
-  { id: "settings-reading", label: "Reading & mail" },
-  { id: "settings-search", label: "Search" },
-  { id: "settings-privacy", label: "Privacy" },
-  { id: "settings-rules", label: "Incoming rules" },
-  { id: "settings-accounts", label: "Accounts" },
-  { id: "settings-diagnostics", label: "Diagnostics" },
-] as const;
+ * below; jumpToSection scrolls the settings scroll container to them.
+ * The rules entry rides its card's availability (review fix, Greptile P2
+ * + CodeRabbit): when listFilters is unavailable or the read failed,
+ * filterRules stays null, the card never renders — a nav entry that only
+ * highlights would do nothing. */
+const settingsSections = computed(() =>
+  [
+    { id: "settings-appearance", label: "Appearance" },
+    { id: "settings-reading", label: "Reading & mail" },
+    { id: "settings-search", label: "Search" },
+    { id: "settings-privacy", label: "Privacy" },
+    { id: "settings-rules", label: "Incoming rules" },
+    { id: "settings-accounts", label: "Accounts" },
+    { id: "settings-diagnostics", label: "Diagnostics" },
+  ].filter((section) => section.id !== "settings-rules" || filterRules.value !== null),
+);
 
 const activeSection = ref<string>("settings-appearance");
 
@@ -184,20 +190,24 @@ const TOOL_GROUPS: Array<{ label: string; rows: ToolRow[] }> = [
 /* ---- Review #19: Diagnostics — engineer-facing facts live in ONE
  * collapsed section, opened onto plain language. ---- */
 
-/** When the health probe last answered (for the summary line). */
-const healthCheckedAt = ref<number | null>(null);
 const healthAge = ref("");
 let healthAgeTimer: ReturnType<typeof setInterval> | null = null;
 
 /* The shared health probe (composables/connectionHealth.ts) — the header
  * chip and the rail already read it; Diagnostics joins instead of polling
- * a second time. `healthCheckedAt` stays local (the "checked N s ago" line). */
-const { health, checking: healthChecking, checkHealth: probeHealth } = useConnectionHealth();
+ * a second time. The completion timestamp rides the SHARED result
+ * (`checkedAt`, review fix, CodeRabbit): a probe the top bar ran later
+ * must not pair its fresh answer with this component's stale local age. */
+const {
+  health,
+  checking: healthChecking,
+  checkedAt: healthCheckedAt,
+  checkHealth: probeHealth,
+} = useConnectionHealth();
 
-/** Diagnostics' own stamp: run the shared probe, then mark when it answered. */
+/** Diagnostics' own stamp: run the shared probe, then refresh the age line. */
 async function checkHealth() {
   await probeHealth();
-  healthCheckedAt.value = Date.now();
   tickHealthAge();
 }
 

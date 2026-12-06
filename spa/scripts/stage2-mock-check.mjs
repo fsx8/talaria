@@ -433,6 +433,9 @@ await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(900);
 result.steps.virtualSectionDefaultOff = !(await page.isVisible("aside >> text=Virtual folders"));
+// NOT informational (review fix, CodeRabbit): a regression that renders the
+// section before the toggle is flipped must FAIL the verdict, so this step
+// gates like every other non-info entry in finish() below.
 await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
 await page.waitForTimeout(800);
 await page.click('[data-testid="appearance-group"] summary');
@@ -631,7 +634,6 @@ finish("stage2-mock-check", result, {
     "2.15.headBeforeRun",
     "2.15.headAfterRun",
     "4.4.unscopedRows",
-    "virtualSectionDefaultOff",
   ],
 });
 await browser.close();
