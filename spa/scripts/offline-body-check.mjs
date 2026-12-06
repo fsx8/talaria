@@ -212,10 +212,22 @@ await page.waitForFunction(
   { timeout: 15_000 },
 );
 const cacheUrls = await phase("cache-inspect", async () => {
-  return page.evaluate(async () => {
+  const urls = await page.evaluate(async () => {
     const cache = await caches.open("talaria-message-bodies");
     return (await cache.keys()).map((r) => r.url);
   });
+  // diagnose-on-fail: if the runtime cache emptied between the
+  // waitForFunction pass and this inspect, say what the page sees now
+  if (urls.length === 0) {
+    const diagnosis = await page.evaluate(async () => {
+      const names = await caches.keys();
+      const controller = navigator.serviceWorker.controller?.scriptURL ?? null;
+      const bodyCache = await caches.open("talaria-message-bodies");
+      return { names, controller, bodyCacheKeys: (await bodyCache.keys()).length };
+    });
+    console.error("CACHE INSPECT EMPTY — page state:", JSON.stringify(diagnosis));
+  }
+  return urls;
 });
 result.steps.cacheEntryStored = cacheUrls.length >= 1;
 result.steps.cacheUrlShape = cacheUrls.every((u) => u.includes("/api/message?folder=") && u.includes("id="));
