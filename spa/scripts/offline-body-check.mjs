@@ -44,26 +44,71 @@ function findChrome() {
 
 const result = { steps: {}, errors: [] };
 
+/* ---- the hang guard (CI incident 2026-12-05): a page.evaluate(async…)
+ * has NO default timeout in Playwright — one stalled caches.open on a
+ * cold runner hung this harness for 1.5h+ (the job's own 6h kill was the
+ * only backstop). Every phase below runs under this watchdog; the phase
+ * log line names the culprit if one ever stalls again. ---- */
+const HANG_MS = 120_000;
+async function phase(name, fn) {
+  console.log(`[offline-check] phase: ${name}`);
+  let timer;
+  const watchdog = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`phase "${name}" hung > ${HANG_MS / 1000}s`)), HANG_MS);
+  });
+  try {
+    return await Promise.race([fn(), watchdog]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* ---- build (mock backend into the production bundle) ---- */
 console.log("building spa (mock + fixture)…");
 const build = spawnSync("pnpm", ["exec", "vite", "build", "--logLevel", "warn"], {
   cwd: spaDir,
   env: { ...process.env, VITE_BACKEND: "mock", TALARIA_MESSAGE_FIXTURE: "1" },
   stdio: "inherit",
+  timeout: 300_000,
 });
 if (build.status !== 0) {
   console.error("BUILD FAILED");
   process.exit(1);
 }
 
-/* ---- preview (fixture middleware answers GET /api/message) ---- */
+/* ---- preview (fixture middleware answers GET /api/message) ----
+ * Spawned via node + vite's real JS entry with `detached: true` so the
+ * child gets its own process GROUP — the exit handler kills the whole
+ * group (pnpm exec → vite → esbuild would otherwise orphan vite, whose
+ * open stdio pipes keep the CI step alive forever; that was the 1.5h+
+ * stall: the script finished, the pipes never closed). stdio stays
+ * piped for diagnostics, but the pipes are also explicitly destroyed
+ * on exit — a CI step ends only when its output streams close. */
+const viteBin = join(spaDir, "node_modules", "vite", "bin", "vite.js");
 const preview = spawn(
-  "pnpm",
-  ["exec", "vite", "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"],
-  { cwd: spaDir, env: { ...process.env, TALARIA_MESSAGE_FIXTURE: "1" }, stdio: ["ignore", "pipe", "pipe"] },
+  process.execPath,
+  [viteBin, "preview", "--host", "127.0.0.1", "--port", String(PORT), "--strictPort"],
+  {
+    cwd: spaDir,
+    env: { ...process.env, TALARIA_MESSAGE_FIXTURE: "1" },
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+  },
 );
 preview.on("exit", (code) => { if (code && code !== 0) console.error("preview exited", code); });
-process.on("exit", () => preview.kill("SIGTERM"));
+function killPreviewGroup() {
+  if (preview.pid === undefined) return;
+  try {
+    if (process.platform === "win32") preview.kill();
+    else process.kill(-preview.pid, "SIGTERM"); // negative pid = the group
+  } catch { /* already gone */ }
+  // destroy the pipes too — an open stream keeps the step alive even
+  // after every process in the group is dead
+  for (const stream of [preview.stdout, preview.stderr]) stream?.destroy();
+}
+process.on("exit", killPreviewGroup);
+process.on("SIGINT", () => { killPreviewGroup(); process.exit(130); });
+process.on("SIGTERM", () => { killPreviewGroup(); process.exit(143); });
 
 let up = false;
 for (let i = 0; i < 40 && !up; i++) {
@@ -86,12 +131,42 @@ page.on("pageerror", (err) => {
 });
 
 // First load registers the SW; wait until it CONTROLS the page (a
-// client-side fetch only rides the runtime cache once claimed).
+// client-side fetch only rides the runtime cache once claimed). CI saw
+// this window outrun a plain 30s wait, so: poll patiently, try one
+// reload (the classic register→reload→claim dance), and on final failure
+// dump WHY (registration states + sw.js answer) instead of a bare timeout.
 await page.goto(BASE, { waitUntil: "networkidle" });
-await page.waitForFunction(
-  () => navigator.serviceWorker.controller !== null,
-  { timeout: 30_000 },
-);
+let controlled = false;
+for (let attempt = 0; attempt < 3 && !controlled; attempt++) {
+  try {
+    await page.waitForFunction(
+      () => navigator.serviceWorker.controller !== null,
+      { timeout: attempt === 0 ? 30_000 : 15_000 },
+    );
+    controlled = true;
+  } catch {
+    if (attempt < 2) await page.reload({ waitUntil: "networkidle" });
+  }
+}
+if (!controlled) {
+  const diagnosis = await page.evaluate(async () => {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    const sw = await fetch("/sw.js")
+      .then(async (r) => ({ code: r.status, type: r.headers.get("content-type"), bytes: (await r.text()).length }))
+      .catch((e) => ({ err: String(e) }));
+    return {
+      registrations: regs.map((r) => ({
+        scope: r.scope,
+        installing: r.installing?.state ?? null,
+        waiting: r.waiting?.state ?? null,
+        active: r.active?.state ?? null,
+      })),
+      sw,
+    };
+  });
+  console.error("SW NEVER CONTROLLED THE PAGE:", JSON.stringify(diagnosis));
+  process.exit(1);
+}
 result.steps.swControlsPage = true;
 
 // Enable the offline opt-in before anything opens (persisted like the
@@ -136,9 +211,40 @@ await page.waitForFunction(
   },
   { timeout: 15_000 },
 );
-const cacheUrls = await page.evaluate(async () => {
-  const cache = await caches.open("talaria-message-bodies");
-  return (await cache.keys()).map((r) => r.url);
+const cacheUrls = await phase("cache-inspect", async () => {
+  // poll with a timeline: CI once saw the entry appear (waitForFunction
+  // passed) and vanish by the first inspect — if that repeats, the
+  // samples below name the exact window
+  const samples = [];
+  let urls = [];
+  const start = Date.now();
+  while (Date.now() - start < 30_000) {
+    const state = await page.evaluate(async () => {
+      const cache = await caches.open("talaria-message-bodies");
+      const keys = await cache.keys();
+      return { keys: keys.length, url: keys[0]?.url ?? null };
+    });
+    samples.push({ t: Date.now() - start, ...state });
+    if (state.keys >= 1) {
+      urls = await page.evaluate(async () => {
+        const cache = await caches.open("talaria-message-bodies");
+        return (await cache.keys()).map((r) => r.url);
+      });
+      break;
+    }
+    await page.waitForTimeout(500);
+  }
+  if (urls.length === 0) {
+    const diagnosis = await page.evaluate(async () => {
+      const names = await caches.keys();
+      const controller = navigator.serviceWorker.controller?.scriptURL ?? null;
+      const bodyCache = await caches.open("talaria-message-bodies");
+      return { names, controller, bodyCacheKeys: (await bodyCache.keys()).length };
+    });
+    console.error("CACHE INSPECT EMPTY — poll timeline:", JSON.stringify(samples));
+    console.error("CACHE INSPECT EMPTY — page state:", JSON.stringify(diagnosis));
+  }
+  return urls;
 });
 result.steps.cacheEntryStored = cacheUrls.length >= 1;
 result.steps.cacheUrlShape = cacheUrls.every((u) => u.includes("/api/message?folder=") && u.includes("id="));
@@ -149,28 +255,34 @@ result.steps.cacheUrlShape = cacheUrls.every((u) => u.includes("/api/message?fol
  * the SW, then prove the cache grew by ZERO entries and the app surfaced
  * the error instead of caching it. */
 const cacheCountBefore = cacheUrls.length;
-await page.evaluate(async () => {
-  await fetch("/api/message?folder=imap://fixture%2Ffail/INBOX&id=fail-1", { cache: "no-store" }).catch(() => {});
-});
-const failureProbe = await page.evaluate(async (before) => {
-  const cache = await caches.open("talaria-message-bodies");
-  const urls = (await cache.keys()).map((r) => r.url);
-  return {
-    count: urls.length,
-    poisoned: urls.some((u) => u.includes("id=fail-1")),
-    beforeCount: before,
-  };
-}, cacheCountBefore);
+await phase("failure-fetch", () =>
+  page.evaluate(async () => {
+    await fetch("/api/message?folder=imap://fixture%2Ffail/INBOX&id=fail-1", { cache: "no-store" }).catch(() => {});
+  }),
+);
+const failureProbe = await phase("failure-probe", async () =>
+  page.evaluate(async (before) => {
+    const cache = await caches.open("talaria-message-bodies");
+    const urls = (await cache.keys()).map((r) => r.url);
+    return {
+      count: urls.length,
+      poisoned: urls.some((u) => u.includes("id=fail-1")),
+      beforeCount: before,
+    };
+  }, cacheCountBefore),
+);
 result.steps.failureNotCached = failureProbe.count === cacheCountBefore && !failureProbe.poisoned;
 
 /* ---- offline replay ---- */
 await context.setOffline(true);
 await page.goto(deepLink, { waitUntil: "domcontentloaded" }).catch(() => {});
 await page.waitForSelector("article.record-sheet", { timeout: 30_000 }).catch(() => {});
-result.steps.offlineReaderRestores = await page.evaluate(() => {
-  const sheet = document.querySelector("article.record-sheet");
-  return sheet !== null && (sheet.textContent ?? "").includes("Offline replay record");
-});
+result.steps.offlineReaderRestores = await phase("offline-replay-probe", () =>
+  page.evaluate(() => {
+    const sheet = document.querySelector("article.record-sheet");
+    return sheet !== null && (sheet.textContent ?? "").includes("Offline replay record");
+  }),
+);
 await page.screenshot({ path: join(SHOTS, "45-offline-replay.png") });
 
 // Back online for the record.

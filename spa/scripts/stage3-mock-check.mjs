@@ -30,6 +30,20 @@ const context = await browser.newContext({ viewport: { width: 1440, height: 900 
 await context.addInitScript(() => {
   sessionStorage.setItem("talaria.e2e", "1");
 });
+// Second edition (2026-12-06): every harness evaluate imports app modules
+// through THIS helper — a bare `import("/src/…")` can create a second
+// module instance whose in-memory mock state the app never sees (saves
+// land in one corpus, searches read another). Resolving the graph's own
+// ?t= stamp keeps evaluates on the app's single instance. Re-installed
+// per navigation via addInitScript.
+await context.addInitScript(() => {
+  window.__appImport = async (mod) => {
+    const src = await fetch("/src/App.vue").then((r) => r.text()).catch(() => "");
+    const stamp = src.match(new RegExp(mod.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\?t=(\\d+)"))?.[1];
+    return import(/* @vite-ignore */ mod + (stamp ? `?t=${stamp}` : ""));
+  };
+});
+
 const page = await context.newPage();
 // MOCK_BASE honors the shared dev-server contract (like the other mock
 // harnesses; CI points this at its own :5173 server).
@@ -222,11 +236,14 @@ await page.keyboard.press("Escape"); // close without touching it
 await page.waitForSelector('[aria-label="Drafts composer"]', { state: "detached", timeout: 10_000 });
 
 /* ---- Tier 1 composer group (WP 5.1/5.2/5.3) ---- */
-import { writeFileSync } from "node:fs";
-import { join as joinPath } from "node:path";
+import { writeFileSync, mkdirSync } from "node:fs";
+import { join as joinPath, dirname } from "node:path";
+import { tmpdir } from "node:os";
 
 // 5.1: attach a file → save → reopen shows it in the composer list.
-const attachPath = "/tmp/opencode/stage3-attachment.txt";
+// The scratch dir must exist in every environment (CI has no /tmp/opencode).
+const attachPath = joinPath(tmpdir(), "stage3-attachment.txt");
+mkdirSync(dirname(attachPath), { recursive: true });
 writeFileSync(attachPath, "Tier 1 demo attachment for the stage3 harness.");
 await page.keyboard.press("g");
 await page.keyboard.press("i");
@@ -240,9 +257,10 @@ result.steps.attachListed = await page.isVisible("text=stage3-attachment.txt");
 await page.click('.compose-sheet button:has-text("Save draft")');
 await page.waitForSelector(".compose-sheet >> text=Draft saved", { timeout: 20_000 });
 // The real check (review fix): the SAVED draft carries the attachment —
-// read back through the seam, never a hardcoded marker.
+// read back through the seam (via window.__appImport — the app's own
+// module instance), never a hardcoded marker.
 result.steps.attachSaved = await page.evaluate(async () => {
-  const { getBackend } = await import("/src/api/index.ts");
+  const { getBackend } = await window.__appImport("/src/api/index.ts");
   const drafts = await getBackend().searchMessages({ text: "Attachment harness draft" });
   if (drafts.totalMatches === 0) return false;
   const row = drafts.messages[0];
@@ -301,7 +319,8 @@ await page.evaluate(() => (document.activeElement instanceof HTMLElement ? docum
 await page.waitForTimeout(800);
 
 // 5.2: insert a data:image and an https link → save → reopen, both survive.
-const imagePath = "/tmp/opencode/stage3-inline.png";
+const imagePath = joinPath(tmpdir(), "stage3-inline.png");
+mkdirSync(dirname(imagePath), { recursive: true });
 writeFileSync(imagePath, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
 await page.keyboard.press("g");
 await page.keyboard.press("i");
@@ -495,7 +514,7 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
   await page.waitForSelector('[aria-label="Drafts composer"]', { timeout: 8_000 });
   // 2.17 setup: a real saved draft with an aged open timestamp
   await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
     const compose = useComposeStore();
     compose.subject = "Conflict probe draft";
     compose.setBody("<p>first version</p>");
@@ -519,7 +538,7 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
   });
   // the nested confirm takes focus on its primary action (raise it directly)
   await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
     useComposeStore().confirmDiscard();
   });
   await page.waitForTimeout(300);
@@ -528,7 +547,7 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
     return active?.getAttribute("data-confirm-primary") !== null && !!document.querySelector("[role=alertdialog]");
   });
   await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
     useComposeStore().cancelConfirm();
   });
   await page.waitForTimeout(200);
@@ -541,12 +560,12 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
   // 2.17: Thunderbird rewrites the draft under the sheet → the autosave
   // probe raises the conflict and blocks the write; Overwrite lands once.
   await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
-    const { getBackend } = await import("/src/api/index.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
+    const { getBackend } = await window.__appImport("/src/api/index.ts");
     const compose = useComposeStore();
     const drafts = await getBackend().searchMessages({ text: "Conflict probe draft" });
     const row = drafts.messages[0];
-    const mail = (await import("/src/stores/mail.ts")).useMailStore();
+    const mail = (await window.__appImport("/src/stores/mail.ts")).useMailStore();
     mail.messages = [row];
     await compose.openDraft(row.id);
     compose.draftOpenedAt = Date.now() - 6_000;
@@ -555,29 +574,29 @@ result.steps.headersCopyButton = await page.isVisible('article.record-sheet butt
   });
   await page.waitForTimeout(600);
   await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
     const compose = useComposeStore();
     compose.setBody("<p>mine</p>");
     await compose.save({ manual: false }); // the AUTOSAVE — must be blocked
   });
   await page.waitForTimeout(400);
   result.steps["2.17.conflictRaised"] = await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
     return useComposeStore().confirm === "conflict" && !!document.querySelector("[role=alertdialog]");
   });
   result.steps["2.17.noWriteBeforeAnswer"] = await page.evaluate(async () => {
-    const { getBackend } = await import("/src/api/index.ts");
+    const { getBackend } = await window.__appImport("/src/api/index.ts");
     const drafts = await getBackend().searchMessages({ text: "Conflict probe draft" });
     return drafts.totalMatches === 1; // the TB edit rewrote it — no second version from us
   });
   await page.evaluate(async () => {
-    const { useComposeStore } = await import("/src/stores/compose.ts");
+    const { useComposeStore } = await window.__appImport("/src/stores/compose.ts");
     await useComposeStore().overwriteConflict();
   });
   await page.waitForTimeout(1_500);
   result.steps["2.17.overwriteLands"] = await page.evaluate(async () => {
-    const composeModule = await import("/src/stores/compose.ts");
-    const apiModule = await import("/src/api/index.ts");
+    const composeModule = await window.__appImport("/src/stores/compose.ts");
+    const apiModule = await window.__appImport("/src/api/index.ts");
     const compose = composeModule.useComposeStore();
     const drafts = await apiModule.getBackend().searchMessages({ text: "Conflict probe draft" });
     return compose.confirm === null && drafts.totalMatches === 1 && drafts.messages[0] !== undefined;

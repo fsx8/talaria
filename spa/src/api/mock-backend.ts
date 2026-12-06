@@ -37,6 +37,18 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 
+/** Clamp a "minutes ago" seed so the mail stays INSIDE today (after the
+ *  local midnight) no matter when the demo boots — the register's first
+ *  divider must read "Today" at 00:16 UTC as much as at noon. Keeps a
+ *  believable floor of ≥5 minutes after midnight, ≥35 min otherwise. */
+function clampToToday(ago: number): number {
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  const sinceMidnight = Date.now() - midnight.getTime();
+  const max = Math.max(sinceMidnight - 5 * MINUTE, 35 * MINUTE);
+  return Math.min(ago, max);
+}
+
 /** The demo register's tag vocabulary (mirrors TB defaults + the seeds). */
 const KNOWN_TAGS = ["Important", "Work", "Personal", "To Do", "Later", "Travel"];
 
@@ -65,6 +77,11 @@ interface Seed {
   author: string;
   recipients: string;
   ccList?: string;
+  /** Milliseconds before "now". NOTE: values that must land on TODAY
+   *  (for the register's first divider) should go through
+   *  `clampToToday()` at seed time — a raw 42-minute offset authors
+   *  yesterday's mail whenever the demo boots between 23:18 and
+   *  00:00 local (CI runs at all hours; first seen 2026-12-06 00:16 UTC). */
   ago: number;
   read?: boolean;
   flagged?: boolean;
@@ -164,7 +181,7 @@ Mareike`,
         author: "Mareike Sander <mareike@sander-bauhaus.de>",
         recipients: "ada@wernerstudio.de",
         ccList: "Jonas Feld <jonas@sander-bauhaus.de>",
-        ago: 42 * MINUTE,
+        ago: clampToToday(42 * MINUTE),
         tags: ["Important"],
         thread: "t-logo",
         preview:
@@ -202,7 +219,7 @@ Sander-Bauhaus Medien GmbH`,
         subject: "[wernerstudio/atelier-api] CI failed on main (run #1 284)",
         author: "GitHub Actions <notifications@github.com>",
         recipients: "ada@wernerstudio.de",
-        ago: 2 * HOUR + 12 * MINUTE,
+        ago: clampToToday(2 * HOUR + 12 * MINUTE),
         preview: "Run #1284 failed: 2 tests in exports/pdf-export.test.ts timed out after 60 s…",
         auth: GOOGLE_PASS,
         body: `**Run #1284 failed** on \`main\` — 2 failures.
@@ -1212,12 +1229,18 @@ function dateRangeCutoff(range: DateRange): { start: string | null; end: string 
 
 /* ---------- the backend ---------- */
 
-/** The mock's probe fixture: the tools the LIVE deployment lists today
- *  (the enabled 21, send/deletes never enabled). Deliberately the honest
- *  live mirror — WP 7.x flows override it via `options.tools` (tests) or
- *  the harness-only localStorage "talaria.mockTools" (honored only in an
- *  explicit test context — sessionStorage "talaria.e2e" — so no demo
- *  session can reshape the mirror). */
+/** The mock's probe fixture: the tools the LIVE deployment listed BEFORE
+ *  the Tier 3 gate flip (the enabled 21, send/deletes never enabled).
+ *  Deliberately kept at the pre-flip mirror so the offline suite's
+ *  pre-flip assertions stay deterministic — the deployment itself flipped
+ *  on 2026-11-25 (tools/list is now 25 incl. sendMail/deleteMessages/
+ *  emptyTrash/emptyJunk; verified live 2026-12-06), and the real backend
+ *  probes tools/list directly, so the live UI lights up from the probe,
+ *  not from this fixture. WP 7.x flows simulate the flipped state via
+ *  `options.tools` (tests) or the harness-only localStorage
+ *  "talaria.mockTools" (honored only in an explicit test context —
+ *  sessionStorage "talaria.e2e" — so no demo session can reshape the
+ *  mirror). */
 export const MOCK_LIVE_TOOLS = [
   "listAccounts",
   "listFolders",

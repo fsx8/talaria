@@ -574,7 +574,7 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     return { compose, backend, id, draftsPath };
   }
 
-  it("openDraft records the server baseline; a successful save refreshes it", async () => {
+  it("openDraft records the server baseline; a successful save refreshes it", { timeout: 20_000 }, async () => {
     const { compose, backend, id, draftsPath } = await openDraftSheet();
     expect(compose.serverSnapshot?.subject).toBe("Conflict probe");
     expect(compose.serverSnapshot?.body).toContain("first");
@@ -586,7 +586,7 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     expect(stored.body).toContain("second");
   });
 
-  it("a drifted server copy raises the conflict and blocks the autosave write", async () => {
+  it("a drifted server copy raises the conflict and blocks the autosave write", { timeout: 20_000 }, async () => {
     const { compose, backend, id, draftsPath } = await openDraftSheet();
     compose.draftOpenedAt = Date.now() - 6_000; // past the fresh-sheet guard
     // Thunderbird rewrites the same draft under our feet:
@@ -606,7 +606,7 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     expect(stored.subject).toBe("my version wins");
   });
 
-  it("Keep the Thunderbird version reloads the server copy, drops dirty, closes", async () => {
+  it("Keep the Thunderbird version reloads the server copy, drops dirty, closes", { timeout: 20_000 }, async () => {
     const { compose, backend, id, draftsPath } = await openDraftSheet();
     compose.draftOpenedAt = Date.now() - 6_000;
     await backend.saveDraft!({ subject: "Conflict probe — TB edit", body: "<p>theirs</p>" }, id, false);
@@ -621,7 +621,7 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     expect(stored.subject).toBe("Conflict probe — TB edit");
   });
 
-  it("manual saves skip the probe (explicit intent)", async () => {
+  it("manual saves skip the probe (explicit intent)", { timeout: 20_000 }, async () => {
     const { compose, backend } = await openDraftSheet();
     compose.draftOpenedAt = Date.now() - 6_000;
     await backend.saveDraft!({ subject: "Conflict probe — TB edit" }, compose.draftId!, false);
@@ -631,10 +631,15 @@ describe("compose store — the draft-conflict probe (WP 2.17)", () => {
     expect(compose.confirm).toBeNull();
   });
 
-  it("a freshly opened sheet (<5s) skips the probe", async () => {
+  it("a freshly opened sheet (<5s) skips the probe", { timeout: 20_000 }, async () => {
     const { compose, backend } = await openDraftSheet();
     await backend.saveDraft!({ subject: "Conflict probe — TB edit" }, compose.draftId!, false);
     compose.setBody("<p>mine, too</p>");
+    // PIN the freshness premise: on a slow runner the openDraft awaits
+    // alone can exceed the 5s window, and the probe would legitimately
+    // run (raising the conflict) instead of being skipped. The test is
+    // about the SKIPP state, so freshness is set explicitly.
+    compose.draftOpenedAt = Date.now();
     const wrote = await compose.save({ manual: false });
     expect(wrote).toBe(true);
     expect(compose.confirm).toBeNull();
