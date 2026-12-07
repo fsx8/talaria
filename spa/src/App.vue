@@ -91,12 +91,14 @@ function gotoFolder(kind: "inbox" | "sent" | "drafts") {
 
 /** The Move menu of the active context: batch bar in select mode, else the sheet. */
 function openMoveMenu() {
-  const selector =
-    mail.selectMode && mail.checkedCount > 0
-      ? 'section[aria-label="Message list"] details.dropdown > summary'
-      : 'section[aria-label="Message reader"] details.dropdown > summary';
-  const summary = document.querySelector<HTMLElement>(selector);
-  summary?.click();
+  // P5 item 20 (A10): a store signal instead of a DOM query — only the
+  // active context's MoveMenu instance answers.
+  ui.requestMoveMenu();
+}
+
+/** P5 item 18: `z` runs the most recent undo slip's action while it lives. */
+function undoShortcut() {
+  ui.runUndo();
 }
 
 function toggleFlagShortcut() {
@@ -322,6 +324,10 @@ function onKeydown(event: KeyboardEvent) {
   } else if (event.key.toLowerCase() === "m") {
     event.preventDefault();
     openMoveMenu();
+  } else if (event.key.toLowerCase() === "z") {
+    // P5 item 18: run the most recent undo slip's action, if still live.
+    event.preventDefault();
+    undoShortcut();
   } else if (event.key.toLowerCase() === "e") {
     // WP 2.10: archive the open record / the checked batch.
     event.preventDefault();

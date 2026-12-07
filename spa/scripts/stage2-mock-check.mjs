@@ -158,7 +158,7 @@ for (let i = 0; i < Math.min(rows.length, 6); i++) {
 }
 const dl = page.waitForEvent("download", { timeout: 20_000 });
 await page.click('[aria-label="More actions"]');
-await page.click('div[role="menu"][aria-label="More record actions"] button:has-text("Export as .eml")');
+await page.click('div[role="menu"][aria-label="More message actions"] button:has-text("Export as .eml")');
 const eml = await dl;
 const emlPath = join("/tmp/opencode", `mock-${eml.suggestedFilename().replace(/[^\w.-]/g, "_")}`);
 await eml.saveAs(emlPath);
@@ -244,11 +244,13 @@ await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(800);
 
-// WP 1.1: the Full text chip is disabled while the search field is empty…
-const bodyChip = 'button[title*="Full text"]';
-result.steps.bodyChipDisabledWhenEmpty = await page.$eval(bodyChip, (el) => el.disabled);
-// …and surfaces the body-only match when pressed (the term lives only in
-// a body: no header/preview row matches without the chip, one matches with).
+// WP 1.1 / P3 item 12: the body-search chip lives in the LIST HEAD while
+// a query is active (labelled "Search bodies", aria-label "Search message bodies") — absent without a
+// query, aria-pressed when on.
+const bodyChip = '[data-testid="body-search-chip"]';
+// absent before any query is typed (P3 item 12: the header's icon toggle
+// is gone; the chip only exists while a query is active)
+result.steps.bodyChipAbsentWhenEmpty = (await page.$$(bodyChip)).length === 0;
 await page.fill("#talaria-search", "umgewandelten");
 await page.waitForTimeout(900);
 const beforeBody = await page.$$eval('[aria-label="Messages"] [role=option]', (els) => els.length);
@@ -264,6 +266,8 @@ result.steps.bodySearchRow = await page.$$eval('[aria-label="Messages"] [role=op
 await page.click(bodyChip); // off again
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
+// no query → no chip (it would name a mode with nothing to apply it to)
+result.steps.bodyChipHiddenWithoutQuery = (await page.$$(bodyChip)).length === 0;
 
 // WP 1.2: the PDF row (inside the Filter disclosure — review #9 restructure)
 // matches attachments and the rows name the files.
@@ -322,13 +326,13 @@ await page.waitForTimeout(900);
 result.steps.dupBadge = await page.$$eval('[aria-label="Messages"] [role=option]', (els) =>
   els.some((r) => (r.textContent ?? "").includes("copies")),
 );
-result.steps.dupBadgeTitle = await page.$$eval('[aria-label="Messages"] [role=option] [title*="Also filed under"]', (els) => els.length > 0);
+result.steps.dupBadgeTitle = await page.$$eval('[aria-label="Messages"] [role=option] [title*="Also in:"]', (els) => els.length > 0);
 await page.fill("#talaria-search", "");
 await page.waitForTimeout(700);
 
 // WP 1.5: list mode — group rows carry count badges, Select hides,
 // a sender row re-files the search as from:, a conversation row opens.
-result.steps.selectVisibleEntries = await page.isVisible('button[aria-label="Select entries for batch actions"]');
+result.steps.selectVisibleEntries = await page.isVisible('button[aria-label="Select messages for batch actions"]');
 await page.click('summary[aria-label^="List mode"]');
 await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
 await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Senders")');
@@ -337,7 +341,7 @@ await page.waitForTimeout(900);
 await page.keyboard.press("Escape").catch(() => {});
 await page.waitForTimeout(300);
 result.steps.groupRowsShown = await page.$$eval('[aria-label="Messages"] [role=option] .badge', (els) => els.length > 0);
-result.steps.selectHiddenInGroups = (await page.$$eval('button[aria-label="Select entries for batch actions"]', (els) => els.length)) === 0;
+result.steps.selectHiddenInGroups = (await page.$$eval('button[aria-label="Select messages for batch actions"]', (els) => els.length)) === 0;
 // click the first sender group → the search field carries from:
 await page.click('[aria-label="Messages"] [role=option]');
 await page.waitForTimeout(900);
@@ -355,9 +359,9 @@ await page.keyboard.press("Escape");
 await page.waitForTimeout(400);
 await page.click('summary[aria-label^="List mode"]');
 await page.waitForSelector('div[role="menu"][aria-label="List mode"]', { timeout: 3_000 });
-await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Entries")');
+await page.click('div[role="menu"][aria-label="List mode"] button:has-text("Messages")');
 await page.waitForTimeout(900);
-result.steps.selectBackInEntries = await page.isVisible('button[aria-label="Select entries for batch actions"]');
+result.steps.selectBackInEntries = await page.isVisible('button[aria-label="Select messages for batch actions"]');
 
 /* ---- Tier 1 reader group (WP 2.1/2.4/2.5/2.7) ---- */
 
@@ -376,8 +380,8 @@ result.steps.noConsentCard = !(await page.isVisible("text=remote images blocked"
 // WP 2.4: the raw-source overlay — open (via the More-actions kebab),
 // exact-byte caption, Esc closes.
 await page.click('[aria-label="More actions"]');
-result.steps.sourceButton = await page.isVisible('div[role="menu"][aria-label="More record actions"] button:has-text("Message source")');
-await page.click('div[role="menu"][aria-label="More record actions"] button:has-text("Message source")');
+result.steps.sourceButton = await page.isVisible('div[role="menu"][aria-label="More message actions"] button:has-text("Message source")');
+await page.click('div[role="menu"][aria-label="More message actions"] button:has-text("Message source")');
 await page.waitForSelector('[aria-label="Message source"]', { timeout: 10_000 });
 await page.waitForTimeout(600);
 result.steps.sourceCaption = await page.$eval('[aria-label="Message source"] .agate', (el) => /bytes/.test(el.textContent ?? ""));
@@ -438,11 +442,10 @@ result.steps.virtualSectionDefaultOff = !(await page.isVisible("aside >> text=Vi
 // gates like every other non-info entry in finish() below.
 await page.goto(`${BASE}/settings`, { waitUntil: "domcontentloaded" });
 await page.waitForTimeout(800);
-await page.click('[data-testid="appearance-group"] summary');
 await page.waitForSelector('[data-testid="rail-virtual-toggle"]', { timeout: 5_000 });
 await page.click('[data-testid="rail-virtual-toggle"]');
 await page.waitForTimeout(300);
-await page.locator("aside [role=tab]:has-text('Register')").click();
+await page.locator("aside [role=tab]:has-text('Mail')").click();
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.waitForTimeout(900);
 result.steps.virtualSection = await page.isVisible("aside >> text=Virtual folders");
@@ -465,7 +468,7 @@ await page.locator("aside button", { hasText: "All mail" }).first().click();
 await page.waitForTimeout(800);
 await page.locator("aside button", { hasText: "Inbox" }).first().click();
 await page.waitForTimeout(1_000);
-await page.click('aside button[aria-label="New virtual folder over the scoped register"]').catch(() => {});
+await page.click('aside button[aria-label="New virtual folder over the scoped folder"]').catch(() => {});
 await page.waitForTimeout(400);
 if (await page.isVisible('aside input[aria-label="Virtual folder name"]')) {
   await page.fill('aside input[aria-label="Virtual folder name"]', "Logo drafts");
@@ -487,7 +490,7 @@ await page.goto(BASE, { waitUntil: "domcontentloaded" });
 await page.waitForSelector('[aria-label="Messages"] [role=option]', { timeout: 20_000 });
 await page.locator("aside button", { hasText: "Inbox" }).first().click();
 await page.waitForTimeout(1_000);
-const unreadBtn = page.locator('section[aria-label="Message list"] button[aria-label="Only unread entries"]').first();
+const unreadBtn = page.locator('section[aria-label="Message list"] button[aria-label="Only unread messages"]').first();
 await unreadBtn.click();
 await page.waitForTimeout(900);
 await page.fill("#talaria-search", "Logo");
@@ -499,7 +502,7 @@ await page.fill('[aria-label="Name for the saved search"]', "Unread Logo in Inbo
 await page.click('button:has-text("Keep")');
 await page.waitForTimeout(400);
 // reset the working state (filters off, All mail) — the run must restore the capture
-await page.click('section[aria-label="Message list"] button[aria-label="Only unread entries"]').catch(() => {});
+await page.click('section[aria-label="Message list"] button[aria-label="Only unread messages"]').catch(() => {});
 await page.locator("aside button", { hasText: "All mail" }).first().click();
 await page.waitForTimeout(1_000);
 const headBefore = await page.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
@@ -510,7 +513,7 @@ result.steps["2.15.headAfterRun"] = await page.$eval('section[aria-label="Messag
 result.steps["2.15.scopeRestored"] = result.steps["2.15.headAfterRun"] === "Inbox";
 result.steps["2.15.unreadFilterLit"] = await page.$$eval(
   'section[aria-label="Message list"] button[aria-pressed]',
-  (els) => els.some((el) => el.getAttribute("aria-pressed") === "true" && el.getAttribute("aria-label") === "Only unread entries"),
+  (els) => els.some((el) => el.getAttribute("aria-pressed") === "true" && el.getAttribute("aria-label") === "Only unread messages"),
 );
 result.steps["2.15.queryRestored"] = (await page.$eval("#talaria-search", (el) => el.value)) === "Logo";
 // the agate suffix names the capture
@@ -587,7 +590,7 @@ await page.waitForTimeout(500);
 await page.click('label:has-text("Current folder") input[type=radio]');
 await page.waitForTimeout(300);
 // the page-head back button is lg:hidden — desktop leaves via the rail switcher
-await page.locator("aside [role=tab]:has-text('Register')").click();
+await page.locator("aside [role=tab]:has-text('Mail')").click();
 await page.waitForTimeout(700);
 await page.fill("#talaria-search", "logo");
 await page.waitForTimeout(1_400);

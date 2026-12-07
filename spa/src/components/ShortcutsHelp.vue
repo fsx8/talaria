@@ -52,27 +52,28 @@ interface Row {
 
 const groups: Array<{ title: string; rows: Row[] }> = [
   {
-    title: "Register",
+    title: "Mail",
     rows: [
       // review #29: J/K carry the direction themselves — no arrow chips
-      { keys: ["J"], label: "Next entry" },
-      { keys: ["K"], label: "Previous entry" },
-      { keys: ["Enter", "O"], label: "Open the highlighted record" },
+      { keys: ["J"], label: "Next message" },
+      { keys: ["K"], label: "Previous message" },
+      { keys: ["Enter", "O"], label: "Open the highlighted message" },
       { keys: ["X"], label: "Toggle batch selection on the row" },
-      { keys: ["F"], label: "Flag / unflag the record" },
-      { keys: ["E"], label: "Archive the record" },
+      { keys: ["F"], label: "Flag / unflag the message" },
+      { keys: ["E"], label: "Archive the message" },
       { keys: ["M"], label: "Open the move menu" },
       { keys: ["#"], label: "Delete — moves to Trash (undo from the slip)" },
       { keys: ["Del"], label: "Delete — same as #" },
+      { keys: ["Z"], label: "Undo — runs the last slip's Undo while it lives" },
     ],
   },
   {
     title: "Compose (drafts)",
     rows: [
       { keys: ["C"], label: "New message — saves as a draft" },
-      { keys: ["R"], label: "Reply to the open record as a draft" },
+      { keys: ["R"], label: "Reply to the open message as a draft" },
       { keys: ["A"], label: "Reply all as a draft" },
-      { keys: ["Shift", "F"], label: "Forward the record as a draft" },
+      { keys: ["Shift", "F"], label: "Forward the message as a draft" },
       { keys: ["Esc"], label: "Close the composer — the draft saves first" },
     ],
   },
@@ -147,7 +148,7 @@ const groups: Array<{ title: string; rows: Row[] }> = [
         </div>
 
         <p class="agate border-t border-base-300 px-4 py-2">
-          Single keys pause while you type in a field or select text in a record.
+          Single keys pause while you type in a field or select text in a message.
         </p>
       </div>
     </div>

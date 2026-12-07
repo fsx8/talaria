@@ -18,11 +18,11 @@ import { vDismiss } from "../composables/dismiss";
  */
 
 const operators: Array<{ syntax: string; text: string }> = [
-  { syntax: "from:", text: "Filed by a sender — from:mareike or from:\"Full Name\"" },
+  { syntax: "from:", text: "Sent by a sender — from:mareike or from:\"Full Name\"" },
   { syntax: "to:", text: "Addressed to — to:vorstand@feldverein.org" },
   { syntax: "cc:", text: "On the carbon copy — cc:ada@example.de" },
   { syntax: "subject:", text: "In the subject line — subject:Rechnung" },
-  { syntax: "participant:@domain", text: "Anyone on the record from one domain" },
+  { syntax: "participant:@domain", text: "Anyone on the message from one domain" },
 ];
 </script>
 
@@ -66,7 +66,7 @@ const operators: Array<{ syntax: string; text: string }> = [
       </dl>
       <p class="agate mt-2 border-t border-base-300 pt-1.5">
         <IconGlyph name="folder" :size="11" class="mr-1 inline align-[-1px]" />
-        Typed queries are filed under the Search scope — Settings → Search.
+        Typed queries run under the Search scope — Settings → Search.
       </p>
     </div>
   </details>

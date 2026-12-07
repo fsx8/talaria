@@ -184,7 +184,7 @@ const daySections = computed<Array<DaySection | RunSection>>(() => {
           type="button"
           class="btn btn-ghost btn-xs btn-circle"
           :disabled="!agenda.canGoNext"
-          :aria-label="agenda.canGoNext ? 'Next week' : 'Next week — the register pages at most 8 weeks ahead'"
+          :aria-label="agenda.canGoNext ? 'Next week' : 'Next week — the agenda pages at most 8 weeks ahead'"
           :title="agenda.canGoNext ? 'Next week' : 'Paging caps at 8 weeks ahead'"
           data-testid="agenda-next"
           @click="agenda.goNextWeek()"
@@ -253,7 +253,7 @@ const daySections = computed<Array<DaySection | RunSection>>(() => {
             >
               {{ dayLabel(section.day.key) }}
             </h3>
-            <div v-if="section.day.events.length === 0" class="agate border-l border-base-300 pl-3">No entries.</div>
+            <div v-if="section.day.events.length === 0" class="agate border-l border-base-300 pl-3">Nothing scheduled.</div>
             <ul v-else class="space-y-1">
               <li
                 v-for="event in section.day.events"
@@ -305,7 +305,7 @@ const daySections = computed<Array<DaySection | RunSection>>(() => {
                 >
                   reminder {{ event.reminders[0] }} min
                 </span>
-                <span v-if="event.isRecurring" class="flex flex-none items-center text-base-content/65" title="Recurring entry">
+                <span v-if="event.isRecurring" class="flex flex-none items-center text-base-content/65" title="Recurring event">
                   <IconGlyph name="repeat" :size="12" />
                   <span class="sr-only">recurring</span>
                 </span>
@@ -326,7 +326,7 @@ const daySections = computed<Array<DaySection | RunSection>>(() => {
         </section>
 
         <p v-if="agenda.eventsTruncated" class="agate mt-4">
-          More than 100 entries this week — the list is cut; narrow the calendar in Thunderbird.
+          More than 100 events this week — the list is cut; narrow the calendar in Thunderbird.
         </p>
         <p v-else-if="agenda.events.length === 0 && agenda.tasks.length === 0" class="agate">
           {{ agenda.weekOffset === 0 ? "No calendar entries in the next 7 days." : "No calendar entries in this week." }}

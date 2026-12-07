@@ -809,9 +809,10 @@ function onSubjectInput(event: Event) {
             </button>
           </template>
           <template v-else>
+            <!-- P5 item 19 (B9): the footer note is ONE line. -->
             <p class="agate mx-auto flex max-w-[52ch] items-center justify-center gap-1.5 text-center">
               <IconGlyph name="mail" :size="12" class="flex-none text-base-content/55" />
-              Drafts save to your mailbox — sending happens in Thunderbird or on your phone.
+              Saved to Drafts · sending happens in Thunderbird
             </p>
             <button
               type="button"

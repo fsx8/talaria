@@ -31,11 +31,12 @@ const toast = useToastStore();
 const mail = useMailStore();
 const compose = useComposeStore();
 
-const switcher: Array<{ view: ActiveView; icon: "book" | "people" | "calendar" | "gear"; label: string }> = [
-  { view: "mail", icon: "book", label: "Register" },
+/** P3 item 10: the register metaphor stays in code and docs, never in UI
+ *  copy — the mail view's nav label is "Mail" everywhere. */
+const switcher: Array<{ view: ActiveView; icon: "book" | "people" | "calendar"; label: string }> = [
+  { view: "mail", icon: "book", label: "Mail" },
   { view: "contacts", icon: "people", label: "Contacts" },
   { view: "agenda", icon: "calendar", label: "Agenda" },
-  { view: "settings", icon: "gear", label: "Settings" },
 ];
 
 /* The shared health probe (composables/connectionHealth.ts): the status
@@ -352,11 +353,13 @@ function pressCancel() {
     <div class="flex-none px-3 pt-4">
       <!-- review #28: the drawer covers 68% of the phone and its header
            replaced the top bar — an explicit exit lives IN the drawer -->
+      <!-- P4 item 16: the drawer title (this row) already names the
+           section — the repeated FOLDERS heading below it is gone. The
+           collapse toggle further down still owns the section body. -->
       <div
         v-if="ui.railDrawerOpen"
-        class="mb-1 flex items-center justify-between px-1 lg:hidden"
+        class="mb-1 flex items-center justify-end px-1 lg:hidden"
       >
-        <SectionHeading tag="h2" class="flex-1">Folders</SectionHeading>
         <button
           type="button"
           class="btn btn-ghost btn-sm btn-circle touch-target"
@@ -384,8 +387,12 @@ function pressCancel() {
       <!-- switcher: the four views — a segmented control, the active view
            a raised surface pill. Second-edition compaction (item D): the
            tabs are icon-only; the accessible name and the `:has-text` /
-           role-tab pins survive via aria-label + the sr-only label span. -->
-      <div role="tablist" aria-label="Views" class="mb-2 grid w-full grid-cols-4 gap-0.5 rounded-full bg-base-300/40 p-1">
+           role-tab pins survive via aria-label + the sr-only label span.
+           P4 item 16 (B3): hidden below md — the phone bottom nav owns
+           views there; md–lg (drawer without bottom nav) keeps it.
+           P3 item 11: the gear tab is gone from the switcher (Settings
+           lives in the phone nav + the header gear); the grid runs 3. -->
+      <div role="tablist" aria-label="Views" class="mb-2 hidden w-full grid-cols-3 gap-0.5 rounded-full bg-base-300/40 p-1 md:grid">
         <button
           v-for="entry in switcher"
           :key="entry.view"
@@ -444,7 +451,7 @@ function pressCancel() {
           <span
             v-if="accountTotal(account.id) > 0"
             class="agate min-w-fit tabular"
-            :title="`${accountTotal(account.id)} entries in total`"
+            :title="`${accountTotal(account.id)} messages in total`"
           >{{ groupCount(accountTotal(account.id)) }}</span>
           <span
             v-if="accounts.accountUnread(account.id) > 0"
@@ -465,13 +472,14 @@ function pressCancel() {
          header row is the hit area (a real button stretched over it, the
          heading stays a heading outside the button); the tree inside
          toggles visibility WITHOUT height animation (the virtualizer-
-         adjacent tree never animates height). -->
+         adjacent tree never animates height). P4 item 16: in the drawer
+         this heading duplicates the drawer title — hidden there (lg-). -->
     <div v-if="folders.length" class="mb-2 mt-4 flex min-h-0 flex-1 flex-col">
       <div class="relative flex-none">
         <SectionHeading tag="h2" class="pointer-events-none flex-1 py-1 pl-2 pr-8">Folders</SectionHeading>
         <button
           type="button"
-          class="absolute inset-0 flex items-center gap-1 rounded-field px-2 text-left transition-colors hover:bg-base-300/40"
+          class="absolute inset-0 hidden items-center gap-1 rounded-field px-2 text-left transition-colors hover:bg-base-300/40 lg:flex"
           :aria-expanded="!sectionCollapsed('folders')"
           aria-controls="rail-folders-body"
           :aria-label="sectionCollapsed('folders') ? 'Show folders section' : 'Hide folders section'"
@@ -644,7 +652,7 @@ function pressCancel() {
           v-if="canCreateSavedSearch"
           type="button"
           class="btn btn-ghost btn-xs btn-circle absolute right-0 top-0.5 z-20"
-          :aria-label="savedSearchForm ? 'Cancel new virtual folder' : 'New virtual folder over the scoped register'"
+          :aria-label="savedSearchForm ? 'Cancel new virtual folder' : 'New virtual folder over the scoped folder'"
           :title="accounts.scopeFolder
             ? `New virtual folder — subject contains X over ${accounts.folderByPath(accounts.scopeFolder)?.name ?? 'the scoped folder'}`
             : 'Scope the register to a folder first, then create a virtual folder'"

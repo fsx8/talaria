@@ -409,7 +409,7 @@ function composeTo() {
           <div class="mt-4 flex flex-wrap items-center gap-2 border-t border-base-300 pt-3">
             <!-- the full-width line above the buttons: a long book name
                  must never wrap three lines inside the squeezed flex box -->
-            <span class="agate w-full min-w-0 truncate sm:w-auto sm:max-w-[60%] sm:flex-1" :title="contacts.selectedDetail.addressBookName">Filed under {{ contacts.selectedDetail.addressBookName }}</span>
+            <span class="agate w-full min-w-0 truncate sm:w-auto sm:max-w-[60%] sm:flex-1" :title="contacts.selectedDetail.addressBookName">In {{ contacts.selectedDetail.addressBookName }}</span>
             <!-- WP 2.18: compose-to (the sheet's Send stays probe-gated) -->
             <button
               v-if="compose.entryVisible && (contacts.selectedDetail.emails.length > 0 || contacts.selectedDetail.email)"
@@ -424,7 +424,7 @@ function composeTo() {
             <button
               v-if="contacts.selectedDetail.emails.length > 0"
               class="btn btn-outline btn-sm h-7 gap-1 px-2.5"
-              title="Show all mail from this contact in the register"
+              title="Show all mail from this contact"
               @click="showMail"
             >
               <IconGlyph name="search" :size="13" />
@@ -433,7 +433,7 @@ function composeTo() {
             <button
               v-if="domainOf"
               class="btn btn-ghost btn-sm h-7 gap-1 px-2.5 text-base-content/70"
-              :title="`Search every record from @${domainOf}`"
+              :title="`Search every message from @${domainOf}`"
               @click="searchDomain"
             >
               <IconGlyph name="people" :size="13" />

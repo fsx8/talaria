@@ -92,12 +92,12 @@ const batchButtonsInsidePane = (p) =>
    * the scope switch dropped its entries; Escape must close a live one. */
   const ensureSelectMode = async () => {
     if (!(await p.isVisible('button[aria-label="Leave selection mode"]'))) {
-      await p.click('button[aria-label="Select entries for batch actions"]');
+      await p.click('button[aria-label="Select messages for batch actions"]');
     }
   };
-  await p.waitForSelector('button[aria-label="Select entries for batch actions"]', { timeout: 8000 });
+  await p.waitForSelector('button[aria-label="Select messages for batch actions"]', { timeout: 8000 });
   await ensureSelectMode();
-  await p.locator('input[type=checkbox]').first().click();
+  await p.locator('[aria-label="Messages"] [role=option] input[type=checkbox]').first().click();
   await p.click('section[aria-label="Message list"] details.dropdown summary');
   await p.waitForSelector('section[aria-label="Message list"] .dropdown-content:visible', { timeout: 3000 });
   await p.locator("aside button", { hasText: "Newsletter" }).first().click();
@@ -108,7 +108,7 @@ const batchButtonsInsidePane = (p) =>
   });
   // a live picker closes on Escape
   await ensureSelectMode();
-  await p.locator('input[type=checkbox]').first().click();
+  await p.locator('[aria-label="Messages"] [role=option] input[type=checkbox]').first().click();
   await p.click('section[aria-label="Message list"] details.dropdown summary');
   await p.waitForSelector('section[aria-label="Message list"] .dropdown-content:visible', { timeout: 3000 });
   await p.keyboard.press("Escape");
@@ -167,7 +167,7 @@ const batchButtonsInsidePane = (p) =>
     // review #3: the counter left the toolbar for the subject block;
     // second edition: Print lives in the More-actions kebab (a summary's
     // next element sibling chain), so the viewport check reads the kebab
-    const counter = [...document.querySelectorAll("article.record-sheet span")].find((s) => /of \d+ shown/.test(s.textContent ?? ""));
+    const counter = [...document.querySelectorAll("article.record-sheet span")].find((s) => /^\d+ \/ [\d,]+$/.test((s.textContent ?? "").trim()));
     const toolbar = document.querySelector("article .flex.flex-wrap.items-center.gap-1");
     const printBtn = toolbar?.querySelector('summary[aria-label="More actions"]');
     const cr = counter?.getBoundingClientRect();
@@ -280,7 +280,7 @@ const batchButtonsInsidePane = (p) =>
   await trashBtn.click();
   await p.waitForTimeout(1_200);
   result.steps.discardedScopeSelectHidden =
-    (await p.$$eval('button[aria-label="Select entries for batch actions"]', (els) => els.length)) === 0;
+    (await p.$$eval('button[aria-label="Select messages for batch actions"]', (els) => els.length)) === 0;
   result.steps.discardedScopeHead = await p.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
   // the scope renders rows (the demo Trash seeds junk mail via discard flows —
   // honest empty is also acceptable, but Select must stay hidden either way)
@@ -288,7 +288,7 @@ const batchButtonsInsidePane = (p) =>
   // back to All mail → Select returns
   await p.locator("aside button", { hasText: "All mail" }).first().click();
   await p.waitForTimeout(1_200);
-  result.steps.selectBackAfterDiscarded = await p.isVisible('button[aria-label="Select entries for batch actions"]');
+  result.steps.selectBackAfterDiscarded = await p.isVisible('button[aria-label="Select messages for batch actions"]');
   await ctx.close();
 }
 
@@ -311,7 +311,7 @@ const batchButtonsInsidePane = (p) =>
   // The honest signal is the row's own state: the action's title flips
   // Flag ⇄ Remove flag with summary.flagged (the toast is transient and
   // may already have rotated away — the rendered title cannot lie).
-  const rows = p.locator('section[aria-label="Conversation"] li').filter({ hasNotText: "this record" });
+  const rows = p.locator('section[aria-label="Conversation"] li').filter({ hasNotText: "this message" });
   const first = rows.first();
   await first.locator("button").first().hover();
   const flagBefore = await first.locator('button[title="Flag"], button[title="Remove flag"]').first().getAttribute("title");
@@ -323,10 +323,13 @@ const batchButtonsInsidePane = (p) =>
     .getAttribute("title")
     .catch(() => null);
   result.steps.threadRowFlagToggled = flagAfter !== null && flagAfter !== flagBefore;
-  // jump-to-folder: the expanded transcript's "filed under" link re-scopes
-  await first.locator("button").first().click(); // expand the transcript
-  await p.waitForTimeout(500);
-  const jump = p.locator('section[aria-label="Conversation"] button', { hasText: "filed under" }).first();
+  // jump-to-folder: the expanded transcript's "in <folder>" link re-scopes
+  // (the row's own toggle button carries aria-expanded; the link lives in
+  // the row's meta paragraph, so hidden Move-menu folder buttons named
+  // "…" can't shadow it)
+  await first.locator("button[aria-expanded]").click();
+  await p.waitForTimeout(600);
+  const jump = first.locator("p button", { hasText: "in " }).first();
   if (await jump.isVisible().catch(() => false)) {
     const before = await p.$eval('section[aria-label="Message list"] h2', (el) => el.textContent?.trim());
     await jump.click();
@@ -434,10 +437,10 @@ const batchButtonsInsidePane = (p) =>
 
   // WP 4.1: batch-tag two rows.
   if (!(await p.isVisible('button[aria-label="Leave selection mode"]'))) {
-    await p.click('button[aria-label="Select entries for batch actions"]');
+    await p.click('button[aria-label="Select messages for batch actions"]');
   }
-  await p.locator('input[type=checkbox]').first().click();
-  await p.locator('input[type=checkbox]').nth(1).click();
+  await p.locator('[aria-label="Messages"] [role=option] input[type=checkbox]').first().click();
+  await p.locator('[aria-label="Messages"] [role=option] input[type=checkbox]').nth(1).click();
   const batchTagPicker = p.locator('section[aria-label="Message list"] details.dropdown', { has: p.locator('summary:has-text("Tags")') }).first();
   await batchTagPicker.locator("summary").click();
   await p.waitForSelector('[role="menu"][aria-label="Tags"]', { timeout: 3_000 });
@@ -459,7 +462,7 @@ const batchButtonsInsidePane = (p) =>
   await p.waitForTimeout(900);
   const undoSlip = p.locator(".toast", { hasText: "Undo" }).first();
   result.steps.undoSlipShown = await undoSlip.isVisible();
-  await undoSlip.locator('button:has-text("Undo")').click();
+  await undoSlip.locator(".marginalia > button:has-text('Undo')").first().click();
   await p.waitForTimeout(3_000);
   result.steps.undoRestored = await p.$$eval(
     '[aria-label="Messages"] [role=option]',
@@ -520,16 +523,16 @@ const batchButtonsInsidePane = (p) =>
   const victim = p.locator('[aria-label="Messages"] [role=option]').filter({ hasNotText: "To: " }).first();
   const victimSubject = ((await victim.textContent()) ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
   await victim.hover();
-  await victim.locator('button[aria-label^="Delete entry"]').first().click();
+  await victim.locator('button[aria-label^="Delete (moves to Trash)"]').first().click();
   await p.waitForTimeout(900);
-  result.steps.deleteSlipShown = await p.isVisible(".toast >> text=Deleted");
+  result.steps.deleteSlipShown = await p.isVisible(".toast >> text=Moved message to Trash");
   result.steps.deleteRowGone = !await p.$$eval(
     '[aria-label="Messages"] [role=option]',
     (els, label) => els.some((r) => (r.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 60) === label),
     victimSubject,
   );
   const undoSlip = p.locator(".toast", { hasText: "Undo" }).first();
-  await undoSlip.locator('button:has-text("Undo")').click();
+  await undoSlip.locator(".marginalia > button:has-text('Undo')").first().click();
   await p.waitForTimeout(2_500);
   result.steps.deleteUndoRestores = await p.$$eval(
     '[aria-label="Messages"] [role=option]',
@@ -537,17 +540,18 @@ const batchButtonsInsidePane = (p) =>
     victimSubject,
   );
 
-  // batch delete from the batch bar
-  await p.click('button[aria-label="Select entries for batch actions"]');
-  await p.locator("input[type=checkbox]").first().click();
-  await p.locator("input[type=checkbox]").nth(1).click();
+  // batch delete from the batch bar (the head's select-all checkbox is the
+  // FIRST checkbox in the pane now — scope to the rows' checkboxes)
+  await p.click('button[aria-label="Select messages for batch actions"]');
+  await p.locator('[aria-label="Messages"] [role=option] input[type=checkbox]').first().click();
+  await p.locator('[aria-label="Messages"] [role=option] input[type=checkbox]').nth(1).click();
   await p.click('button[aria-label="Delete selected — moves to Trash"]');
   await p.waitForTimeout(900);
   result.steps.batchDeleteToast = await p.$$eval(".toast", (els) =>
-    els.some((t) => /Deleted 2 entries/.test(t.textContent ?? "")),
+    els.some((t) => /Moved 2 messages to Trash/.test(t.textContent ?? "")),
   );
   const batchUndo = p.locator(".toast", { hasText: "Undo" }).first();
-  await batchUndo.locator('button:has-text("Undo")').click();
+  await batchUndo.locator(".marginalia > button:has-text('Undo')").first().click();
   await p.waitForTimeout(2_500);
 
   // the keyboard path (#) deletes the open record
@@ -555,7 +559,7 @@ const batchButtonsInsidePane = (p) =>
   await p.keyboard.press("#");
   await p.waitForTimeout(900);
   result.steps.keyboardDelete = await p.$$eval(".toast", (els) =>
-    els.some((t) => /Deleted entry/.test(t.textContent ?? "")),
+    els.some((t) => /Moved message to Trash/.test(t.textContent ?? "")),
   );
 
   // Discarded scopes offer no delete (one semantics per surface)
@@ -563,7 +567,7 @@ const batchButtonsInsidePane = (p) =>
   await p.waitForTimeout(400);
   await p.locator("aside button", { hasText: "Trash" }).first().click();
   await p.waitForTimeout(1_200);
-  result.steps.noDeleteInDiscarded = (await p.$$eval('button[aria-label^="Delete entry"]', (els) => els.length)) === 0;
+  result.steps.noDeleteInDiscarded = (await p.$$eval('button[aria-label^="Delete (moves to Trash)"]', (els) => els.length)) === 0;
   await ctx.close();
 }
 
@@ -598,7 +602,7 @@ const batchButtonsInsidePane = (p) =>
   await p2.click('article .dropdown-content button:has-text("Trash")').catch(() => {});
   // MoveMenu refuses Trash as a move target — use delete instead (trashes it)
   await p2.waitForTimeout(800);
-  await p2.locator('article button[aria-label^="Delete this record"]').first().click().catch(() => {});
+  await p2.locator('article button[aria-label^="Delete this message"]').first().click().catch(() => {});
   await p2.waitForTimeout(900);
   await trashBtn2.click();
   await p2.waitForTimeout(1_200);
@@ -614,7 +618,7 @@ const batchButtonsInsidePane = (p) =>
   // the count comes from a fresh countOnly call — wait for it to land
   result.steps.emptyDialogCount = await p2
     .waitForFunction(
-      () => /\d+ entr(?:y|ies)\b/.test(document.querySelector("[role=alertdialog] p")?.textContent ?? ""),
+      () => /\d+ messages?\b/.test(document.querySelector("[role=alertdialog] p")?.textContent ?? ""),
       { timeout: 8_000 },
     )
     .then(() => true)
@@ -769,7 +773,7 @@ result.steps.errorsCount = result.errors.length;
   await p.keyboard.press("e");
   await p.waitForTimeout(2_600);
   result.steps["2.10.archiveToast"] = await p.$$eval(".toast", (els) =>
-    els.some((t) => /Filed entry under Archive/.test(t.textContent ?? "")),
+    els.some((t) => /Moved message to Archive/.test(t.textContent ?? "")),
   );
   result.steps["2.10.rowRefiled"] = await p
     .waitForFunction(

@@ -4,7 +4,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import IconGlyph, { type IconName } from "./IconGlyph.vue";
+import IconGlyph from "./IconGlyph.vue";
 import { vDismiss } from "../composables/dismiss";
 import LogoMark from "./ui/LogoMark.vue";
 import PushControl from "./PushControl.vue";
@@ -30,6 +30,26 @@ const accounts = useAccountsStore();
 const compose = useComposeStore();
 const searches = useSearchesStore();
 const connection = useConnectionStore();
+
+/** P4 item 15 (B8): on phones inside the reader, the whole header
+ *  collapses to a slim app bar: Back · truncated subject · ⋯ overflow.
+ *  The PhoneNav bar owns prev/next; the reader's own ⋯ menu keeps the
+ *  actions. Server chrome (logo/status/unread/theme/gear/search) hides. */
+const phoneReaderChrome = computed(
+  () => ui.isPhone && ui.phoneView === "reader" && ui.activeView === "mail",
+);
+
+/** P4 item 15: Back mirrors PhoneNav's history-aware walk. */
+function readerBack() {
+  const state = window.history.state as { viaMessage?: boolean } | null;
+  if (state?.viaMessage) window.history.back();
+  else ui.backToList();
+}
+
+/** The app bar's compact position ("2 / 33"). */
+const positionLabel = computed(() =>
+  mail.selectedIndex >= 0 ? `${mail.selectedIndex + 1} / ${groupCount(mail.messages.length)}` : "",
+);
 
 /* The shared health probe (composables/connectionHealth.ts): the status
  * chip here and anything else read the same module-level answer. The
@@ -250,6 +270,15 @@ function openDigestRow(row: MessageSummary) {
 
 const searchInput = ref<HTMLInputElement | null>(null);
 
+/** P3 item 11: platform-aware modifier badge — ⌘K on Apple platforms,
+ *  Ctrl K elsewhere (feature-detected once at setup). */
+const isApplePlatform = (() => {
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const platform = (nav.userAgentData?.platform ?? nav.platform ?? "").toLowerCase();
+  return /mac|iphone|ipad|ipod/.test(platform);
+})();
+const paletteBadge = isApplePlatform ? "⌘K" : "Ctrl K";
+
 /** Live unread: the locally reconciled rail tally. Read/flag toggles and
  *  folder refreshes land here immediately (applyPatch → refreshUnread), so
  *  the folio never waits on the 60 s poll. The SSE value seeds the baseline
@@ -290,34 +319,35 @@ function clearSearch() {
   searchInput.value?.focus();
 }
 
-/** Review #15: the phone overflow's Full-text row — toggles the mode and
+/** Review #15: the phone overflow's body-search row — toggles the mode and
  *  closes the little menu (the trigger element closes its own dropdown). */
 function toggleBodySearchFromMenu(event: Event) {
   mail.toggleBodySearch();
   (event.currentTarget as HTMLElement).closest("details")?.removeAttribute("open");
 }
-
-/* WP 6.1 (review #19): the posture legend — the one chip that names what
- * this session may do (the Settings capability matrix is the detail). It
- * survives the second edition as a quiet status element of the rebuilt
- * bar; phase4-check pins its place in the header. */
-const posture = computed<{ label: string; icon: IconName; hint: string }>(() => {
-  if (compose.canSend) {
-    return { label: "send enabled", icon: "forward", hint: "The add-on lists sendMail — the composer can send directly. Organize and drafts remain available." };
-  }
-  if (mail.actionsVisible && compose.entryVisible) {
-    return { label: "drafts enabled", icon: "compose", hint: "Drafts: compose, reply, reply-all and forward save drafts. Sending stays in Thunderbird." };
-  }
-  if (mail.actionsVisible) {
-    return { label: "organize enabled", icon: "folder-in", hint: "Organize: mark read/unread, flag, move to folder, create folder. Send and drafts stay in Thunderbird." };
-  }
-  return { label: "read-only view", icon: "book", hint: "File, flag and send live in Thunderbird." };
-});
 </script>
 
 <template>
   <header class="relative z-20" role="banner">
-    <nav class="flex h-14 items-center gap-2 px-3 md:h-16 md:gap-3 md:px-4">
+    <!-- P4 item 15 (B8): the slim reader app bar (phone reader only) —
+         Back · truncated subject · the existing reader ⋯ overflow lives in
+         the sheet, so this bar stays a pure navigation chrome. -->
+    <nav v-if="phoneReaderChrome" class="flex h-12 items-center gap-1 px-2" aria-label="Reader">
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm btn-circle flex-none touch-target"
+        aria-label="Back to the list"
+        title="Back"
+        @click="readerBack"
+      >
+        <IconGlyph name="arrow-left" :size="18" />
+      </button>
+      <span class="min-w-0 flex-1 truncate text-[14px] font-semibold">
+        {{ mail.selectedDetail?.subject || mail.selectedSummary?.subject || "" }}
+      </span>
+      <span v-if="positionLabel" class="agate flex-none tabular">{{ positionLabel }}</span>
+    </nav>
+    <nav v-else class="flex h-14 items-center gap-2 px-3 md:h-16 md:gap-3 md:px-4">
       <!-- the rail drawer toggle (the rail owns folders below lg) -->
       <button
         class="btn btn-ghost btn-sm btn-circle touch-target flex-none lg:hidden"
@@ -386,7 +416,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
           >
             <IconGlyph name="close" :size="13" />
           </button>
-          <span v-else class="kbd kbd-sm pointer-events-none absolute right-3 hidden font-sans text-xs lg:inline-flex">⌘K</span>
+          <span v-else class="kbd kbd-sm pointer-events-none absolute right-3 hidden font-sans text-xs lg:inline-flex">{{ paletteBadge }}</span>
         </label>
         <!-- WP 2.14: the suggestion panel (combobox listbox) -->
         <div
@@ -418,26 +448,12 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
         </div>
       </div>
 
-      <!-- Full text: the body-search mode toggle (kept beside the search —
-           it changes what the query means, stage2 pins the interaction).
-           Item C: icon-only; the title text keeps the pinned "Full text"
-           stem, aria-label names it, .touch-target keeps the hit floor. -->
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm hidden h-9 w-9 flex-none rounded-full p-0 md:inline-flex touch-target"
-        :class="mail.bodySearch ? 'bg-primary/10 !text-current' : 'text-base-content/70'"
-        :aria-pressed="mail.bodySearch"
-        :aria-label="'Full text'"
-        :disabled="!mail.searchText"
-        title="Full text — searches bodies via the index; slower. Needs a search term."
-        @click="mail.toggleBodySearch()"
-      >
-        <IconGlyph name="file-text" :size="16" />
-      </button>
       <!-- Save-search + operator help: desktop-only (review fix, Greptile
            P2 — they sat outside the md-only search wrapper and duplicated
            the phone rows). `md:contents` keeps them in the nav's flex flow
-           at md+ with no wrapper box. -->
+           at md+ with no wrapper box. P3 item 12 (B4): the body-search
+           toggle left the header — it lives as a labelled chip in the
+           list head while a query is active. -->
       <div class="hidden md:contents">
         <SaveSearchControl />
         <SearchOperatorHelp />
@@ -472,16 +488,8 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
             <IconGlyph name="refresh" :size="12" :class="healthChecking ? 'animate-spin' : ''" />
           </button>
         </span>
-        <!-- WP 6.1: the posture legend — icon-only since the compaction
-             (item C); phase4 reads "drafts enabled" from the header's
-             textContent, which the sr-only span keeps in the DOM. -->
-        <span
-          class="badge badge-ghost badge-sm hidden gap-1 !font-normal md:inline-flex touch-target [--hit-inset:-6px]"
-          :title="posture.hint"
-        >
-          <IconGlyph :name="posture.icon" :size="14" class="text-base-content/70" />
-          <span class="sr-only">{{ posture.label }}</span>
-        </span>
+        <!-- P3 item 11 (B3/A13): the posture badge retired — the
+             capability story lives in Settings → Diagnostics only. -->
         <!-- WP 1.9: the "new since last visit" slip -->
         <details v-if="digest.rows.length > 0" ref="digestMenu" v-dismiss class="dropdown dropdown-end">
           <summary
@@ -507,7 +515,7 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
               </span>
             </button>
             <p v-if="digest.rows.length > 8" class="agate px-2 pb-1 pt-1 text-base-content/65">
-              and {{ digest.rows.length - 8 }} more — newest first in the register.
+              and {{ digest.rows.length - 8 }} more — newest first in the list.
             </p>
           </div>
         </details>
@@ -541,10 +549,15 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
           +{{ lateDelta }} · {{ clockTime(mail.lastMailEvent!.ts) }}
         </span>
         <PushControl />
-        <ThemeMenu />
+        <!-- P3 item 11: the theme button is desktop-only below-lg chrome —
+             phones reach Theme in Settings (and the palette). -->
+        <ThemeMenu class="hidden md:block" />
+        <!-- P3 item 11: ONE Settings entry per breakpoint — the header gear
+             renders at md+ (below md the phone nav owns Settings; the lg+
+             rail switcher keeps its tab). -->
         <button
           type="button"
-          class="btn btn-ghost btn-sm btn-square h-8 w-8 flex-none rounded-full"
+          class="btn btn-ghost btn-sm btn-square hidden h-8 w-8 flex-none rounded-full md:inline-flex"
           :class="ui.activeView === 'settings' ? 'bg-primary/10 text-primary' : 'text-base-content/70'"
           :aria-current="ui.activeView === 'settings' ? 'page' : undefined"
           aria-label="Settings"
@@ -556,8 +569,9 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
       </div>
     </nav>
 
-    <!-- phone: full-width search row -->
-    <div class="relative px-3 pb-2 pt-1 md:hidden">
+    <!-- phone: full-width search row (hidden while the reader app bar
+         owns the header — P4 item 15) -->
+    <div v-if="!phoneReaderChrome" class="relative px-3 pb-2 pt-1 md:hidden">
       <div class="relative flex w-full items-center">
         <label
           class="input relative h-10 min-w-0 flex-1 items-center gap-0 rounded-full border-transparent bg-base-300/45 pl-10 pr-4 shadow-none focus-within:border-primary/40"
@@ -621,9 +635,10 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
         </div>
         <SaveSearchControl />
         <SearchOperatorHelp />
-        <!-- review #15: the phone search row keeps its width — Full text
-             (a text button that squeezed the query mid-token) lives in
-             this overflow, reachable whenever a term is typed -->
+        <!-- review #15: the phone search row keeps its width — the
+             body-search toggle (a text button that squeezed the query
+             mid-token) lives in this overflow, reachable whenever a term
+             is typed (the desktop copy is the list head's chip) -->
         <details v-if="mail.searchText" v-dismiss class="dropdown dropdown-end flex-none md:hidden">
           <summary
             class="btn btn-ghost btn-sm btn-circle m-0.5 list-none [&::-webkit-details-marker]:hidden"
@@ -639,11 +654,11 @@ const posture = computed<{ label: string; icon: IconName; hint: string }>(() => 
               :class="mail.bodySearch ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
               role="menuitemcheckbox"
               :aria-checked="mail.bodySearch"
-              title="Full text — searches bodies via the index; slower"
+              title="Search message bodies — via the index; slower"
               @click.prevent="toggleBodySearchFromMenu"
             >
               <IconGlyph name="search" :size="13" />
-              Full text (bodies)
+              Search message bodies
             </button>
           </div>
         </details>

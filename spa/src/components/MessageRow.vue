@@ -115,13 +115,25 @@ function releaseSwipe(committed: boolean) {
   swipe.value = INITIAL_SWIPE;
 }
 
+/** P4 item 17: the swipe actions come from the settings (per direction;
+ *  defaults mirror the classic behavior — right = read toggle, left =
+ *  archive) and respect the probe gates (delete rides canDelete). */
 function commitSwipe(dx: number) {
   if (!props.summary) return;
   const ref = { id: props.summary.id, folderPath: props.summary.folderPath };
-  if (dx > 0) {
-    void mail.setRead([ref], !props.summary.read);
-  } else {
-    void mail.archiveItems([ref]); // WP 2.10: fallback toast when no Archive
+  const action = dx > 0 ? settings.swipeRight : settings.swipeLeft;
+  switch (action) {
+    case "archive":
+      void mail.archiveItems([ref]); // WP 2.10: fallback toast when no Archive
+      break;
+    case "delete":
+      if (mail.canDelete) void mail.deleteItems([ref]);
+      break;
+    case "read":
+      void mail.setRead([ref], !props.summary.read);
+      break;
+    default:
+      break; // "none" — the gesture snaps back inert
   }
 }
 
@@ -139,10 +151,28 @@ const swipeStyle = computed(() => {
   return { transform: `translateX(${swipeTravel(swipe.value.dx)}px)`, transition: "none" };
 });
 
-/** The reveal hint at the edge the swipe opens — neutral tint, no red. */
+/** P4 item 17: the swipe reveal — icon + label + the action's own tint
+ *  (archive = success, delete = error, read = primary), resolving from
+ *  the per-direction setting. */
+interface SwipeHint {
+  icon: IconName;
+  label: string;
+  tint: string;
+  armedTint: string;
+}
+const SWIPE_HINTS: Record<"archive" | "delete" | "read", SwipeHint> = {
+  archive: { icon: "archive", label: "Archive", tint: "bg-success/15 text-success", armedTint: "bg-success/25 text-success scale-125" },
+  delete: { icon: "trash", label: "Delete", tint: "bg-error/10 text-error", armedTint: "bg-error/20 text-error scale-125" },
+  read: { icon: "mail-open", label: "Read", tint: "bg-primary/10 text-primary", armedTint: "bg-primary/20 text-primary scale-125" },
+};
+const swipeAction = computed<"archive" | "delete" | "read" | "none">(() => {
+  if (!swipe.value.engaged) return "none";
+  return swipe.value.dx > 0 ? settings.swipeRight : settings.swipeLeft;
+});
 const swipeHint = computed(() => {
-  if (!swipe.value.engaged) return null;
-  return swipe.value.dx > 0 ? (props.summary?.read ? "mail" : "mail-open") : "archive";
+  const action = swipeAction.value;
+  if (action === "none") return null;
+  return SWIPE_HINTS[action];
 });
 
 /** Armed: travel past the commit threshold — the hint scales up and takes
@@ -343,7 +373,7 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
           class="min-w-0 flex-1 truncate text-[14px] leading-[1.45]"
           :class="group.unread > 0 ? 'font-medium' : 'font-normal text-base-content/70'"
         >{{ group.label }}</span>
-        <span class="badge badge-ghost badge-sm agate flex-none gap-1 !font-normal" :title="`${group.count} entries in this group`">
+        <span class="badge badge-ghost badge-sm agate flex-none gap-1 !font-normal" :title="`${group.count} messages in this group`">
           {{ group.count }}
         </span>
         <time class="agate flex-none" :datetime="group.latestDate">{{ dateLabel }}</time>
@@ -360,24 +390,17 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
     :aria-selected="selected"
     :aria-label="rowAriaLabel"
   >
-    <!-- the swipe reveal edge (WP 2.20): a full-height action strip behind
-         the row on the edge the gesture opens — primary tint for the
-         read/unread side, secondary for archive; red stays reserved -->
-    <span
-      v-if="swipe.engaged"
-      class="absolute inset-y-1 z-0 w-1 rounded-full"
-      :class="swipe.dx > 0 ? 'left-0 bg-primary/50' : 'right-0 bg-secondary/60'"
-      aria-hidden="true"
-    />
-    <!-- the swipe reveal hint: the glyph scales up when the gesture is
-         armed (past the commit threshold) -->
+    <!-- the swipe reveal (WP 2.20 / P4 item 17): a coloured action
+         background on the edge the gesture opens — archive = success tint,
+         delete = error tint, read = primary tint — with icon + label. -->
     <span
       v-if="swipeHint"
-      class="swipe-hint transition-transform"
-      :class="[swipe.dx > 0 ? 'left-2' : 'right-2', swipeArmed ? 'scale-125 bg-primary/15 text-primary' : '']"
+      class="absolute inset-y-0.5 z-0 flex items-center gap-1.5 rounded-field px-3 transition-colors"
+      :class="[swipe.dx > 0 ? 'left-1' : 'right-1', swipeArmed ? swipeHint.armedTint : swipeHint.tint]"
       aria-hidden="true"
     >
-      <IconGlyph :name="swipeHint as IconName" :size="16" />
+      <IconGlyph :name="swipeHint.icon" :size="16" />
+      <span class="text-[12px] font-semibold">{{ swipeHint.label }}</span>
     </span>
     <button
       class="register-row relative z-[1] grid w-full gap-x-3 px-4 text-left"
@@ -405,7 +428,7 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
       <span
         class="relative flex justify-center pt-[2px]"
         :data-account-chip="accountChip ? accountChip.id : null"
-        :title="accountChip ? `Filed under ${settings.accountLabel(accountChip)}` : undefined"
+        :title="accountChip ? `In ${settings.accountLabel(accountChip)}` : undefined"
       >
         <InitialAvatar :name="avatarName" :hue="avatarHue" size="md" />
         <span v-if="!summary.read" class="unread-dot absolute right-0 top-0 ring-2 ring-[var(--color-base-100)]" aria-hidden="true" />
@@ -495,26 +518,28 @@ function queuePrefetch(event: PointerEvent | FocusEvent) {
         <span
           v-if="copiesLabel"
           class="agate mt-0.5 block truncate"
-          :title="`Also filed under: ${copiesLabel.names}`"
+          :title="`Also in: ${copiesLabel.names}`"
         >
-          ×{{ copiesLabel.count + 1 }} copies — also under {{ copiesLabel.names }}
+          ×{{ copiesLabel.count + 1 }} copies — also in {{ copiesLabel.names }}
         </span>
       </span>
     </button>
 
-    <!-- quick actions: hover overlay, right-aligned over the date slot.
-         Confirmation-free by design — both toggles are reversible, and so
-         is delete (WP 7.2: Trash semantics + undo slip). Hidden entirely
-         in the Discarded scopes (WP 1.7). -->
+    <!-- quick actions: hover overlay pinned to the TOP line's right side
+         (P3 item 14, bug A4) — they swap with the timestamp/paperclip
+         (the date fades, 160 ms, --ease-product), so the subject line
+         never sits under the cluster. Confirmation-free by design — both
+         toggles are reversible, and so is delete (WP 7.2: Trash semantics
+         + undo slip). Hidden entirely in the Discarded scopes (WP 1.7). -->
     <div
       v-if="showRowActions"
-      class="row-actions absolute right-1 top-1/2 z-[2] flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/row:opacity-100 group-hover/row:opacity-100"
+      class="row-actions absolute right-1 top-1 z-[2] flex items-center gap-0.5 opacity-0 transition-opacity duration-[160ms] [transition-timing-function:var(--ease-product)] group-focus-within/row:opacity-100 group-hover/row:opacity-100"
     >
       <button
         type="button"
         class="btn btn-ghost btn-circle h-8 w-8 touch-target border-base-300 bg-base-100/90 [--hit-inset:-6px] text-base-content/65 hover:text-error"
         title="Delete — moves to Trash (undo from the slip)"
-        aria-label="Delete entry (moves to Trash)"
+        aria-label="Delete (moves to Trash)"
         @click.stop="mail.deleteItems([{ id: summary.id, folderPath: summary.folderPath }])"
       >
         <IconGlyph name="trash" :size="14" />

@@ -181,7 +181,7 @@ if (MODE === "mock") {
   await shot(page, "mock-agenda-desktop");
 
   // rail with docked agenda widget (back to mail view)
-  await page.getByRole("tab", { name: "Register" }).first().click();
+  await page.getByRole("tab", { name: "Mail" }).first().click();
   await page.waitForTimeout(400);
   await shot(page, "mock-mail-agenda-docked-desktop");
 
@@ -189,12 +189,12 @@ if (MODE === "mock") {
   // (send/deletes never enabled). Review #19: the matrix lives inside the
   // collapsed Diagnostics disclosure; the posture legend lives in the top
   // bar (one chip, one place).
-  await page.getByRole("tab", { name: "Settings" }).first().click();
+  await page.getByRole("button", { name: "Settings" }).first().click();
   await page.waitForSelector('[data-testid="diagnostics-summary"]', { timeout: 15_000 });
   await page.click('summary[aria-label="Diagnostics — expand or collapse"]');
-  await page.waitForSelector("text=What this register may do", { timeout: 15_000 });
+  await page.waitForSelector("text=What this session may do", { timeout: 15_000 });
   result.checks.mockCapabilityCard = true;
-  result.checks.mockCapabilityLegend = ((await page.$eval("header", (el) => el.textContent)) ?? "").includes("drafts enabled");
+  result.checks.mockCapabilityLegend = ((await page.$eval('[data-testid="diagnostics-posture"]', (el) => el.textContent)) ?? "").includes("drafts enabled");
   result.checks.mockCapabilityNoSend = !(await page.$$eval("li", (els) =>
     els.some((el) => (el.textContent ?? "").includes("Send mail") && el.querySelector(".status-success")),
   ));
@@ -229,7 +229,7 @@ if (MODE === "mock") {
       reminder: text.includes("reminder"),
     };
   });
-  await page.getByRole("tab", { name: "Register" }).first().click();
+  await page.getByRole("tab", { name: "Mail" }).first().click();
 
   // WP 1.9: the "new since last visit" digest popover — a lastVisit two
   // days back must surface the younger fixture rows from the TopBar folio.
@@ -277,15 +277,14 @@ if (MODE === "mock") {
   await m.page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("Expand all"))?.click());
   await m.page.waitForTimeout(400);
   await shot(m.page, "mock-threaded-reader-mobile");
-  // on phones the switcher lives in the rail drawer. (exact: the header's
-  // "Check backend status" chip substring-matches "Back" otherwise.)
+  // on phones the bottom nav owns views (the drawer's switcher is md+ only,
+  // P4 item 16). (exact: the header's "Check backend status" chip
+  // substring-matches "Back" otherwise.)
   await m.page.getByRole("button", { name: "Back", exact: true }).click();
-  await m.page.getByRole("button", { name: "Open folders" }).click();
-  await m.page.getByRole("tab", { name: "Contacts" }).first().click();
+  await m.page.locator('nav[aria-label="Phone navigation"] button', { hasText: "Contacts" }).click();
   await m.page.waitForFunction(() => document.querySelectorAll('[aria-label="Contacts"] [role=option]').length > 3, { timeout: 10_000 });
   await shot(m.page, "mock-contacts-mobile");
-  await m.page.getByRole("button", { name: "Open folders" }).click();
-  await m.page.getByRole("tab", { name: "Agenda" }).first().click();
+  await m.page.locator('nav[aria-label="Phone navigation"] button', { hasText: "Agenda" }).click();
   await m.page.waitForFunction(() => document.body.innerText.includes("Today"), { timeout: 8000 });
   await shot(m.page, "mock-agenda-mobile");
   await m.context.close();

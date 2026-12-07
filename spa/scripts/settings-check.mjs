@@ -103,15 +103,11 @@ result.deepLink = {
 };
 await shot("settings-desktop-talaria-light.png");
 
-// ---- 1b. item 6: Appearance COLLAPSES by default; the summary names the
-// current theme + density, and expanding reveals the controls ----
+// ---- 1b. P5 item 19 (2026-12 polish): Appearance renders EXPANDED like
+// its siblings — the theme picker is visible with no toggle ----
 result.appearanceGroup = {
-  collapsedByDefault: !(await page.isVisible('[data-testid="appearance-group"] fieldset')),
-  summaryText: ((await page.$eval('[data-testid="appearance-summary"]', (el) => el.textContent)) ?? "").trim(),
+  expandedByDefault: await page.isVisible('[data-testid="appearance-group"] fieldset'),
 };
-await page.click('[data-testid="appearance-group"] summary');
-await page.waitForTimeout(200);
-result.appearanceGroup.expandsToThemePicker = await page.isVisible('[data-testid="appearance-group"] fieldset');
 
 // ---- 2. theme switching: data-theme + visibly different computed colors ----
 result.themeSwitch.before = await themeColors();
@@ -150,7 +146,6 @@ await shot("settings-labels-identity.png");
 await page.reload({ waitUntil: "domcontentloaded" });
 await page.waitForSelector('section[aria-label="Settings"] h2');
 await page.waitForTimeout(300);
-await page.click('[data-testid="appearance-group"] summary'); // item 6: expand after reload
 await page.waitForTimeout(200);
 result.persistence = {
   dataThemeAfterReload: await page.evaluate(() => document.documentElement.dataset.theme),

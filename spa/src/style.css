@@ -887,8 +887,10 @@ input[type="search"]::-webkit-search-cancel-button {
   touch-action: pan-y;
 }
 
-/* WP 2.20 (Tier 2): the swipe reveal hint — a quiet neutral disc on the
- * revealed edge; red stays reserved. */
+/* WP 2.20 (Tier 2) → P4 item 17 (2026-12): the swipe reveal — a coloured
+ * action background (archive = success, delete = error, read = primary;
+ * the component carries the tint classes) with icon + label. The old
+ * neutral disc class survives unused for one release. */
 .swipe-hint {
   position: absolute;
   top: 50%;

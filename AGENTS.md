@@ -312,11 +312,33 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
   bumps `readPatchSeq` and cancels the timer ONLY when the patch touches
   the selected message. Every exit path rolls the visual flip back —
   accepted ≠ durable, the next folder refresh reconciles.
+- **Writes queue, they never drop** (2026-12 polish, bug A1): every write
+  action applies its optimistic change immediately and enqueues its
+  backend call (`enqueueWrite`); the FIFO drains serially. `writeBusy`
+  guards ONLY the long batch paths (`applyToAllMatching`, `runFilters`,
+  `createFolderUnder`, undo loops) — never as an early-return gate on
+  rapid user actions. `mail.pendingWrites` is the UI spinner count;
+  `whenWritesSettle()` is the tests'/harnesses' drain point (await it
+  before reading server truth — an action returning no longer means the
+  backend call finished). A failure rolls back only its own captured
+  rows; `PartialUpdateError.appliedIds` names what landed in a chunked
+  batch (roll back only the rest).
+- **Read/flag/tag undo restores per item** (`undoGroupsOf` in `mail.ts`):
+  each item goes back to ITS captured pre-patch state (a mixed batch
+  never comes back uniform; unchanged items are skipped), and the
+  reversal confirms what it did ("Flag removed", "Marked unread again",
+  "Tags restored") with NO further Undo — never the original label.
+- **Auto-advance after move/delete** (bug A2): the open row's removal
+  selects the neighbour per `settings.afterMoveSelect` (next | previous |
+  list, default next), computed BEFORE the optimistic removal, routed
+  with `route: "replace"`.
 - **The arrival banner floats** inside the register scroller (`sticky
   top-0` over the absolutely-positioned row stack): it takes NO flow
   height, so mounting/unmounting it never shifts the reading position —
   the tier2 `2.11.scrollPreserved` assertion pins the anchor row's
   viewport position across an arrival. Never move it back into flow.
+  `diffArrivals` runs ONLY when a refresh serves the query already shown
+  (`shownQueryKey`); a scope/query change scrolls to top instead.
 - **The row stack is absolutely positioned** inside the register
   scroller (virtualizer translate): the only in-flow children allowed in
   the scroller are sticky overlays (the banner). Any in-flow sibling
@@ -345,6 +367,24 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
   harness (CI runs it after phase4); the offline-body harness runs
   `continue-on-error` (see the harness list above); stage3 imports app
   modules only via `window.__appImport`.
+- **2026-12 polish copy pins** (harnesses assert the NEW intended copy —
+  do not revert): list-mode "Messages" (was "Entries"), toasts "Moved N
+  message(s) to Trash / to <folder>" (was "Filed entry/entries under"),
+  "Only unread messages", select "Select messages for batch actions",
+  reader kebab "More message actions", thread link "in <folder>", reader
+  counter "2 / 33" (was "2 of 33 shown"), composer footer "Saved to
+  Drafts · sending happens in Thunderbird", Settings Diagnostics carries
+  the "Session posture: … drafts enabled …" line (the header badge is
+  gone; phase4 reads it from `[data-testid="diagnostics-posture"]`),
+  body-search chip `[data-testid="body-search-chip"]` ("Search bodies",
+  aria-label "Search message bodies") in the list head
+  (the header toggle is gone; stage2 pins it). Appearance renders
+  EXPANDED (no summary toggle — tier2/settings-check updated). The rail
+  switcher has no Settings tab (phone nav below md, header gear md+);
+  phase4 reaches Settings via the header gear and the phone views via
+  PhoneNav buttons. The batch bar leads with a select-all checkbox —
+  harnesses scope row-checkbox clicks to
+  `[aria-label="Messages"] [role=option] input[type=checkbox]`.
 
 ## Repo conventions
 

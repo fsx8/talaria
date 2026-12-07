@@ -259,7 +259,7 @@ for (let attempt = 0; attempt < 3 && !moveFeedback; attempt++) {
       toastSeen = await page
         .$eval(".toast", (el) => el.textContent?.trim().slice(0, 80))
         .catch(() => "");
-      if (toastSeen.includes("Filed entry under")) moveFeedback = true;
+      if (/Moved (?:\d+ )?messages? to /.test(toastSeen)) moveFeedback = true;
     }
     if (!moveFeedback) {
       const count = await page

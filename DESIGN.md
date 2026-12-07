@@ -25,11 +25,26 @@ together.
   scope and count. Reads are optimistic (the opened row paints read
   instantly, rolls back if the open is abandoned) and can be turned off
   globally or per account (Settings → mark-as-read-on-open).
+  Rapid actions queue instead of dropping: every write applies its
+  optimistic change immediately and its backend round-trip runs on a FIFO
+  write queue (`mail.pendingWrites` counts the in-flight tail; 2026-12
+  polish, bug A1). After the open message moves away the selection
+  ADVANCES to the configured neighbour (Settings → Reading & mail →
+  "After moving or deleting", default next; bug A2). Flag/read writes
+  carry Undo slips too, and `z` replays the most recent one while it
+  lives. Delete in Trash/Junk names the honest remedy ("empty the folder")
+  instead of failing silently.
 - **Honesty over polish.** Loading, empty, error and truncation states say
   what is true ("Draft saved" = the addon accepted it, not IMAP-durable;
   the composer says so). A state that can't be verified is labeled as not
   verified. The copy is plain product voice: "Loading…", "No results",
-  "Select a message to read".
+  "Select a message to read". Stale reads NAME themselves: a bridge-down
+  window answers from the sidecar's last-good cache under a quiet
+  "Showing saved data from HH:MM" strip (below the session and degraded
+  banners). A failed page-append keeps `hasMore` and offers an inline
+  "Couldn't load more · Retry" footer row instead of ending the list. A
+  scope/query change scrolls the register to the top and never diffs
+  arrivals across different queries (same-key refreshes keep the banner).
 - **Pending states are earned, rhythmic, and quiet (loading vocabulary,
   2026-11-27).** One small vocabulary serves every fetch surface: skeleton
   blocks (`.skeleton`) cut to mirror the surface's REAL row rhythm —
@@ -262,5 +277,16 @@ surfaces speak through these before reaching for one-off classes.
   entry ("New"), Send and Save draft, the match-all control's
   scope+count (WP 4.5's contract), search-operators help, active
   values (date-range label, tag chips), and pure navigation rows.
+  2026-12 polish additions to the visible-text side: the body-search
+  toggle is a labelled list-head chip while a query is active ("Search
+  message bodies", `aria-pressed`), and the reader's empty state keeps
+  a bare header row (no ghost toolbar buttons — a skeleton that lies
+  about affordances is worse than empty space). Row hover actions pin
+  to the TOP line's right side, swapping with the timestamp (160 ms
+  fade on `--ease-product`) — never over the subject. The header stays
+  lean: no posture badge (Diagnostics owns the capability story), one
+  Settings entry per breakpoint, ⌘K/Ctrl K per platform. The register
+  metaphor stays in code and docs — never in UI copy (pinned by
+  `tests/ui-copy.spec.ts`).
 - Print isolates the reader: chrome drops away (`print:hidden`,
   dedicated print rules).

@@ -24,7 +24,7 @@ const mail = useMailStore();
 const reading = computed(() => ui.phoneView === "reader");
 
 const views: Array<{ view: ActiveView; icon: "book" | "people" | "calendar" | "gear"; label: string }> = [
-  { view: "mail", icon: "book", label: "Register" },
+  { view: "mail", icon: "book", label: "Mail" },
   { view: "agenda", icon: "calendar", label: "Agenda" },
   { view: "contacts", icon: "people", label: "Contacts" },
   { view: "settings", icon: "gear", label: "Settings" },

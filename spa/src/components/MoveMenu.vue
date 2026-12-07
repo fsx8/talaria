@@ -11,6 +11,7 @@ import type { Folder } from "../api/types";
 import { moveTargets, type FolderGroup } from "../composables/moveTargets";
 import { useAccountsStore } from "../stores/accounts";
 import { useMailStore } from "../stores/mail";
+import { useUiStore } from "../stores/ui";
 
 /**
  * The filing menu (Round 3, W1 organize): a dropdown register of folders,
@@ -29,6 +30,7 @@ const props = defineProps<{
 
 const accounts = useAccountsStore();
 const mail = useMailStore();
+const ui = useUiStore();
 
 const root = ref<HTMLDetailsElement | null>(null);
 const creatingUnder = ref<string | null>(null);
@@ -110,6 +112,23 @@ function close() {
   cancelCreate();
   root.value?.removeAttribute("open");
 }
+
+/** P5 item 20 (A10): the `m` key bumps ui.moveMenuRequest — this instance
+ *  opens only when it owns the active context. Context ownership:
+ *  - select mode (with a checked batch): the batch bar's instance;
+ *  - otherwise: the reader's instance (the open message's move menu).
+ *  Instance identity rides a data attribute the template carries, so two
+ *  mounted instances never both answer the same request. */
+const instanceContext = props.items.length > 1 || props.label === "Move to" ? "batch" : "reader";
+watch(
+  () => ui.moveMenuRequest,
+  () => {
+    const activeContext = mail.selectMode && mail.checkedCount > 0 ? "batch" : "reader";
+    if (instanceContext !== activeContext) return;
+    if (props.disabled || props.items.length === 0) return;
+    root.value?.setAttribute("open", "");
+  },
+);
 </script>
 
 <template>
@@ -132,7 +151,7 @@ function close() {
 
     <div class="dropdown-content z-30 mt-1 max-h-[400px] w-[288px] overflow-y-auto overscroll-contain rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="Move to folder">
       <p class="agate px-2 pb-1 pt-0.5">
-        File {{ items.length > 1 ? `${items.length} entries` : "entry" }}{{
+        Move {{ items.length > 1 ? `${items.length} messages` : "message" }}{{
           mixedFolders
             ? ` — from ${currentPaths.size} folders`
             : currentFolderName()

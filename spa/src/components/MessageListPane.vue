@@ -55,7 +55,7 @@ const appendingPending = useDelayedFlag(() => mail.listAppending);
 
 /** The footer's honest noun: group rows are counts, not entries. */
 const footNoun = computed(() =>
-  mail.listMode === "entries" ? "entries" : mail.listMode === "senders" ? "senders" : "conversations",
+  mail.listMode === "entries" ? "messages" : mail.listMode === "senders" ? "senders" : "conversations",
 );
 
 const scrollRef = ref<HTMLElement | null>(null);
@@ -190,6 +190,33 @@ function onScroll() {
   }
 }
 
+/* ---- P2 item 7: a scope/query change starts a NEW page — scroll to top
+ * and never diff arrivals across different queries (the diff gate lives
+ * in the store's applyListResult, keyed on shownQueryKey). SSE and settle
+ * refreshes of the SAME query keep the arrival-banner behaviour and never
+ * yank the scroll position. The banner stays sticky and takes no flow
+ * height (the tier2 2.11.scrollPreserved assertion pins it). ---- */
+watch(
+  () => [
+    accounts.scopeFolder,
+    accounts.selectedAccountId,
+    mail.listMode,
+    mail.searchText,
+    mail.unreadOnly,
+    mail.flaggedOnly,
+    mail.tagFilter,
+    mail.attachmentType,
+    mail.dateRange,
+  ] as const,
+  () => {
+    mail.loadMoreError = null; // a query change invalidates the old footer error
+    const el = scrollRef.value;
+    if (!el) return;
+    el.scrollTop = 0;
+    virtualizer.value.scrollToIndex(0, { align: "start" });
+  },
+);
+
 /* ---- WP 2.11: the in-list arrival banner + scroll-safe refresh ---- */
 
 /** Show the waiting entries: the list is already refreshed — jump to it. */
@@ -283,7 +310,7 @@ function closeContextMenu() {
 /* ---- WP 1.2 / 1.4 / 1.5 head-bar controls ---- */
 
 const listModes = [
-  { value: "entries", label: "Entries", hint: "One row per message" },
+  { value: "entries", label: "Messages", hint: "One row per message" },
   { value: "senders", label: "Senders", hint: "One row per sender" },
   { value: "conversations", label: "Conversations", hint: "One row per conversation" },
 ] as const;
@@ -372,7 +399,7 @@ const matchAllAllowed = computed(
 );
 
 const matchAllLabel = computed(() => {
-  if (mail.matchAllBusy) return mail.matchAllProgress || "Filing…";
+  if (mail.matchAllBusy) return mail.matchAllProgress || "Applying…";
   const count = mail.matchCount;
   return count !== null ? `Match all (${groupCount(count)})` : "Match all";
 });
@@ -395,6 +422,48 @@ const filterMenu = ref<HTMLDetailsElement | null>(null);
 
 function closeFilterMenu() {
   filterMenu.value?.removeAttribute("open");
+}
+
+/** P1 item 3: select-all checkbox state over the LOADED rows. */
+const allVisibleChecked = computed(
+  () => mail.messages.length > 0 && mail.checkedIds.length >= mail.messages.length,
+);
+const someVisibleChecked = computed(
+  () => mail.checkedIds.length > 0 && mail.checkedIds.length < mail.messages.length,
+);
+
+function toggleAllVisible() {
+  if (allVisibleChecked.value) mail.checkedIds = [];
+  else mail.checkAllVisible();
+}
+
+/** P2 item 12 (B5): the scope chip never repeats the title — when the
+ *  typed scope equals the list's own scope label, hide the chip. */
+const scopeChipLabel = computed(() => {
+  const label = mail.typedScopeLabel;
+  if (!label) return null;
+  return label === mail.scopeLabel ? null : label;
+});
+
+/** P1 item 3: every loaded row is checked and the query has more — the
+ *  one-line escalation to the match-all path (same Trash/Junk exclusions
+ *  as matchAllAllowed). */
+const canSelectAllMatching = computed(
+  () => mail.listMode === "entries" && !accounts.scopeIsDiscarded && mail.actionsVisible,
+);
+const allLoadedSelected = computed(
+  () =>
+    canSelectAllMatching.value &&
+    mail.messages.length > 0 &&
+    mail.checkedIds.length >= mail.messages.length &&
+    (mail.hasMore || mail.totalMatches > mail.messages.length),
+);
+
+/** The escalation routes to the existing match-all path (read/flag are the
+ *  batch verbs there) — scope and count are named in the link itself. */
+function selectAllMatching() {
+  void mail.applyToAllMatching({ read: true });
+  mail.exitSelectMode();
 }
 
 /** Filters hidden inside the disclosure (desktop count). */
@@ -462,11 +531,11 @@ interface RangePreset {
 
 const rangePresets: RangePreset[] = [
   { value: "default", label: "Recent", hint: "The last 14 days — the default page" },
-  { value: "today", label: "Today", hint: "Filed today" },
+  { value: "today", label: "Today", hint: "Arrived today" },
   { value: "7d", label: "7 days", hint: "The last seven days" },
   { value: "30d", label: "30 days", hint: "The last thirty days" },
   { value: "month", label: "This month", hint: "Since the 1st of the month" },
-  { value: "all", label: "All time", hint: "Whole register — slower, may be partial" },
+  { value: "all", label: "All time", hint: "The whole mailbox — slower, may be partial" },
 ];
 
 const customStart = ref("");
@@ -518,7 +587,7 @@ function batchFlag() {
          Wraps when the pane runs narrow so no control (Done!) ever leaves
          the pane — leaving selection mode must work on a phone. -->
     <div data-testid="register-head" class="flex min-h-12 flex-none flex-wrap items-center gap-x-2 gap-y-1 border-b border-base-300 px-4 py-2 transition-colors" :class="mail.selectMode && selectAllowed ? 'bg-primary/10' : ''">
-      <h2 class="min-w-0 truncate text-[16px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
+      <h2 class="min-w-0 max-w-[24ch] flex-none truncate text-[16px] font-semibold tracking-[-0.01em]">{{ mail.scopeLabel }}</h2>
       <!-- WP 2.4: while the quick filter narrows, the tally says what it
            counts — the loaded page only, never the server's total. -->
       <!-- the pending line rides the tally's slot while a refresh walks
@@ -533,26 +602,56 @@ function batchFlag() {
         Loading…
       </span>
       <span
-        v-if="!mail.listLoading && quickFilterOn"
+        v-if="!mail.listLoading && quickFilterOn && mail.listMode === 'entries'"
         class="agate flex-none"
         role="status"
-        :title="quickFilter.withAttachments ? 'Loaded page only — entries with unknown attachment state drop out of the paperclip filter.' : 'Filters the loaded page only — use the search field for the whole register.'"
+        :title="quickFilter.withAttachments ? 'Loaded page only — messages with unknown attachment state drop out of the paperclip filter.' : 'Filters the loaded page only — use the search field for the whole mailbox.'"
       >
         {{ groupCount(filteredCount) }} of {{ groupCount(mail.messages.length) }} shown — filters the loaded page only
       </span>
       <span v-else-if="!mail.listLoading" class="agate flex-none">{{ groupCount(mail.totalMatches) }}</span>
-      <!-- Stage 2: the implicit scope a typed query is filed under -->
+      <!-- P2 item 12 (B4): the body-search toggle as a labelled chip in the
+           list head while a query is active (was the header's icon-only
+           file-text toggle). Tint when on, aria-pressed, needs a term. -->
+      <button
+        v-if="mail.searchText && mail.listMode === 'entries'"
+        type="button"
+        class="badge badge-ghost badge-sm agate h-6 flex-none cursor-pointer gap-1 whitespace-nowrap !font-normal"
+        :class="mail.bodySearch ? 'bg-primary/10 !text-current font-medium' : ''"
+        :aria-pressed="mail.bodySearch"
+        aria-label="Search message bodies"
+        title="Search message bodies — via the index; slower"
+        data-testid="body-search-chip"
+        @click="mail.toggleBodySearch()"
+      >
+        <IconGlyph name="file-text" :size="11" class="flex-none" />
+        <span>Search bodies</span>
+      </button>
+      <!-- P2 item 12 (B5): the scope chip names the search's scope — hidden
+           when it would repeat the title (typed scope === list scope). -->
       <span
-        v-if="mail.typedScopeLabel"
+        v-if="scopeChipLabel"
         class="badge badge-ghost badge-sm agate max-w-[14ch] flex-none gap-1 truncate !font-normal"
-        :title="`Search filed under ${mail.typedScopeLabel} (Settings → Search → Search scope)`"
+        :title="`Search scoped to ${scopeChipLabel} (Settings → Search → Search scope)`"
       >
         <IconGlyph name="folder" :size="11" />
-        <span class="truncate">{{ mail.typedScopeLabel }}</span>
+        <span class="truncate">{{ scopeChipLabel }}</span>
       </span>
       <div class="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-0.5">
         <!-- batch bar (selection mode) -->
         <template v-if="mail.selectMode && selectAllowed">
+          <!-- P1 item 3: select-all checkbox (indeterminate over the LOADED
+               rows; the escalation link below the list reaches the tail) -->
+          <input
+            type="checkbox"
+            class="checkbox checkbox-sm flex-none"
+            :checked="allVisibleChecked"
+            :indeterminate.prop="someVisibleChecked"
+            aria-label="Select all loaded messages"
+            title="Select all loaded messages"
+            data-testid="select-all-visible"
+            @change="toggleAllVisible"
+          />
           <span class="agate flex-none px-1" aria-live="polite">
             {{ mail.checkedCount }} selected
           </span>
@@ -578,6 +677,16 @@ function batchFlag() {
             @click="batchFlag"
           >
             <IconGlyph name="flag" :size="12" />
+          </button>
+          <!-- P1 item 3: batch Archive — parity with the reader's Archive -->
+          <button
+            class="btn btn-sm h-7 gap-1 px-2 btn-ghost text-base-content/70"
+            :disabled="mail.checkedCount === 0 || mail.writeBusy"
+            aria-label="Archive selected — moves to the account's Archive folder"
+            title="Archive selected"
+            @click="mail.archiveItems(mail.checkedItems)"
+          >
+            <IconGlyph name="archive" :size="12" />
           </button>
           <!-- WP 7.2: batch delete to Trash (undo from the slip;
                item 5: icon-only, error tint) -->
@@ -608,16 +717,18 @@ function batchFlag() {
              so the phone's first message starts right under the head. -->
         <template v-else>
           <!-- WP 2.4: the quick filter — narrows the LOADED page (local
-               state; the search field stays the register-wide query).
-               Desktop only: the phone's copy lives in the Filter panel. -->
+               state; the search field stays the mailbox-wide query).
+               Desktop only: the phone's copy lives in the Filter panel.
+               P2 item 12 (B5): hidden while a global query is active —
+               two live filters over different corpora is noise. -->
           <input
-            v-if="mail.listMode === 'entries'"
+            v-if="mail.listMode === 'entries' && !mail.searchText"
             ref="quickFilterInput"
             :value="quickFilter.text"
             type="text"
             class="input input-ghost input-xs hidden h-7 w-28 min-h-7 border border-base-300 px-2 text-[12px] md:block"
             placeholder="Filter this page…"
-            aria-label="Filter the loaded entries"
+            aria-label="Filter the loaded page"
             data-testid="quick-filter"
             @input="onQuickFilterInput"
             @keydown.escape.prevent="clearQuickFilter"
@@ -627,8 +738,8 @@ function batchFlag() {
             class="btn btn-sm hidden h-7 gap-1 px-1.5 md:inline-flex"
             :class="mail.unreadOnly ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
             :aria-pressed="mail.unreadOnly"
-            aria-label="Only unread entries"
-            title="Only unread entries"
+            aria-label="Only unread messages"
+            title="Only unread messages"
             @click="mail.toggleUnreadFilter()"
           >
             <IconGlyph name="mail-open" :size="13" />
@@ -642,7 +753,7 @@ function batchFlag() {
               class="btn btn-sm h-7 gap-1 px-1.5"
               :class="mail.dateRange !== 'default' ? 'bg-primary/10 !text-current font-medium' : 'btn-ghost text-base-content/70'"
               :aria-label="`Date range: ${activeRangeLabel}`"
-              title="Date range of the register page"
+              title="Date range of the list"
             >
               <IconGlyph name="calendar" :size="12" />
               <span v-if="mail.dateRange !== 'default'" class="text-[12px]">{{ activeRangeLabel }}</span>
@@ -720,7 +831,7 @@ function batchFlag() {
           <button
             v-if="selectAllowed"
             class="btn btn-sm hidden h-7 gap-1 px-1.5 btn-ghost text-base-content/70 md:inline-flex"
-            aria-label="Select entries for batch actions"
+            aria-label="Select messages for batch actions"
             title="Select"
             data-testid="select-mode"
             @click="mail.toggleSelectMode()"
@@ -814,12 +925,12 @@ function batchFlag() {
                    cluster lives here, one button away -->
               <div class="md:hidden">
                 <input
-                  v-if="mail.listMode === 'entries'"
+                  v-if="mail.listMode === 'entries' && !mail.searchText"
                   :value="quickFilter.text"
                   type="text"
                   class="input input-ghost input-sm mb-1 h-8 w-full min-h-8 border border-base-300 px-2 text-[12.5px]"
                   placeholder="Filter this page…"
-                  aria-label="Filter the loaded entries"
+                  aria-label="Filter the loaded page"
                   data-testid="quick-filter-phone"
                   @input="onQuickFilterInput"
                   @keydown.escape.prevent="closeFilterMenu(); clearQuickFilter()"
@@ -884,7 +995,7 @@ function batchFlag() {
                   @click.prevent="startSelectFromMenu"
                 >
                   <IconGlyph name="check-square" :size="13" />
-                  Select entries…
+                  Select messages…
                 </button>
                 <!-- the head kebab is desktop-only, so the phone keeps its
                      own copies of the write-leaning actions (review fix,
@@ -933,30 +1044,20 @@ function batchFlag() {
                 <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">Filters</p>
               </div>
 
-              <!-- the shared filters: flagged + attachment kinds -->
+              <!-- P2 item 12 (B4): two labelled groups — server-side
+                   "Search filters" vs the local "On this page" view. -->
+              <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">Search filters</p>
               <button
                 type="button"
                 class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
                 :class="mail.flaggedOnly ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
                 role="menuitemcheckbox"
                 :aria-checked="mail.flaggedOnly"
-                title="Only flagged entries"
+                title="Only flagged messages — runs on the server"
                 @click.prevent="mail.toggleFlaggedFilter()"
               >
                 <IconGlyph name="flag" :size="13" />
                 Flagged
-              </button>
-              <button
-                type="button"
-                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
-                :class="quickFilter.withAttachments ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
-                role="menuitemcheckbox"
-                :aria-checked="quickFilter.withAttachments"
-                title="Only entries the backend marked as having attachments — unknown states drop out. Loaded page only."
-                @click.prevent="toggleQuickAttachments"
-              >
-                <IconGlyph name="paperclip" :size="13" />
-                Has attachments
               </button>
               <button
                 type="button"
@@ -985,8 +1086,7 @@ function batchFlag() {
 
               <!-- WP 1.4: known tags (tier 2 — review #9) -->
               <template v-if="mail.knownTags.length > 0">
-                <div class="mb-1 mt-1 border-t border-base-300" />
-                <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">Tags</p>
+                <p class="agate mb-0.5 mt-1 px-2 font-semibold uppercase tracking-[0.08em]">Tags</p>
                 <div class="flex flex-wrap gap-1 px-1 pb-1">
                   <button
                     v-for="tag in mail.knownTags"
@@ -994,13 +1094,28 @@ function batchFlag() {
                     class="badge tag-chip badge-sm h-6 cursor-pointer px-2 text-[12px]"
                     :class="mail.tagFilter === tag ? 'tag-chip-on font-medium' : 'text-base-content/70'"
                     :aria-pressed="mail.tagFilter === tag"
-                    :title="`Only entries tagged ${tag}`"
+                    :title="`Only messages tagged ${tag}`"
                     @click.prevent="mail.toggleTagFilter(tag)"
                   >
                     {{ tag }}
                   </button>
                 </div>
               </template>
+
+              <div class="mb-1 mt-1 border-t border-base-300" />
+              <p class="agate mb-0.5 px-2 font-semibold uppercase tracking-[0.08em]">On this page</p>
+              <button
+                type="button"
+                class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-[12.5px] hover:bg-base-300/60"
+                :class="quickFilter.withAttachments ? 'bg-primary/10 font-medium active-rule' : 'text-base-content/70'"
+                role="menuitemcheckbox"
+                :aria-checked="quickFilter.withAttachments"
+                title="Only messages the backend marked as having attachments — unknown states drop out. Loaded page only."
+                @click.prevent="toggleQuickAttachments"
+              >
+                <IconGlyph name="paperclip" :size="13" />
+                Has attachments
+              </button>
 
               <!-- WP 4.5: apply the page's query to every match — scope and
                    count named at EVERY breakpoint (the phone keeps its
@@ -1077,12 +1192,12 @@ function batchFlag() {
         <p class="max-w-[34ch] text-[12.5px] text-base-content/65">
           {{
             quickFilterOn
-              ? "The filter narrows the loaded page only — clear it to see every entry."
+              ? "The filter narrows the loaded page only — clear it to see every message."
               : mail.searchText
                 ? "Check the spelling, or try fewer words — operators like from: or participant:@domain work here."
                 : mail.unreadOnly || mail.flaggedOnly || mail.tagFilter || mail.attachmentType
                   ? "A filter is active — turn it off to see the full page."
-                  : "New entries appear here as they arrive."
+                  : "New messages appear here as they arrive."
           }}
         </p>
         <button
@@ -1132,7 +1247,7 @@ function batchFlag() {
           <button
             type="button"
             class="btn btn-ghost btn-xs h-6 flex-none text-[12px]"
-            aria-label="Show the new entries"
+            aria-label="Show the new messages"
             data-testid="arrival-show"
             @click="showArrivals"
           >
@@ -1178,8 +1293,31 @@ function batchFlag() {
            register's page just the same) -->
       <div v-if="mail.messages.length > 0 || mail.groupRows.length > 0" class="px-3 pb-4 pt-1 text-center">
         <p v-if="appendingPending" class="pending-line" role="status" data-testid="footer-pending">
-          {{ mail.listMode === "entries" ? "Filing more entries…" : "Filing more…" }}
+          Loading more messages…
         </p>
+        <!-- P2 item 6: a failed page-append is a footer line with a Retry —
+             never the end of the list (hasMore survives) -->
+        <div v-else-if="mail.loadMoreError" class="flex items-center justify-center gap-2" role="status" data-testid="load-more-error">
+          <span class="agate text-error">Couldn't load more</span>
+          <button
+            class="btn btn-ghost btn-xs underline"
+            data-testid="load-more-retry"
+            @click="mail.retryLoadMore()"
+          >
+            Retry
+          </button>
+        </div>
+        <!-- P1 item 3: every loaded row checked + more exist → the one-line
+             escalation (same Trash/Junk exclusions as the match-all path) -->
+        <button
+          v-else-if="allLoadedSelected"
+          type="button"
+          class="btn btn-ghost btn-xs agate underline"
+          data-testid="select-all-matching"
+          @click="selectAllMatching()"
+        >
+          Select all {{ groupCount(mail.totalMatches) }} matching — mark read
+        </button>
         <button
           v-else-if="mail.hasMore"
           class="btn btn-outline btn-sm text-base-content/70"
@@ -1190,14 +1328,14 @@ function batchFlag() {
         </button>
         <p v-else class="agate" role="status">End of the page · {{ groupCount(mail.totalMatches) }} {{ footNoun }}</p>
         <p v-if="mail.listIncomplete && !mail.listAppending" class="agate mt-1 text-warning" role="status">
-          Incomplete — the register walk stopped early. Narrow the range or the query.
+          Incomplete — the mailbox walk stopped early. Narrow the range or the query.
         </p>
         <!-- WP 1.2: the honest scan note while an attachment filter runs -->
         <p v-if="mail.attachmentType || mail.listMode !== 'entries'" class="agate mt-1 text-base-content/65" role="note">
           {{
             mail.attachmentType
               ? "Matched among the last 500 messages with attachments — encrypted, oversize and not-offline copies skipped."
-              : "Group rows are counts, not entries — open one to file under it."
+              : "Group rows are counts, not messages — open one to list its mail."
           }}
         </p>
       </div>
@@ -1224,8 +1362,8 @@ function batchFlag() {
             <p class="mt-1 text-[12.5px] leading-snug text-base-content/70">
               {{
                 emptyCount !== null
-                  ? `${groupCount(emptyCount)} ${emptyCount === 1 ? "entry" : "entries"} — permanently deleted. Nothing in this register recovers them.`
-                  : "The entries are permanently deleted. Nothing in this register recovers them."
+                  ? `${groupCount(emptyCount)} ${emptyCount === 1 ? "message" : "messages"} — permanently deleted. Nothing in this view recovers them.`
+                  : "The messages are permanently deleted. Nothing in this view recovers them."
               }}
             </p>
             <div class="mt-3 flex justify-end gap-2">
@@ -1237,7 +1375,7 @@ function batchFlag() {
                 @click="confirmEmpty"
               >
                 <IconGlyph :name="emptyBusy ? 'refresh' : 'trash'" :size="13" :class="emptyBusy ? 'animate-spin' : ''" />
-                {{ emptyBusy ? "Emptying…" : emptyCount !== null ? `Empty ${emptyCount === 1 ? "entry" : `${groupCount(emptyCount)} entries`}` : "Empty folder" }}
+                {{ emptyBusy ? "Emptying…" : emptyCount !== null ? `Empty ${emptyCount === 1 ? "message" : `${groupCount(emptyCount)} messages`}` : "Empty folder" }}
               </button>
             </div>
           </div>

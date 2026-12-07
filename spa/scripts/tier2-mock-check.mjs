@@ -236,7 +236,7 @@ async function fireArrival(p, options = {}) {
     const avatarStyle = (el) => el?.querySelector(".initial-avatar")?.getAttribute("style") ?? "";
     const withAvatar = rows.filter((el) => avatarStyle(el).includes("--avatar-hue"));
     const hues = new Set(withAvatar.map(avatarStyle));
-    const srOnly = rows.filter((el) => /Filed under /.test(el?.querySelector("[title*='Filed under']")?.getAttribute("title") ?? ""));
+    const srOnly = rows.filter((el) => /^In \S/.test(el?.querySelector("[title^='In ']")?.getAttribute("title") ?? ""));
     const draftRows = rows.filter((el) => (el?.textContent ?? "").trim().startsWith("To: "));
     const draftAvatars = draftRows.filter((el) => el?.querySelector("[data-account-chip]"));
     return {
@@ -389,7 +389,7 @@ async function fireArrival(p, options = {}) {
   const droppedFp = await firstRow.getAttribute("data-folder-path");
   result.steps["2.6.debugDropped"] = { rowId, droppedFp };
   await dropRowsOntoArchive([rowId]);
-  result.steps["2.6.filedToast"] = await p.$$eval(".toast", (els) => els.some((t) => /Filed entry under Archive/.test(t.textContent ?? "")));
+  result.steps["2.6.filedToast"] = await p.$$eval(".toast", (els) => els.some((t) => /Moved message to Archive/.test(t.textContent ?? "")));
   // All-mail scope: the entry survives, re-filed under Archive
   result.steps["2.6.rowMovedToArchive"] = await p
     .waitForFunction(
@@ -411,7 +411,7 @@ async function fireArrival(p, options = {}) {
   const batchIndexes = await movableRowIndexes(2);
   const rowA = p.locator("[data-row-id]").nth(batchIndexes[0]);
   const rowB = p.locator("[data-row-id]").nth(batchIndexes[1]);
-  await p.click('button[aria-label="Select entries for batch actions"]');
+  await p.click('button[aria-label="Select messages for batch actions"]');
   await p.waitForTimeout(300);
   await rowA.locator('input[type="checkbox"]').click();
   // WP 2.7: shift-click checks the anchor→target range in one gesture. The
@@ -431,10 +431,10 @@ async function fireArrival(p, options = {}) {
   const movableChecked = checkedIds.filter((r) => r.id && r.folderPath && !/\/(Drafts|Trash|Junk)$/.test(r.folderPath));
   await dropRowsOntoArchive(movableChecked.map((r) => r.id));
   const expectedMoved = movableChecked.length;
-  const expectedLabel = expectedMoved > 1 ? `${expectedMoved} entries` : "entry";
+  const expectedLabel = expectedMoved > 1 ? `${expectedMoved} messages` : "message";
   result.steps["2.6.batchToast"] = await p.evaluate(({ label }) => {
     return [...document.querySelectorAll(".toast")].some((t) =>
-      new RegExp(`Filed ${label} under Archive`).test(t.textContent ?? ""),
+      new RegExp(`Moved ${label} to Archive`).test(t.textContent ?? ""),
     );
   }, { label: expectedLabel });
   await p.screenshot({ path: join(SHOTS, "26-dnd.png") });
@@ -617,7 +617,7 @@ async function fireArrival(p, options = {}) {
   await p.click('text=Reading text size');
   await p.locator('label:has-text("Large") input[type=radio]').check();
   await p.waitForTimeout(400);
-  await p.locator('aside [role=tab]:has-text("Register")').click();
+  await p.locator('aside [role=tab]:has-text("Mail")').click();
   await p.waitForTimeout(700);
   await clickMailRow(p);
   await p.waitForTimeout(600);
@@ -700,22 +700,14 @@ async function fireArrival(p, options = {}) {
   const { ctx, p } = await newPage();
   await p.click('button[aria-label="Settings"]');
   await p.waitForTimeout(500);
-  // item 6: Appearance collapses by default — expand it, assert the
-  // collapsed summary line, then reach the badge toggle inside
-  result.steps["uf6.appearanceCollapsed"] = await p.evaluate(() => {
-    const group = document.querySelector('[data-testid="appearance-group"]');
-    const summary = document.querySelector('[data-testid="appearance-summary"]');
-    return group instanceof HTMLDetailsElement && !group.open && !!summary;
-  });
-  await p.click('[data-testid="appearance-group"] summary');
-  await p.waitForTimeout(200);
+  // P5 item 19 (B7): Appearance renders EXPANDED like its siblings — the
+  // badge toggle is reachable without expanding anything
+  result.steps["uf6.appearanceExpanded"] = await p.isVisible('[data-testid="rail-group"]');
   result.steps["2.22.toggleVisible"] = await p.isVisible('[data-testid="app-badge-toggle"]');
   await p.click('[data-testid="app-badge-toggle"]');
   await p.waitForTimeout(300);
   const offBefore = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
   await p.reload({ waitUntil: "domcontentloaded" });
-  await p.waitForSelector('[data-testid="appearance-summary"]', { timeout: 10_000 });
-  await p.click('[data-testid="appearance-group"] summary'); // item 6: collapsed again
   await p.waitForSelector('[data-testid="app-badge-toggle"]', { timeout: 10_000 });
   const offAfter = await p.$eval('[data-testid="app-badge-toggle"]', (el) => !el.checked);
   result.steps["2.22.optOutPersists"] = offBefore === true && offAfter === true;
@@ -823,7 +815,7 @@ async function fireArrival(p, options = {}) {
   }, { id: row2Id });
   await p.waitForTimeout(1_800);
   result.steps["2.20.swipeLeftArchives"] =
-    (await p.$$eval(".toast", (els) => els.some((t) => /Filed entry under Archive/.test(t.textContent ?? "")))) ||
+    (await p.$$eval(".toast", (els) => els.some((t) => /Moved message to Archive/.test(t.textContent ?? "")))) ||
     (await p.evaluate((id) => !document.querySelector(`[data-row-id="${id}"]`), row2Id));
 
   // vertical swipe scrolls without any action (the classifier abandons)
@@ -1397,17 +1389,16 @@ async function fireArrival(p, options = {}) {
   });
 
   // (a) a chosen settings card speaks in tint + the quiet rule
+  // (Appearance renders expanded — P5 item 19 — no toggle needed)
   await p.click('button[aria-label="Settings"]');
   await p.waitForTimeout(500);
-  await p.click('[data-testid="appearance-group"] summary');
-  await p.waitForTimeout(300);
   result.steps["r2f6.quietRuleClass"] = await p.evaluate(() => {
     const cards = [...document.querySelectorAll("label")].filter((el) => el.className.includes("active-rule"));
     return cards.length > 0 && cards.every((el) => !el.className.includes("box-shadow:inset_2px"));
   });
 
   // (d) tag chips render as quiet solid chips inside the Filter panel
-  await p.click('aside [role=tab]:has-text("Register")');
+  await p.click('aside [role=tab]:has-text("Mail")');
   await p.waitForTimeout(700);
   await p.click('[data-testid="filter-menu"]');
   await p.waitForSelector('div[role="menu"][aria-label="Filters"]', { timeout: 3_000 });

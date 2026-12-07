@@ -219,7 +219,9 @@ function listStamp(iso: string): string {
             <span class="agate">{{ entry.detail.attachments.length }}</span>
           </span>
           <span v-if="!entry.summary.read" class="unread-dot flex-none" aria-label="unread" />
-          <span class="agate flex-none tabular">{{ listStamp(entry.summary.date) }}</span>
+          <span
+            class="agate flex-none tabular transition-opacity duration-[160ms] group-focus-within/entry:opacity-0 group-hover/entry:opacity-0"
+          >{{ listStamp(entry.summary.date) }}</span>
           <IconGlyph
             v-if="!entry.isCurrent"
             :name="isOpen(entry.summary.id) ? 'chevron-down' : 'chevron-right'"
@@ -229,11 +231,12 @@ function listStamp(iso: string): string {
           <span v-if="entry.isCurrent" class="agate flex-none text-primary">this message</span>
         </button>
 
-        <!-- WP 2.6: the per-row quiet actions (hover/focus overlay, over the
-             stamp slot) — read, flag, move; the entry click itself folds -->
+        <!-- WP 2.6 / P3 item 14: the per-row quiet actions — pinned to the
+             line's right side; the date fades while the cluster is up
+             (160 ms swap) so it never sits under the buttons. -->
         <div
           v-if="!entry.isCurrent && rowActionsVisible"
-          class="row-actions absolute right-2 top-1/2 flex -translate-y-1/2 items-center gap-0.5 opacity-0 transition-opacity group-focus-within/entry:opacity-100 group-hover/entry:opacity-100"
+          class="row-actions absolute right-2 top-1 flex items-center gap-0.5 opacity-0 transition-opacity duration-[160ms] [transition-timing-function:var(--ease-product)] group-focus-within/entry:opacity-100 group-hover/entry:opacity-100"
         >
           <button
             type="button"
@@ -270,10 +273,10 @@ function listStamp(iso: string): string {
             <button
               type="button"
               class="ml-1 underline hover:text-base-content"
-              title="File the register under this folder"
+              title="Show this folder in the rail"
               @click.stop="jumpToFolder(entry.summary.folderPath)"
             >
-              filed under {{ accounts.folderByPath(entry.summary.folderPath)?.name ?? "its folder" }}
+              in {{ accounts.folderByPath(entry.summary.folderPath)?.name ?? "its folder" }}
             </button>
           </p>
           <div class="thread-prose" v-html="renderBody(entry.detail!)" />
@@ -288,7 +291,7 @@ function listStamp(iso: string): string {
     </ol>
 
     <p v-if="mail.threadSummaries.length > 0" class="agate mt-2">
-      The thread spans folders as filed — replies stay where Thunderbird keeps them.
+      The thread spans folders — replies stay where Thunderbird keeps them.
     </p>
   </section>
 </template>

@@ -25,12 +25,14 @@ import { useComposeStore } from "../stores/compose";
 import { useMailStore } from "../stores/mail";
 import { useSettingsStore } from "../stores/settings";
 import { useToastStore } from "../stores/toast";
+import { useUiStore } from "../stores/ui";
 
 const mail = useMailStore();
 const accounts = useAccountsStore();
 const settings = useSettingsStore();
 const toast = useToastStore();
 const compose = useComposeStore();
+const ui = useUiStore();
 
 /* The record-skeleton is earned, not flashed: a cached or fast record
  * never shows it (the 300 ms rule — composables/pending.ts). The
@@ -339,8 +341,15 @@ const sealsLine = computed(() => {
   return seals.value.map((s) => `${s.label} ${s.verdict}`).join(" · ");
 });
 
-const position = computed(() =>
-  mail.selectedIndex >= 0 ? `${mail.selectedIndex + 1} of ${groupCount(mail.messages.length)} shown` : "",
+const position = computed(() => {
+  // P4 item 15: the compact "2 / 33" form on every breakpoint.
+  if (mail.selectedIndex < 0) return "";
+  return `${mail.selectedIndex + 1} / ${groupCount(mail.messages.length)}`;
+});
+
+/** P3 item 13: the empty state's hint — keyboard-aware on desktop. */
+const emptyHint = computed(() =>
+  ui.isPhone ? "Tap a message to read it" : "j / k to move · Enter to open · ? for all shortcuts",
 );
 
 function retryDetail() {
@@ -431,7 +440,7 @@ async function exportEml() {
     const stamp = detail.date ? ` — ${detail.date.slice(0, 10)}` : "";
     const filename = `${sanitizeFilename(detail.subject, "message")}${stamp}.eml`;
     saveBlob(bytes, filename, "message/rfc822");
-    toast.ok(`Record exported as ${filename}`);
+    toast.ok(`Exported as ${filename}`);
   } catch (cause) {
     toast.err(cause instanceof Error ? cause.message : "The export failed.");
   } finally {
@@ -677,22 +686,12 @@ function fromMore(action: () => void) {
 
 <template>
   <section class="flex min-h-0 min-w-0 flex-1" aria-label="Message reader">
-    <!-- nothing selected: a ghost toolbar keeps the pane's geometry (the
-         real toolbar row below is the same height — opening a message
-         never reflows the pane) over one honest line -->
+    <!-- nothing selected: an empty header row keeps the pane's geometry
+         (the real toolbar row below is the same height — opening a message
+         never reflows the pane); no fake ghost buttons (P3 item 13) -->
     <div v-if="!mail.selectedDetail && !mail.detailLoading && !mail.detailError" class="flex h-full w-full flex-col">
-      <div
-        class="flex min-h-[56px] flex-none items-center gap-1 border-b border-base-300 px-6 pt-4 pb-3 opacity-40 select-none md:px-10"
-        aria-hidden="true"
-      >
-        <span
-          v-for="i in 10"
-          :key="i"
-          class="h-7 w-7 flex-none rounded-[0.625rem] bg-base-300/60"
-          :class="i === 3 || i === 9 ? 'ml-3' : ''"
-        />
-      </div>
-      <EmptyState class="flex-1" title="Select a message to read" hint="Headers, delivery checks and attachments included.">
+      <div class="min-h-[56px] flex-none border-b border-base-300 px-6 pt-4 pb-3 md:px-10" aria-hidden="true" />
+      <EmptyState class="flex-1" title="Select a message to read" :hint="emptyHint">
         <template #icon>
           <IconGlyph name="book" :size="28" />
         </template>
@@ -709,7 +708,7 @@ function fromMore(action: () => void) {
         <div class="skeleton h-3 w-9/12" />
         <div class="skeleton h-3 w-10/12" />
       </div>
-      <span class="sr-only">Opening record…</span>
+      <span class="sr-only">Opening message…</span>
     </div>
 
     <!-- error -->
@@ -731,19 +730,21 @@ function fromMore(action: () => void) {
              Desktop (≥md) keeps the full inline set. Every icon-only
              control carries .touch-target (the ≥44 px floor). -->
         <div class="mb-4 flex flex-wrap items-center gap-1">
+          <!-- P4 item 15: the prev/next arrows are desktop-only — the
+               phone reader's bottom bar owns Back/Prev/Next. -->
           <button
-            class="btn btn-ghost btn-sm gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40"
+            class="btn btn-ghost btn-sm hidden gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40 md:inline-flex"
             :disabled="!mail.prevId"
-            aria-label="Previous record"
+            aria-label="Previous message"
             title="Previous (k)"
             @click="mail.selectPrev()"
           >
             <IconGlyph name="chevron-left" :size="14" />
           </button>
           <button
-            class="btn btn-ghost btn-sm gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40"
+            class="btn btn-ghost btn-sm hidden gap-0.5 px-2 touch-target [--hit-inset:-6px] disabled:opacity-40 md:inline-flex"
             :disabled="!mail.nextId"
-            aria-label="Next record"
+            aria-label="Next message"
             title="Next (j)"
             @click="mail.selectNext()"
           >
@@ -813,8 +814,8 @@ function fromMore(action: () => void) {
                  move path; the toast says so when the account has none -->
             <button
               class="hidden btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] text-base-content/70 md:inline-flex"
-              title="Archive — files into this account's Archive folder (E)"
-              aria-label="Archive this record"
+              title="Archive — moves to this account's Archive folder (E)"
+              aria-label="Archive this message"
               data-testid="archive-button"
               :disabled="mail.writeBusy"
               @click="mail.archiveItems(currentRef)"
@@ -827,7 +828,7 @@ function fromMore(action: () => void) {
               v-if="mail.canDelete && !accounts.scopeIsDiscarded"
               class="btn btn-ghost btn-sm gap-1 px-2 touch-target [--hit-inset:-6px] hover:text-error"
               title="Delete — moves to Trash (undo from the slip)"
-              aria-label="Delete this record (moves to Trash)"
+              aria-label="Delete this message (moves to Trash)"
               :disabled="mail.writeBusy"
               @click="mail.deleteItems(currentRef)"
             >
@@ -850,7 +851,7 @@ function fromMore(action: () => void) {
             >
               <IconGlyph name="dots" :size="15" />
             </summary>
-            <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="More record actions">
+            <div class="dropdown-content z-30 mt-1 w-56 rounded-field border border-base-300 bg-base-100 p-1.5 shadow-[0_8px_28px_var(--sheet-shadow)]" role="menu" aria-label="More message actions">
               <button
                 v-if="mail.actionsVisible"
                 type="button"
@@ -933,11 +934,12 @@ function fromMore(action: () => void) {
           <h2 class="min-w-0 flex-1 text-[22px] font-semibold leading-tight tracking-[-0.01em] md:text-[24px]">
             {{ mail.selectedDetail.subject }}
           </h2>
-          <span v-if="position" class="agate flex-none whitespace-nowrap">{{ position }}</span>
+          <!-- the app bar carries the counter on phones (P4 item 15) -->
+          <span v-if="position" class="agate hidden flex-none whitespace-nowrap md:inline">{{ position }}</span>
         </div>
 
         <p v-if="isDraftRecord && canCompose" class="agate mt-2" role="note">
-          Draft — open it again from the register (or press O) to keep writing in the composer.
+          Draft — open it again from the list (or press O) to keep writing in the composer.
         </p>
 
         <!-- second edition: the meta line — avatar + sender + recipients +
@@ -988,7 +990,7 @@ function fromMore(action: () => void) {
             Draft a leave note
           </button>
           <span v-if="unsubscribe.oneClick" class="agate text-base-content/65">
-            One-click unsubscribe needs a sending register — use the link or Thunderbird.
+            One-click unsubscribe needs a sending account — use the link or Thunderbird.
           </span>
         </div>
 
@@ -1082,7 +1084,7 @@ function fromMore(action: () => void) {
         </p>
 
         <div v-if="mail.selectedDetail.bodyTruncated" class="mt-4 flex items-center gap-2 print:hidden">
-          <p class="agate">{{ mail.bodyError ?? "This record is truncated." }}</p>
+          <p class="agate">{{ mail.bodyError ?? "This message is truncated." }}</p>
           <button
             class="btn btn-outline btn-xs"
             :disabled="mail.loadingMoreBody"
@@ -1200,7 +1202,7 @@ function fromMore(action: () => void) {
           <p class="agate mt-2">
             {{ canDownload
               ? "Attachments download exactly as the sender saved them — 25 MB per file at most."
-              : "Downloads stay in Thunderbird — this register only lists them." }}
+              : "Downloads stay in Thunderbird — this view only lists them." }}
           </p>
         </div>
       </div>
