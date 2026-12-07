@@ -18,6 +18,68 @@
  * synthesized payloads.
  */
 
+/*
+ * Navigation policy (2026-12-07 stale-PWA incident): the workbox
+ * NavigationRoute served the PRECACHED index.html for every navigation
+ * without touching the network. Behind a cookie-gating proxy
+ * (Cloudflare Access) that mask has a deadly failure mode — an expired
+ * session is invisible forever:
+ *   - a reloaded page gets the cached shell (the login page never shows),
+ *   - the update path dies too: the fresh sw.js / precache responses are
+ *     302s to the login HTML, so a discovered worker fails to install and
+ *     the old one stays active.
+ * The phone could then sit on a weeks-old bundle across reloads.
+ *
+ * The fix (stale-pwa-diagnosis-2026-11-28.md, 2026-12-07 follow-up):
+ * network-first navigations with the precache as an OFFLINE-ONLY
+ * fallback. A 302 to the Access login now renders in the app window
+ * (sign in, come back), and a plain reload always fetches the current
+ * shell; offline still boots.
+ *
+ * This file is importScripts'd by the generated sw.js BEFORE the workbox
+ * routes register, and this is the worker's ONLY navigation handler
+ * (vite.config.ts no longer sets workbox.navigateFallback), so this
+ * listener fully owns navigation responses.
+ */
+const NAV_FALLBACK_HTML = "index.html";
+
+async function precacheShellFallback() {
+  try {
+    const names = await caches.keys();
+    const precacheName = names.find((name) => name.startsWith("workbox-precache"));
+    if (precacheName) {
+      // Workbox precache keys carry a __WB_REVISION__ query param — a
+      // plain URL match would miss, so ignoreSearch is load-bearing.
+      const shell = await caches
+        .open(precacheName)
+        .then((cache) => cache.match(NAV_FALLBACK_HTML, { ignoreSearch: true }));
+      if (shell) return shell;
+    }
+  } catch {
+    /* fall through to the honest offline answer */
+  }
+  // Truly nothing to show (first install, offline, empty precache): let
+  // the navigation fail like a plain browser would.
+  return new Response("<h1>Talaria is offline</h1>", {
+    status: 503,
+    headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  if (request.method !== "GET") return;
+  if (request.mode !== "navigate") return;
+  // Same-origin only: an external link opened from the app window must
+  // behave like a plain browser navigation (fail offline, never fall
+  // back to Talaria's shell).
+  if (new URL(request.url).origin !== self.location.origin) return;
+  event.respondWith(
+    fetch(request)
+      .catch(() => precacheShellFallback()),
+  );
+});
+
 /** The WP 4.3 display decision (mirror of pushCopy.renderPushDisplay). */
 function renderDisplay(payload) {
   const unread =

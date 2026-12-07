@@ -159,7 +159,13 @@ menu item — use **Share → Add to Home Screen**; the app then opens standalon
 
 Updates reach an installed app at its next open or when it returns to the
 foreground: the refreshed service worker activates in the background and the
-app swaps in the new build with a single automatic reload.
+app swaps in the new build with a single automatic reload. Update checks
+bypass the HTTP cache (`updateViaCache: "none"`, and the sidecar serves
+`sw.js` and `push-sw.js` with `Cache-Control: no-cache`), so no proxy or
+browser cache can pin an old worker. Navigations are network-first: a reload
+always fetches the current shell from the server, and the precached shell is
+an offline-only fallback — behind a login-gated proxy, a reload after your
+session expired shows the proxy's login page instead of a stale register.
 
 The manifest link carries `crossorigin="use-credentials"` on purpose: Chrome
 fetches manifests without cookies by default, so behind a cookie-gating proxy
@@ -167,20 +173,17 @@ such as Cloudflare Access the manifest request would otherwise be redirected
 to the login page and Chrome would never offer install at all.
 
 **Behind such a proxy, know how an expired proxy session presents.** When the
-proxy cookie runs out mid-session, the app does not crash — the precached PWA
-shell keeps rendering your last known register while every live request is
-redirected to the proxy's login page, so the app honestly reports "sidecar
-unreachable" even though the sidecar is fine. (Until the client-side
-session-expiry detection ships, this is indistinguishable from a real outage
-inside the app.) The diagnostic: probe the sidecar on your LAN — if it is
-green while the app says unreachable, the session expired. The remedy: open
-the app in a new tab, sign in through the proxy there, and return — the
-original tab recovers on its own (the live stream reconnects and the next
-request succeeds). A plain reload will not show the login page, because the
-offline shell serves it. The `use-credentials` fix above and this behavior
-are the same gate seen from both sides: credentials must ride the manifest
-request for install to work at all, and an expired session is the price those
-cookies pay for everything else working.
+proxy cookie runs out mid-session, the app does not crash — it keeps
+rendering your last known register while every live request is redirected to
+the proxy's login page, and a banner names the expiry ("Session expired",
+with an open-a-new-tab remedy). Opening a fresh tab and signing in there
+lets the original tab recover on its own (the live stream reconnects and the
+next request succeeds). Before the network-first navigation change, a reload
+served the stale offline shell instead of the login page — an installed app
+could sit on a weeks-old version; if that ever happens (the app renders a
+version that should be long gone), Settings → Diagnostics → **Reset app
+shell** wipes the installed worker, caches and stored settings, and hands
+you to a fresh tab that signs in and installs the current version cleanly.
 
 
 ## Security notes

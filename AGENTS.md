@@ -44,12 +44,15 @@ work) → regression harnesses in `spa/scripts/`:
   `tier2-mock-check.mjs`. These run **in CI** on every push inside the
   official Playwright image (no install step — the bare
   `npx playwright install --with-deps` stalled twice on the runner), and
-  locally while iterating. `settings-check.mjs` needs a production build +
-  a reachable sidecar. `offline-body-check.mjs` (production SW + preview
-  on :5176) also runs in CI **with `continue-on-error`**: its workbox
-  runtime-cache fixture never populates on the runner (timeline dumped on
-  failure — environment issue, under investigation; the same flow is
-  green locally and the step carries watchdogs + a 8min step cap).
+  locally while iterating. `sw-navigation-check.mjs` (the stale-PWA
+  incident's navigation contract: network-first reload, login redirect
+  renders, offline shell boots; own origin on :5177) runs in CI too.
+  `settings-check.mjs` needs a production build + a reachable sidecar.
+  `offline-body-check.mjs` (production SW + preview on :5176) also runs
+  in CI **with `continue-on-error`**: its workbox runtime-cache fixture
+  never populates on the runner (timeline dumped on failure —
+  environment issue, under investigation; the same flow is green locally
+  and the step carries watchdogs + a 8min step cap).
 - **Real (against the live sidecar):** `real-check.mjs` (read-only smoke),
   `settings-check.mjs`, `w1-check.mjs`, `stage2-check.mjs`,
   `stage3-check.mjs` (writes drafts — slow on rate-limiting providers),
@@ -206,6 +209,16 @@ record-sheet reader/composer sheets, per-account hue chips. Contract:
   (`stores/connection.ts` + `ConnectionBanner.vue`, pinned by
   `spa/tests/session-expiry.spec.ts`); the register state survives and
   self-heals after re-auth (SSE reconnect + next successful call).
+  SHIPPED (2026-12-07, stale-PWA follow-up): navigations are NETWORK-FIRST
+  (`public/push-sw.js` owns the fetch handler; vite.config.ts sets no
+  workbox `navigateFallback`) — a reload after session death shows the
+  Access login page instead of the precached stale shell, which also
+  un-wedges the update path (302 HTML answers no longer fail worker
+  installs silently; the precache is an offline-only fallback). The old
+  "a reload serves the offline shell" behavior is gone; `push-sw.js` is
+  served `no-cache` like `sw.js`. Last-resort repair for a still-wedged
+  installed app: Settings → Diagnostics → Reset app shell (unregisters
+  workers, clears caches + storage, opens a fresh tab).
   The original spec is `docs/local/spa-spec-session-expiry.md`
   (local-only). Triage unchanged: LAN sidecar green + in-tab `/api/*`
   response is HTML → expired proxy session, remedy = re-auth in a new
